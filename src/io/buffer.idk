@@ -29,7 +29,13 @@ extern
         close(int) -> int,
         write(int, void*, size_t) -> long,
         dlsym(void*, byte*) -> void*,
-        strerror(int) -> byte*;
+        strerror(int) -> byte*,
+        memchr(void*, int, size_t) -> void*,
+        memrchr(void*, int, size_t) -> void*,
+        memmem(void*, size_t, void*, size_t) -> void*,
+        memcpy(void*, void*, size_t) -> void*,
+        malloc(size_t) -> void*,
+        free(void*) -> void;
 };
 
 namespace rgbuf
@@ -61,7 +67,10 @@ namespace rgbuf
         int cap = initial_cap;
         if (cap < 1) { cap = 1; };
         if (cap > BUF_MAX_LINE) { cap = BUF_MAX_LINE; };
-        b.buf = (byte*)fmalloc((size_t)cap);
+        // ByteBuf storage uses libc malloc/free (thread-safe with per-thread
+        // caches) rather than the stdlib spin-locked allocator so parallel
+        // search workers do not contend on the global heap lock.
+        b.buf = (byte*)malloc((size_t)cap);
         if (b.buf == (byte*)0) { b.cap = 0; b.len = 0; return false; };
         b.cap = cap;
         b.len = 0;
@@ -70,7 +79,7 @@ namespace rgbuf
 
     def bb_free(ByteBuf* b) -> void
     {
-        if (b.buf !== (byte*)0) { ffree((void*)b.buf); };
+        if (b.buf !== (byte*)0) { free((void*)b.buf); };
         b.buf = (byte*)0;
         b.len = 0;
         b.cap = 0;
@@ -85,7 +94,6 @@ namespace rgbuf
     {
         int cap;
         byte* nb;
-        int i;
         if (need <= b.cap) { return true; };
         if (need > BUF_MAX_LINE | need < 0) { return false; };
         cap = b.cap;
@@ -100,10 +108,10 @@ namespace rgbuf
             cap = cap * 2;
         };
         if (cap < need) { return false; };
-        nb = (byte*)fmalloc((size_t)cap);
+        nb = (byte*)malloc((size_t)cap);
         if (nb == (byte*)0) { return false; };
-        for (i = 0; i < b.len; i++) { nb[i] = b.buf[i]; };
-        if (b.buf !== (byte*)0) { ffree((void*)b.buf); };
+        if (b.len > 0) { memcpy((void*)nb, (void*)b.buf, (size_t)b.len); };
+        if (b.buf !== (byte*)0) { free((void*)b.buf); };
         b.buf = nb;
         b.cap = cap;
         return true;
@@ -112,12 +120,11 @@ namespace rgbuf
     def bb_append(ByteBuf* b, byte* src, int n) -> bool
     {
         int need;
-        int i;
         if (n <= 0) { return true; };
         if (n > BUF_MAX_LINE - b.len | n < 0) { return false; };
         need = b.len + n;
         if (!bb_reserve(b, need)) { return false; };
-        for (i = 0; i < n; i++) { b.buf[b.len + i] = src[i]; };
+        memcpy((void*)(b.buf + b.len), (void*)src, (size_t)n);
         b.len = need;
         return true;
     };
@@ -130,42 +137,55 @@ namespace rgbuf
     };
 
     // ------------------------------------------------------------------
-    // Raw byte search helpers (naive in IDEKA; step 14 can optimize)
+    // Raw byte search helpers backed by libc's memchr/memmem (SIMD-optimized
+    // on x86-64). Step 14 replaced the naive per-byte IDEKA loops that
+    // dominated scanning time.
     // ------------------------------------------------------------------
 
     def mem_find_byte(byte* buf, int len, byte target) -> int
     {
-        int i;
-        for (i = 0; i < len; i++)
-        {
-            if (buf[i] == target) { return i; };
-        };
-        return -1;
+        void* p;
+        if (len <= 0) { return -1; };
+        p = memchr((void*)buf, (int)target, (size_t)len);
+        if (p == (void*)0) { return -1; };
+        return (int)((u64)p - (u64)buf);
+    };
+
+    def mem_rfind_byte(byte* buf, int len, byte target) -> int
+    {
+        void* p;
+        if (len <= 0) { return -1; };
+        p = memrchr((void*)buf, (int)target, (size_t)len);
+        if (p == (void*)0) { return -1; };
+        return (int)((u64)p - (u64)buf);
     };
 
     def mem_find_2(byte* buf, int len, byte b1, byte b2) -> int
     {
         int i;
-        for (i = 0; i + 1 < len; i++)
+        int off;
+        void* p;
+        if (len <= 1) { return -1; };
+        i = 0;
+        while (i + 1 < len)
         {
-            if (buf[i] == b1 & buf[i + 1] == b2) { return i; };
+            p = memchr((void*)(buf + i), (int)b1, (size_t)(len - i - 1));
+            if (p == (void*)0) { return -1; };
+            off = (int)((u64)p - (u64)buf);
+            if (buf[off + 1] == b2) { return off; };
+            i = off + 1;
         };
         return -1;
     };
 
     def mem_find_literal(byte* buf, int len, byte* needle, int nlen) -> int
     {
-        int i;
-        int j;
+        void* p;
         if (nlen <= 0) { return 0; };
-        if (nlen > len) { return -1; };
-        for (i = 0; i <= len - nlen; i++)
-        {
-            j = 0;
-            while (j < nlen & buf[i + j] == needle[j]) { j++; };
-            if (j == nlen) { return i; };
-        };
-        return -1;
+        if (nlen > len | len <= 0) { return -1; };
+        p = memmem((void*)buf, (size_t)len, (void*)needle, (size_t)nlen);
+        if (p == (void*)0) { return -1; };
+        return (int)((u64)p - (u64)buf);
     };
 
     // ------------------------------------------------------------------

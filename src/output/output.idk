@@ -16,7 +16,10 @@ extern
     def !!
         write(int, void*, size_t) -> long,
         isatty(int) -> int,
-        getenv(byte*) -> byte*;
+        getenv(byte*) -> byte*,
+        memcpy(void*, void*, size_t) -> void*,
+        malloc(size_t) -> void*,
+        free(void*) -> void;
 };
 
 namespace rgout
@@ -47,7 +50,7 @@ namespace rgout
 
     def w_free(Writer* w) -> void
     {
-        if (w.buf !== (byte*)0) { ffree((void*)w.buf); };
+        if (w.buf !== (byte*)0) { free((void*)w.buf); };
         w.buf = (byte*)0;
         w.len = 0;
         w.cap = 0;
@@ -63,10 +66,10 @@ namespace rgout
         newcap = w.cap * 2;
         if (newcap < 4096) { newcap = 4096; };
         while (newcap < w.len + need) { newcap = newcap * 2; };
-        nb = (byte*)fmalloc((size_t)newcap);
+        nb = (byte*)malloc((size_t)newcap);
         if (nb == (byte*)0) { w.failed = true; return false; };
-        for (i = 0; i < w.len; i++) { nb[i] = w.buf[i]; };
-        if (w.buf !== (byte*)0) { ffree((void*)w.buf); };
+        if (w.len > 0) { memcpy((void*)nb, (void*)w.buf, (size_t)w.len); };
+        if (w.buf !== (byte*)0) { free((void*)w.buf); };
         w.buf = nb;
         w.cap = newcap;
         return true;
@@ -74,10 +77,9 @@ namespace rgout
 
     def w_bytes(Writer* w, byte* src, int n) -> void
     {
-        int i;
         if (w.failed | n <= 0) { return; };
         if (!w_reserve(w, n)) { return; };
-        for (i = 0; i < n; i++) { w.buf[w.len + i] = src[i]; };
+        memcpy((void*)(w.buf + w.len), (void*)src, (size_t)n);
         w.len = w.len + n;
         if (w.count_bytes) { w.counted = w.counted + (i64)n; };
     };

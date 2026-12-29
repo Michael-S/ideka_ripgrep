@@ -75,15 +75,15 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 11 | implemented | `src/codec/encoding.idk`: full WHATWG/encoding_rs label set, BOM auto-detection (UTF-8/UTF-16LE/BE; UTF-32 rejected like rg), `-E/--encoding`, `--no-encoding`, `-E none`, lossy decoders (UTF-8/UTF-16/x-user-defined/windows-1252 in-tree, rest via glibc iconv), BOM-override rules, binary detection after decoding; differential `encoding_diff.py` 501/501 vs rg 14.1.0; unit `encoding_test`. |
 | 12 | implemented | `src/codec/compress.idk` + search integration: `-z/--search-zip` via rg-identical external decompressors (gzip, bzip2, xz/lzma, lz4, brotli, zstd, `uncompress`; missing binary falls back raw silently), `--pre` direct execvp with stdin+argv path and `-z` override, `--pre-glob` override semantics; rg error boxes/start diagnostics; differential `compress_diff.py` 580/580 vs rg 14.1.0; unit `compress_test`; matrix in `doc/compression-support.md`. Known gaps: binary+`-v`/context streaming-search corner cases and early-stop `--pre` failure prefix. |
 | 13 | implemented | `src/search/search.idk` replacement engine (`-r/--replace`, `$1`/`$name`/`${name}`/`$$` expansion, unmatched refs, multiline/`-o`/`--vimgrep`/color, CRLF/`--null-data`) and `--json` NDJSON writer (begin/match/context/end/summary, UTF-8 `text` vs base64 `bytes`, escaping, binary offsets, 14.1.0 stats quirks); `src/pattern/regex.idk` named-group table; `doc/json-schema.md`; differential `replace_diff.py` 66/66 + `json_diff.py` 104/104 vs `/usr/bin/rg` 14.1.0; unit `replace_json_test`. |
-| 14 | planned | |
+| 14 | implemented | `src/search/search.idk` worker pool with bounded queue + ordered whole-file flush (`-j/--threads`, default `get_nprocs()`, auto for 0); literal `memmem` fast paths (single/`-F` multi), conservative required-literal regex prefilter, sparse line collection, libc `memchr`/`memmem`/`memcpy` scanning, direct pre-sized file reads and libc malloc/free hot buffers; `scripts/bench.sh` + `scripts/gen_bench_fixtures.py` harness and `doc/performance.md` (before/after: big-file literal 10.8 s→47 ms, regex 10.8 s→113 ms, tree 1.65 s→7 ms; ratios 3.9x literal, 3.2x `-F`, 5.8x regex, trees 0.5–2.1x); differential `tests/integration/parallel_diff.py` 236/236 vs `rg -j1`/`-j1`; full `scripts/test.sh` passes. Gaps: regex VM inside matched lines (~6x), single-threaded `-q`/`--json`/`--stats`/`-z`/`--pre`/`--sort*`, deterministic order. |
 | 15 | planned | |
 | 16 | planned | |
 
-Next unimplemented step: **14 — Performance and Parallelism** (depends on 09,
-10, both implemented). Step 13 added `-r/--replace` and `--json` (see
-`doc/json-schema.md` and the completion record in
-`doc/13-replace-and-json.md`). Steps 14–16 remain in dependency order (14
-needs 09, 10; 15 needs 03–14; 16 needs 15).
+Next unimplemented step: **15 — Differential Verification** (depends on 03–14,
+all implemented). Step 14 added the benchmark harness (`scripts/bench.sh`),
+literal/sparse fast paths and parallel search; see `doc/performance.md` and
+the completion record in `doc/14-performance-and-parallelism.md`. Step 16
+depends on 15. Completed steps: 01–14 are implemented (see Progress above).
 
 ## Global definition of done
 
