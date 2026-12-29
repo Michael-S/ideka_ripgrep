@@ -116,8 +116,13 @@ reports 2.4.5. The setup guide is also outdated.
 
 ## Completion record
 
-- Compiler path/version:
-- Seed source used:
-- Bootstrap verification output:
-- Hello-world command and result:
-- Blocker (if any):
+- Compiler path/version: `/home/mswierczek/Documents/projects/ideka_flux/ideka/idkc`,
+  Gracious Guillotine - Archon v3.0.5 (release 20261229)
+- Seed source used: git commit `9e1b7c81` Python compiler v1.6.5 bootstrapped
+  to a native compiler, then self-hosted to v3.0.5; details in
+  `doc/toolchain-notes.md`
+- Bootstrap verification output: `OK: stage 2 and stage 3 are byte identical.`
+- Hello-world command and result: `$IDEKA_SRCDIR/idkc
+  $IDEKA_SRCDIR/examples/helloworld.idk` produced
+  `build/helloworld/helloworld`, which printed `Hello World!` and exited 0
+- Blocker (if any): none
