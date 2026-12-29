@@ -1,0 +1,452 @@
+// Unit tests for the step 07 regex engine.
+
+#import <standard.idk>;
+#import "src/pattern/regex.idk";
+
+using standard::io::console;
+using rgpat;
+
+def slen(byte* s) -> int
+{
+    int n;
+    while (s[n] !== (byte)0) { n++; };
+    return n;
+};
+
+def fail(byte* msg) -> int
+{
+    println("FAIL: ");
+    println(msg);
+    return 1;
+};
+
+def opt_default(ReOptions* o) -> void
+{
+    re_options_init(o);
+    // Match ripgrep's line-oriented default where ^ and $ match line ends.
+    o.multiline = true;
+};
+
+def do_compile(ReProgram* p, byte* pat, ReOptions* o, byte* err) -> bool
+{
+    return re_compile(p, pat, slen(pat), o, err, 512);
+};
+
+// Compiles pat with default options and checks that the first match is s..e.
+def first_is(byte* pat, byte* text, int ws, int we, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    ReMatch m;
+    byte[512] err;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0]))
+    {
+        println("compile failed: ");
+        println(pat);
+        println(@err[0]);
+        return fail(msg);
+    };
+    if (!re_find(@p, text, slen(text), 0, @m))
+    {
+        re_free(@p);
+        println("no match: ");
+        println(pat);
+        return fail(msg);
+    };
+    if (m.start !== ws | m.end !== we)
+    {
+        re_free(@p);
+        println("wrong span: ");
+        println(pat);
+        println(m.start);
+        println(m.end);
+        return fail(msg);
+    };
+    re_free(@p);
+    return 0;
+};
+
+def match_count(byte* pat, byte* text, int want, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    ReMatch m;
+    ReIter it;
+    byte[512] err;
+    int n = 0;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0])) { return fail(msg); };
+    re_iter_init(@it, 0);
+    while (re_iter_next(@p, text, slen(text), @it, @m)) { n++; };
+    re_free(@p);
+    if (n !== want)
+    {
+        println("match count: ");
+        println(pat);
+        println(n);
+        println(want);
+        return fail(msg);
+    };
+    return 0;
+};
+
+def iter_spans(byte* pat, byte* text, int* spans, int npairs, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    ReMatch m;
+    ReIter it;
+    byte[512] err;
+    int i = 0;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0]))
+    {
+        println(@err[0]);
+        return fail(msg);
+    };
+    re_iter_init(@it, 0);
+    while (re_iter_next(@p, text, slen(text), @it, @m))
+    {
+        if (i >= npairs | m.start !== spans[i * 2] | m.end !== spans[i * 2 + 1])
+        {
+            re_free(@p);
+            println("span iter mismatch: ");
+            println(pat);
+            return fail(msg);
+        };
+        i++;
+    };
+    re_free(@p);
+    if (i !== npairs)
+    {
+        println("span iter count mismatch: ");
+        println(pat);
+        println(i);
+        println(npairs);
+        return fail(msg);
+    };
+    return 0;
+};
+
+def compile_fails(byte* pat, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    byte[512] err;
+    opt_default(@o);
+    err[0] = (byte)0;
+    if (do_compile(@p, pat, @o, @err[0]))
+    {
+        re_free(@p);
+        println("compiled invalid pattern: ");
+        println(pat);
+        return fail(msg);
+    };
+    if (slen(@err[0]) == 0)
+    {
+        println("empty diagnostic for: ");
+        println(pat);
+        return fail(msg);
+    };
+    // Diagnostics must contain the "error:" label used by rg.
+    byte* want = "error: ";
+    int found = 0;
+    int i = 0;
+    int j;
+    while (err[i] !== (byte)0 & !found)
+    {
+        j = 0;
+        while (want[j] !== (byte)0 & err[i + j] == want[j]) { j++; };
+        if (want[j] == (byte)0) { found = 1; };
+        i++;
+    };
+    if (!found)
+    {
+        println("diagnostic missing error label for: ");
+        println(pat);
+        return fail(msg);
+    };
+    return 0;
+};
+
+def cap_is(byte* pat, byte* text, int g, int ws, int we, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    ReMatch m;
+    byte[512] err;
+    int gs;
+    int ge;
+    bool ok;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0])) { return fail(msg); };
+    if (!re_find(@p, text, slen(text), 0, @m)) { re_free(@p); return fail(msg); };
+    ok = re_match_group(@m, g, @gs, @ge);
+    re_free(@p);
+    if (ws < 0)
+    {
+        if (ok) { println("expected unset group"); return fail(msg); };
+        return 0;
+    };
+    if (!ok | gs !== ws | ge !== we)
+    {
+        println("capture mismatch: ");
+        println(pat);
+        println(gs);
+        println(ge);
+        return fail(msg);
+    };
+    return 0;
+};
+
+def main() -> int
+{
+    ReProgram p;
+    ReOptions o;
+    ReMatch m;
+    ReIter it;
+    byte[512] err;
+    int rc;
+    int[16] spans;
+
+    // Basic literals, dot, alternation priority, greedy and lazy.
+    rc = first_is("abc\0", "xxabcxx\0", 2, 5, "literal"); if (rc !== 0) { return rc; };
+    rc = first_is("a.c\0", "xxabcxx\0", 2, 5, "dot"); if (rc !== 0) { return rc; };
+    rc = first_is("a.*c\0", "xxabcbcxx\0", 2, 7, "greedy star"); if (rc !== 0) { return rc; };
+    rc = first_is("a.*?c\0", "xxabcbcxx\0", 2, 5, "lazy star"); if (rc !== 0) { return rc; };
+    rc = first_is("ab|abc\0", "abc\0", 0, 2, "leftmost-first alt 1"); if (rc !== 0) { return rc; };
+    rc = first_is("abc|ab\0", "abc\0", 0, 3, "leftmost-first alt 2"); if (rc !== 0) { return rc; };
+    rc = first_is("a(b|c)*d\0", "xxabcbcdyy\0", 2, 8, "group repeat"); if (rc !== 0) { return rc; };
+    rc = first_is("a+\0", "aaab\0", 0, 3, "plus greedy"); if (rc !== 0) { return rc; };
+    rc = first_is("a+?\0", "aaab\0", 0, 1, "plus lazy"); if (rc !== 0) { return rc; };
+    rc = first_is("a{2,3}\0", "aaaa\0", 0, 3, "counted greedy"); if (rc !== 0) { return rc; };
+    rc = first_is("a{2,3}?\0", "aaaa\0", 0, 2, "counted lazy"); if (rc !== 0) { return rc; };
+    rc = first_is("a{2}\0", "aaa\0", 0, 2, "counted exact"); if (rc !== 0) { return rc; };
+    rc = first_is("a{2,}\0", "aaaa\0", 0, 4, "counted open"); if (rc !== 0) { return rc; };
+    rc = first_is("a{0,2}\0", "aaa\0", 0, 2, "counted zero min"); if (rc !== 0) { return rc; };
+    rc = first_is("a**\0", "aaa\0", 0, 3, "nested repeat"); if (rc !== 0) { return rc; };
+
+    // Character classes, negated classes, escapes, POSIX and set operations.
+    rc = first_is("[abc]+\0", "xxcabz\0", 2, 5, "class"); if (rc !== 0) { return rc; };
+    rc = first_is("[^a-z]+\0", "ab XY cd\0", 2, 6, "negated class"); if (rc !== 0) { return rc; };
+    rc = first_is("[a-z0-9_]+\0", "..foo_9!\0", 2, 7, "range class"); if (rc !== 0) { return rc; };
+    rc = first_is("\\d+\0", "ab123cd\0", 2, 5, "digit shorthand"); if (rc !== 0) { return rc; };
+    rc = first_is("\\w+\0", "foo bar\0", 0, 3, "word shorthand"); if (rc !== 0) { return rc; };
+    rc = first_is("\\s+\0", "ab \t\ncd\0", 2, 5, "space shorthand"); if (rc !== 0) { return rc; };
+    rc = first_is("\\D+\0", "12abc34\0", 2, 5, "non-digit"); if (rc !== 0) { return rc; };
+    rc = first_is("[[:alpha:]]+\0", "12abc!\0", 2, 5, "posix alpha"); if (rc !== 0) { return rc; };
+    rc = first_is("[[:xdigit:]]+\0", "zz1aF0zz\0", 2, 6, "posix xdigit"); if (rc !== 0) { return rc; };
+    rc = first_is("[[:^digit:]]+\0", "12abc\0", 2, 5, "posix negated"); if (rc !== 0) { return rc; };
+    rc = first_is("[a-z&&[^aeiou]]+\0", "aeioubcdf\0", 5, 9, "class intersection"); if (rc !== 0) { return rc; };
+    rc = first_is("[a-z--[aeiou]]+\0", "aeioubcdf\0", 5, 9, "class difference"); if (rc !== 0) { return rc; };
+    rc = first_is("[a-c~~b]+\0", "abbc\0", 0, 1, "class symdiff"); if (rc !== 0) { return rc; };
+    rc = first_is("[]]\0", "ab]cd\0", 2, 3, "leading bracket literal"); if (rc !== 0) { return rc; };
+    rc = first_is("[a-]+\0", "-a-b\0", 0, 3, "trailing dash literal"); if (rc !== 0) { return rc; };
+    rc = first_is("-a\0", "x-a\0", 1, 3, "escaped none literal"); if (rc !== 0) { return rc; };
+    rc = first_is("\\x41\\x{42}\0", "xAB\0", 1, 3, "hex escapes"); if (rc !== 0) { return rc; };
+    rc = first_is("\\.\\[\\]\0", "x.[]y\0", 1, 4, "punctuation escapes"); if (rc !== 0) { return rc; };
+
+    // Anchors and word boundaries.
+    rc = first_is("^abc\0", "abc\nabc\0", 0, 3, "line start"); if (rc !== 0) { return rc; };
+    rc = first_is("abc$\0", "abc\nabc\0", 0, 3, "line end"); if (rc !== 0) { return rc; };
+    rc = first_is("\\Aabc\0", "abc\nabc\0", 0, 3, "text start"); if (rc !== 0) { return rc; };
+    rc = first_is("\\bfoo\\b\0", "foobar foo\0", 7, 10, "word boundary"); if (rc !== 0) { return rc; };
+    rc = first_is("\\Bfoo\0", "afoo\0", 1, 4, "non-word boundary"); if (rc !== 0) { return rc; };
+    // Multiline false: anchors only match the whole haystack.
+    opt_default(@o);
+    o.multiline = false;
+    if (!do_compile(@p, "^abc\0", @o, @err[0])) { return fail("compile no-multi"); };
+    if (re_is_match(@p, "x\nabc", 5)) { re_free(@p); return fail("line start without multiline"); };
+    re_free(@p);
+
+    // Word-regexp and line-regexp wrappers.
+    opt_default(@o);
+    o.word = true;
+    if (!do_compile(@p, "foo-\0", @o, @err[0])) { return fail("compile word"); };
+    if (!re_is_match(@p, "foo-", 4)) { re_free(@p); return fail("word foo- alone"); };
+    if (re_is_match(@p, "xfoo-", 5)) { re_free(@p); return fail("word foo- prefix"); };
+    if (re_is_match(@p, "foo-x", 5)) { re_free(@p); return fail("word foo- suffix"); };
+    re_free(@p);
+    if (!do_compile(@p, "[a-z]+-?\0", @o, @err[0])) { return fail("compile word backoff"); };
+    if (!re_find(@p, "foo-bar", 7, 0, @m) | m.start !== 0 | m.end !== 3)
+    {
+        re_free(@p);
+        return fail("word backoff to shorter match");
+    };
+    re_free(@p);
+    opt_default(@o);
+    o.line_regexp = true;
+    if (!do_compile(@p, "abc\0", @o, @err[0])) { return fail("compile line"); };
+    if (re_is_match(@p, "xabc", 4)) { re_free(@p); return fail("line regexp partial"); };
+    if (!re_is_match(@p, "abc", 3)) { re_free(@p); return fail("line regexp whole"); };
+    re_free(@p);
+
+    // Case-insensitive, smart case and Unicode folding.
+    opt_default(@o);
+    o.case_insensitive = true;
+    if (!do_compile(@p, "abc\0", @o, @err[0])) { return fail("compile ci"); };
+    if (!re_is_match(@p, "xxABCyy", 7)) { re_free(@p); return fail("ci ascii"); };
+    re_free(@p);
+    if (!do_compile(@p, "café\0", @o, @err[0])) { return fail("compile ci unicode"); };
+    if (!re_is_match(@p, "CAFÉ", 5)) { re_free(@p); return fail("ci unicode"); };
+    re_free(@p);
+    opt_default(@o);
+    o.smart_case = true;
+    if (!do_compile(@p, "abc\0", @o, @err[0])) { return fail("compile smart lower"); };
+    if (!re_is_match(@p, "ABC", 3)) { re_free(@p); return fail("smart lower insensitive"); };
+    re_free(@p);
+    if (!do_compile(@p, "Abc\0", @o, @err[0])) { return fail("compile smart upper"); };
+    if (re_is_match(@p, "abc", 3)) { re_free(@p); return fail("smart upper sensitive"); };
+    if (!re_is_match(@p, "Abc", 3)) { re_free(@p); return fail("smart upper exact"); };
+    re_free(@p);
+    if (!do_compile(@p, "\\x41\0", @o, @err[0])) { return fail("compile smart hex"); };
+    if (re_is_match(@p, "a", 1)) { re_free(@p); return fail("smart hex upper"); };
+    re_free(@p);
+
+    // Unicode literals and classes under UTF-8 decoding.
+    rc = first_is("café\0", "xxcaféyy\0", 2, 7, "utf8 literal"); if (rc !== 0) { return rc; };
+    rc = first_is(".\0", "é\0", 0, 2, "dot consumes codepoint"); if (rc !== 0) { return rc; };
+    rc = first_is("\\w+\0", "éclair\0", 0, 7, "unicode word"); if (rc !== 0) { return rc; };
+    rc = first_is("[é]\0", "xé\0", 1, 3, "unicode class literal"); if (rc !== 0) { return rc; };
+    rc = first_is("[α-ω]+\0", "xαβγy\0", 1, 7, "greek range"); if (rc !== 0) { return rc; };
+    rc = first_is("\\d\0", "x٣\0", 1, 3, "arabic digit"); if (rc !== 0) { return rc; };
+
+    // Captures, including unset groups and repeated group last capture.
+    rc = cap_is("(a+)(b+)\0", "xxaaabbb\0", 1, 2, 5, "capture 1"); if (rc !== 0) { return rc; };
+    rc = cap_is("(a+)(b+)\0", "xxaaabbb\0", 2, 5, 8, "capture 2"); if (rc !== 0) { return rc; };
+    rc = cap_is("(a)?(b)\0", "b\0", 1, -1, -1, "unset capture"); if (rc !== 0) { return rc; };
+    rc = cap_is("(a)?(b)\0", "b\0", 2, 0, 1, "second capture"); if (rc !== 0) { return rc; };
+    rc = cap_is("((a)(b))\0", "ab\0", 2, 0, 1, "nested capture"); if (rc !== 0) { return rc; };
+    rc = cap_is("(?:x)(y)\0", "xy\0", 1, 1, 2, "non-capturing group"); if (rc !== 0) { return rc; };
+    rc = cap_is("(a)+\0", "aaa\0", 1, 2, 3, "repeated group last capture"); if (rc !== 0) { return rc; };
+    rc = cap_is("(?P<nom>a)(?<num>b)\0", "ab\0", 2, 1, 2, "named captures numbering"); if (rc !== 0) { return rc; };
+
+    // Inline flags.
+    rc = first_is("(?i)abc\0", "ABC\0", 0, 3, "inline i flag"); if (rc !== 0) { return rc; };
+    rc = first_is("(?i:ab)c\0", "ABc\0", 0, 3, "scoped i flag on"); if (rc !== 0) { return rc; };
+    // Scoped flags end at the group: the trailing c stays case-sensitive.
+    opt_default(@o);
+    if (!do_compile(@p, "(?i:ab)c\0", @o, @err[0])) { return fail("compile scoped i"); };
+    if (re_is_match(@p, "ABC", 3)) { re_free(@p); return fail("scoped i flag off"); };
+    re_free(@p);
+    rc = first_is("(?s)a.b\0", "a\nb\0", 0, 3, "inline s flag"); if (rc !== 0) { return rc; };
+    rc = first_is("(?m)^b\0", "a\nb\0", 2, 3, "inline m flag"); if (rc !== 0) { return rc; };
+
+    // Fixed strings.
+    opt_default(@o);
+    o.fixed_strings = true;
+    if (!do_compile(@p, "a.c\0", @o, @err[0])) { return fail("compile fixed"); };
+    if (re_is_match(@p, "abc", 3)) { re_free(@p); return fail("fixed metachar dot"); };
+    if (!re_is_match(@p, "xa.cy", 5)) { re_free(@p); return fail("fixed literal dot"); };
+    re_free(@p);
+    opt_default(@o);
+    o.fixed_strings = true;
+    o.word = true;
+    if (!do_compile(@p, "a.c\0", @o, @err[0])) { return fail("compile fixed word"); };
+    if (!re_is_match(@p, " a.c ", 5)) { re_free(@p); return fail("fixed word match"); };
+    if (re_is_match(@p, "a.cx", 4)) { re_free(@p); return fail("fixed word reject"); };
+    re_free(@p);
+
+    // Empty matches and iteration rules matching rg.
+    spans[0] = 0; spans[1] = 0;
+    spans[2] = 1; spans[3] = 2;
+    spans[4] = 3; spans[5] = 3;
+    rc = iter_spans("a*\0", "bab\n\0", @spans[0], 3, "a* empty iteration"); if (rc !== 0) { return rc; };
+    spans[0] = 0; spans[1] = 0;
+    spans[2] = 1; spans[3] = 1;
+    rc = iter_spans("x*\0", "ab\0", @spans[0], 2, "x* iteration"); if (rc !== 0) { return rc; };
+    spans[0] = 0; spans[1] = 3;
+    rc = iter_spans("abc\0", "abc\0", @spans[0], 1, "non-empty iteration"); if (rc !== 0) { return rc; };
+    rc = match_count("", "", 0, "empty haystack iteration"); if (rc !== 0) { return rc; };
+    rc = match_count("x*\0", "", 0, "empty x* iteration"); if (rc !== 0) { return rc; };
+
+    // Empty pattern matches empty strings for find/is_match without crashing.
+    opt_default(@o);
+    if (!do_compile(@p, "\0", @o, @err[0])) { return fail("compile empty pattern"); };
+    if (!re_find(@p, "", 0, 0, @m) | m.start !== 0 | m.end !== 0)
+    {
+        re_free(@p);
+        return fail("empty pattern empty haystack");
+    };
+    if (!re_find(@p, "ab", 2, 1, @m) | m.start !== 1 | m.end !== 1)
+    {
+        re_free(@p);
+        return fail("empty pattern at start offset");
+    };
+    re_free(@p);
+
+    // Invalid patterns give diagnostics.
+    rc = compile_fails("(\0", "unclosed group"); if (rc !== 0) { return rc; };
+    rc = compile_fails(")\0", "unopened group"); if (rc !== 0) { return rc; };
+    rc = compile_fails("[a\0", "unclosed class"); if (rc !== 0) { return rc; };
+    rc = compile_fails("a{\0", "bad quantifier"); if (rc !== 0) { return rc; };
+    rc = compile_fails("*\0", "missing repeat expr"); if (rc !== 0) { return rc; };
+    rc = compile_fails("a{2,1}\0", "reversed count"); if (rc !== 0) { return rc; };
+    rc = compile_fails("\\q\0", "bad escape"); if (rc !== 0) { return rc; };
+    rc = compile_fails("[z-a]\0", "reversed range"); if (rc !== 0) { return rc; };
+    rc = compile_fails("(?=a)\0", "lookahead unsupported"); if (rc !== 0) { return rc; };
+    rc = compile_fails("\\p{Greek}\0", "unicode property unsupported"); if (rc !== 0) { return rc; };
+    rc = compile_fails("[[:nope:]]\0", "bad posix"); if (rc !== 0) { return rc; };
+
+    // Long input: no crash, correct span near the end.
+    opt_default(@o);
+    if (!do_compile(@p, "needle\0", @o, @err[0])) { return fail("compile long"); };
+    byte* big = (byte*)fmalloc((size_t)200000);
+    int i;
+    for (i = 0; i < 199994; i++) { big[i] = (byte)'x'; };
+    big[199994] = (byte)'n'; big[199995] = (byte)'e'; big[199996] = (byte)'e';
+    big[199997] = (byte)'d'; big[199998] = (byte)'l'; big[199999] = (byte)'e';
+    if (!re_find(@p, big, 200000, 0, @m) | m.start !== 199994 | m.end !== 200000)
+    {
+        re_free(@p);
+        ffree((void*)big);
+        return fail("long input find");
+    };
+    re_free(@p);
+    ffree((void*)big);
+
+    // Invalid UTF-8 haystack bytes are handled without crashing.
+    byte[3] inv;
+    inv[0] = (byte)'a';
+    inv[1] = (byte)255;
+    inv[2] = (byte)'b';
+    opt_default(@o);
+    if (!do_compile(@p, "a\0", @o, @err[0])) { return fail("compile invalid utf8"); };
+    if (!re_is_match(@p, @inv[0], 3)) { re_free(@p); return fail("invalid utf8 match"); };
+    re_free(@p);
+    opt_default(@o);
+    if (!do_compile(@p, ".\0", @o, @err[0])) { return fail("compile invalid utf8 dot"); };
+    if (!re_find(@p, @inv[0], 3, 0, @m) | m.start !== 0 | m.end !== 1)
+    {
+        re_free(@p);
+        return fail("dot skips leading invalid byte");
+    };
+    re_free(@p);
+
+    // --no-unicode byte mode.
+    opt_default(@o);
+    o.unicode = false;
+    if (!do_compile(@p, "\\w+\0", @o, @err[0])) { return fail("compile bytes"); };
+    if (re_is_match(@p, "é", 2)) { re_free(@p); return fail("bytes mode non-ascii not word"); };
+    if (!re_is_match(@p, "abc123", 6)) { re_free(@p); return fail("bytes mode ascii word"); };
+    re_free(@p);
+    opt_default(@o);
+    o.unicode = false;
+    if (!do_compile(@p, "é\0", @o, @err[0])) { return fail("compile bytes literal"); };
+    if (!re_find(@p, "é", 2, 0, @m) | m.start !== 0 | m.end !== 2)
+    {
+        re_free(@p);
+        return fail("bytes mode literal bytes");
+    };
+    re_free(@p);
+    // Non-ASCII literals inside a class are rejected in byte mode like rg.
+    if (do_compile(@p, "[é]\0", @o, @err[0]))
+    {
+        re_free(@p);
+        return fail("bytes mode class unicode literal accepted");
+    };
+
+    println("regex tests passed");
+    return 0;
+};

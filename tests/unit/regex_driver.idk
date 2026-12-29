@@ -1,0 +1,182 @@
+// Test driver for the pattern engine (step 07). Reads the haystack from
+// stdin and exercises the public regex API.
+//
+// Usage: regex_driver [options] [--spans|--captures|--first|--is-match] PATTERN
+// Options: -i -S -w -x -F -U(multiline) --dotall --no-unicode --crlf
+
+#import <standard.idk>;
+#import "src/io/buffer.idk";
+#import "src/pattern/regex.idk";
+
+using standard::io::console;
+using rgbuf;
+using rgpat;
+
+extern
+{
+    def !!
+        read(int, void*, size_t) -> long,
+        write(int, void*, size_t) -> long;
+};
+
+def c_len(byte* s) -> int
+{
+    int n;
+    while (s[n] !== (byte)0) { n++; };
+    return n;
+};
+
+def c_eq(byte* a, byte* b) -> bool
+{
+    int i = 0;
+    while (a[i] !== (byte)0 & a[i] == b[i]) { i++; };
+    return a[i] == b[i];
+};
+
+def read_stdin(ByteBuf* buf) -> bool
+{
+    byte[65536] chunk;
+    long n;
+    while (true)
+    {
+        n = read(0, @chunk[0], (size_t)65536);
+        if (n < (long)0) { return false; };
+        if (n == (long)0) { return true; };
+        if (!bb_append(buf, @chunk[0], (int)n)) { return false; };
+    };
+    return true;
+};
+
+def print_int(int v) -> void
+{
+    byte[32] tmp;
+    int n = 0;
+    int i;
+    if (v < 0)
+    {
+        byte[2] minus;
+        minus[0] = (byte)'-';
+        write(1, @minus[0], (size_t)1);
+        v = -v;
+    };
+    if (v == 0)
+    {
+        tmp[0] = (byte)'0';
+        write(1, @tmp[0], (size_t)1);
+        return;
+    };
+    while (v > 0 & n < 31)
+    {
+        tmp[n] = (byte)((v % 10) + 48);
+        v = v / 10;
+        n++;
+    };
+    byte[32] rev;
+    for (i = 0; i < n; i++) { rev[i] = tmp[n - 1 - i]; };
+    write(1, @rev[0], (size_t)n);
+};
+
+def print_sp(int v) -> void
+{
+    print_int(v);
+    write(1, " ", (size_t)1);
+};
+
+def main(int argc, byte** argv) -> int
+{
+    ReOptions o;
+    ReProgram prog;
+    ReMatch m;
+    ReIter it;
+    byte[1024] err;
+    ByteBuf inbuf;
+    byte* pattern = (byte*)0;
+    int mode = 0; // 0 spans, 1 captures, 2 first, 3 is-match
+    int i;
+    bool ok;
+
+    re_options_init(@o);
+    o.multiline = true;
+    for (i = 1; i < argc; i++)
+    {
+        byte* a = argv[i];
+        if (c_eq(a, "-i\0")) { o.case_insensitive = true; }
+        elif (c_eq(a, "-S\0")) { o.smart_case = true; }
+        elif (c_eq(a, "-w\0")) { o.word = true; }
+        elif (c_eq(a, "-x\0")) { o.line_regexp = true; }
+        elif (c_eq(a, "-F\0")) { o.fixed_strings = true; }
+        elif (c_eq(a, "-U\0")) { o.multiline = true; }
+        elif (c_eq(a, "--no-multiline\0")) { o.multiline = false; }
+        elif (c_eq(a, "--dotall\0")) { o.dotall = true; }
+        elif (c_eq(a, "--no-unicode\0")) { o.unicode = false; }
+        elif (c_eq(a, "--crlf\0")) { o.crlf = true; }
+        elif (c_eq(a, "--spans\0")) { mode = 0; }
+        elif (c_eq(a, "--captures\0")) { mode = 1; }
+        elif (c_eq(a, "--first\0")) { mode = 2; }
+        elif (c_eq(a, "--is-match\0")) { mode = 3; }
+        else { pattern = a; };
+    };
+    if (pattern == (byte*)0) { return 2; };
+    if (!bb_init(@inbuf, 65536)) { return 2; };
+    if (!read_stdin(@inbuf)) { bb_free(@inbuf); return 2; };
+    ok = re_compile(@prog, pattern, c_len(pattern), @o, @err[0], 1024);
+    if (!ok)
+    {
+        write(2, @err[0], (size_t)c_len(@err[0]));
+        write(2, "\n", (size_t)1);
+        bb_free(@inbuf);
+        return 2;
+    };
+    if (mode == 3)
+    {
+        if (re_is_match(@prog, inbuf.buf, inbuf.len)) { println("1"); } else { println("0"); };
+    }
+    elif (mode == 2)
+    {
+        if (re_find(@prog, inbuf.buf, inbuf.len, 0, @m))
+        {
+            print_sp(m.start);
+            print_int(m.end);
+            write(1, "\n", (size_t)1);
+        }
+        else
+        {
+            println("none");
+        };
+    }
+    else
+    {
+        re_iter_init(@it, 0);
+        while (re_iter_next(@prog, inbuf.buf, inbuf.len, @it, @m))
+        {
+            if (mode == 0)
+            {
+                print_sp(m.start);
+                print_int(m.end);
+                write(1, "\n", (size_t)1);
+            }
+            else
+            {
+                int g;
+                write(1, "M ", (size_t)2);
+                print_sp(m.start);
+                print_int(m.end);
+                write(1, "\n", (size_t)1);
+                for (g = 1; g <= m.ngroups; g++)
+                {
+                    int gs;
+                    int ge;
+                    re_match_group(@m, g, @gs, @ge);
+                    write(1, "G ", (size_t)2);
+                    print_sp(g);
+                    print_sp(gs);
+                    print_int(ge);
+                    write(1, "\n", (size_t)1);
+                };
+            };
+        };
+    };
+    re_free(@prog);
+    bb_free(@inbuf);
+    return 0;
+};

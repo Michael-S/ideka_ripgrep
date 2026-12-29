@@ -3,10 +3,49 @@
 #import <standard.idk>;
 #import "src/cli/cli.idk";
 #import "src/walk/walker.idk";
+#import "src/pattern/regex.idk";
 
 using standard::io::console;
 using rgcli;
 using rgwalk;
+using rgpat;
+
+def regex_options_from_cli(Options* o, ReOptions* r) -> void
+{
+    re_options_init(r);
+    r.case_insensitive = o.case_mode == 2;
+    r.smart_case = o.case_mode == 3;
+    r.word = o.word_regexp;
+    r.line_regexp = o.line_regexp;
+    r.fixed_strings = o.fixed_strings;
+    // ripgrep searches line by line by default; ^ and $ match line boundaries
+    // in both line mode and -U multiline mode.
+    r.multiline = true;
+    r.dotall = o.multiline_dotall;
+    r.unicode = o.unicode;
+    r.crlf = o.crlf;
+};
+
+// Compile every pattern before searching so invalid regexes exit 2 with a
+// diagnostic, exactly like rg. Search execution itself arrives in step 09.
+def validate_patterns(Options* o) -> bool
+{
+    ReOptions ro;
+    ReProgram prog;
+    byte[1024] err;
+    int i;
+    regex_options_from_cli(o, @ro);
+    for (i = 0; i < o.n_patterns; i++)
+    {
+        if (!re_compile(@prog, o.patterns[i], c_len(o.patterns[i]), @ro, @err[0], 1024))
+        {
+            print_error(@err[0]);
+            return false;
+        };
+        re_free(@prog);
+    };
+    return true;
+};
 
 def main(int argc, byte** argv) -> int
 {
@@ -51,6 +90,11 @@ def main(int argc, byte** argv) -> int
     if (o.files_mode)
     {
         return run_files(@o);
+    };
+
+    if (!validate_patterns(@o))
+    {
+        return 2;
     };
 
     print_error("search pipeline is not implemented yet (step 09)");

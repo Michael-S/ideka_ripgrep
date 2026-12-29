@@ -68,7 +68,7 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 04 | implemented | Recursive walker, glob/type filters, sorting, `--files`, `--type-list`; ignore files remain a no-op hook for step 05. |
 | 05 | implemented | Ignore engine (.gitignore/.ignore/.rgignore, parent dirs, info/exclude, global ignore, `--ignore-file`, all ignore flags); differential fixture suite passes. |
 | 06 | implemented | Buffered streaming LineReader (files/fd/stdin/memory/ByteSource hook), arbitrary-length lines, CRLF, `--null-data`, byte scan helpers, binary detection policy and message; differential binary tests pass. |
-| 07 | planned | Next in plan order. |
+| 07 | implemented | Parser -> AST -> bytecode -> Pike VM in `src/pattern/regex.idk`; captures, classes/POSIX/set ops, Unicode folding tables, `-i/-S/-w/-x/-F`, multiline/dotall, byte mode, CLI invalid-pattern exit 2; design in `doc/regex-design.md`; differential corpus 3039/3039 vs rg. |
 | 08 | planned | |
 | 09 | planned | |
 | 10 | planned | |
@@ -79,11 +79,12 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 15 | planned | |
 | 16 | planned | |
 
-Next unimplemented step: **07 — Core Regex Engine** (depends on 02, which is
-implemented). Step 06 provides the low-level streaming layer in
-`src/io/buffer.idk` for the search pipeline in step 09; step 07 now builds the
-Rust-regex-compatible matcher on top of it. Steps 08 and later remain in
-dependency order (08 needs 07; 09 needs 03, 04, 05, 06, and 07).
+Next unimplemented step: **08 — PCRE2 Mode** (depends on 07, which is
+implemented). The default regex engine is ready for the search pipeline in
+step 09 (`re_compile`/`re_find`/`re_find_at`/`re_iter_*` API in
+`src/pattern/regex.idk`). Step 08 adds PCRE2 via libpcre2 FFI for patterns the
+default engine intentionally rejects (look-around, backreferences, `\p{...}`);
+steps 09 and later remain in dependency order (09 needs 03, 04, 05, 06, 07).
 
 ## Global definition of done
 

@@ -1,0 +1,3015 @@
+// Rust-regex-compatible pattern engine for ideka-rg (step 07).
+//
+// Architecture: parser -> AST -> bytecode -> Pike VM with capture slots.
+// See doc/regex-design.md for the design and the supported syntax tables.
+//
+// The engine decodes UTF-8 on the fly when unicode mode is enabled (the
+// default); with --no-unicode it matches raw bytes. Character classes are
+// stored as sorted inclusive code point ranges and all matching is
+// leftmost-first, like Rust's regex crate.
+
+#ifndef IDEKA_RG_REGEX
+#def IDEKA_RG_REGEX 1;
+
+#import <standard.idk>;
+#import "src/pattern/unicode.idk";
+
+using rguni;
+
+namespace rgpat
+{
+    #def RE_MAX_INST 65536;
+    #def RE_MAX_GROUPS 63;
+    #def RE_MAX_SLOTS 128;
+    #def RE_MAX_RANGES 65536;
+    #def RE_MAX_CLASSES 4096;
+    #def RE_MAX_AST 65536;
+    #def RE_MAX_NEST 200;
+    #def RE_MAX_REPEAT 100000;
+    #def RE_MAX_VM_CELLS 8000000;
+    #def RE_IMG_PAIRS 4096;
+    #def RE_INVALID_BASE 4194304;
+
+    // ------------------------------------------------------------------
+    // Public option / result structs
+    // ------------------------------------------------------------------
+
+    struct ReOptions
+    {
+        bool case_insensitive;
+        bool smart_case;
+        bool word;
+        bool line_regexp;
+        bool fixed_strings;
+        bool multiline;
+        bool dotall;
+        bool unicode;
+        bool crlf;
+    };
+
+    struct ReMatch
+    {
+        int start;
+        int end;
+        int ngroups;
+        int[RE_MAX_SLOTS] slots;
+    };
+
+    struct ReIter
+    {
+        int pos;
+        int last_end;
+        bool done;
+    };
+
+    // ------------------------------------------------------------------
+    // Program, instruction and class storage
+    // ------------------------------------------------------------------
+
+    #def OP_CHAR 1;
+    #def OP_CLASS 2;
+    #def OP_ANY 3;
+    #def OP_SPLIT 4;
+    #def OP_JMP 5;
+    #def OP_SAVE 6;
+    #def OP_ASSERT 7;
+    #def OP_MATCH 8;
+
+    #def AS_BOT 1;
+    #def AS_EOT 2;
+    #def AS_BOL 3;
+    #def AS_EOL 4;
+    #def AS_WB 5;
+    #def AS_NWB 6;
+    #def AS_WSTART 7;
+    #def AS_WEND 8;
+
+    struct ReRange
+    {
+        int lo;
+        int hi;
+    };
+
+    struct ReClass
+    {
+        int off;
+        int n;
+        int upper;
+    };
+
+    struct ReInst
+    {
+        int op;
+        int x;
+        int y;
+        int z;
+    };
+
+    struct ReThreadList
+    {
+        int* pcs;
+        int* slots;
+        int* seen;
+        int n;
+        int cap;
+        int nslots;
+        int gen;
+    };
+
+    struct ReProgram
+    {
+        ReInst* inst;
+        int ninst;
+        int inst_cap;
+        ReRange* ranges;
+        int nranges;
+        int ranges_cap;
+        ReClass* classes;
+        int nclasses;
+        int classes_cap;
+        int ngroups;
+        int nslots;
+        int start_pc;
+        bool unicode;
+        bool crlf;
+        bool vm_ready;
+        ReThreadList l1;
+        ReThreadList l2;
+    };
+
+    // Character ranges builder used while parsing classes.
+    struct RangeBuf
+    {
+        ReRange* r;
+        int n;
+        int cap;
+        int upper;
+    };
+
+    // ------------------------------------------------------------------
+    // AST
+    // ------------------------------------------------------------------
+
+    #def NK_EMPTY 0;
+    #def NK_CHAR 1;
+    #def NK_CLASS 2;
+    #def NK_ANY 3;
+    #def NK_ASSERT 4;
+    #def NK_CONCAT 5;
+    #def NK_ALT 6;
+    #def NK_REPEAT 7;
+    #def NK_GROUP 8;
+
+    struct RNode
+    {
+        int kind;
+        int cp;
+        int cls;
+        int ci;
+        int dotall;
+        int child;
+        int sibling;
+        int min;
+        int max;
+        int greedy;
+        int group;
+    };
+
+    // Parser and compilation context.
+    struct ReParse
+    {
+        ReProgram* prog;
+        byte* pat;
+        int plen;
+        int pos;
+        bool unicode;
+        bool crlf;
+        bool ci;
+        bool multi;
+        bool dotall;
+        bool swap_greed;
+        byte* err;
+        int errcap;
+        bool failed;
+        RNode* nodes;
+        int nnodes;
+        int nodes_cap;
+        int next_group;
+        int depth;
+        int* img_buf;
+    };
+
+    // ------------------------------------------------------------------
+    // Forward declarations
+    // ------------------------------------------------------------------
+
+    def rb_init(RangeBuf* b, int cap0) -> bool;
+    def rb_free(RangeBuf* b) -> void;
+    def rb_add(RangeBuf* b, int lo, int hi) -> bool;
+    def rb_qsort(ReRange* a, int lo, int hi) -> void;
+    def rb_normalize(RangeBuf* b) -> void;
+    def rb_union_into(RangeBuf* dst, RangeBuf* src) -> bool;
+    def rb_complement_into(RangeBuf* src, int maxcp, RangeBuf* out) -> bool;
+    def rb_intersect_into(RangeBuf* a, RangeBuf* b, RangeBuf* out) -> bool;
+    def rb_diff_into(RangeBuf* a, RangeBuf* b, RangeBuf* out) -> bool;
+    def rb_symdiff_into(RangeBuf* a, RangeBuf* b, RangeBuf* out) -> bool;
+    def rb_take(RangeBuf* dst, RangeBuf* src) -> void;
+
+    def perr(ReParse* p, byte* msg, int at) -> void;
+    def ast_new(ReParse* p, int kind) -> int;
+    def ast_append(ReParse* p, int* head, int* tail, int child) -> void;
+    def ast_wrap_seq(ReParse* p, int* items, int n) -> int;
+
+    def parse_alt(ReParse* p) -> int;
+    def parse_concat(ReParse* p) -> int;
+    def parse_repeat(ReParse* p) -> int;
+    def parse_atom(ReParse* p) -> int;
+    def parse_group_body(ReParse* p, int startpos, bool old_ci, bool old_multi, bool old_dotall, bool old_swap) -> int;
+    def parse_escape_atom(ReParse* p) -> int;
+    def parse_hex_escape(ReParse* p, int digits) -> int;
+    def class_node_from_buf(ReParse* p, RangeBuf* b) -> int;
+
+    def class_parse_bracket(ReParse* p, RangeBuf* out) -> bool;
+    def class_parse_symdiff(ReParse* p, RangeBuf* out) -> bool;
+    def class_parse_diff(ReParse* p, RangeBuf* out) -> bool;
+    def class_parse_intersect(ReParse* p, RangeBuf* out) -> bool;
+    def class_parse_union(ReParse* p, RangeBuf* out) -> bool;
+    def class_parse_item(ReParse* p, RangeBuf* out, bool first) -> bool;
+    def class_parse_escape(ReParse* p, RangeBuf* out) -> bool;
+    def class_parse_range_endpoint(ReParse* p, int* cp) -> bool;
+    def class_add_char(ReParse* p, RangeBuf* b, int cp) -> bool;
+    def class_add_range_closed(ReParse* p, RangeBuf* b, int lo, int hi, int depth) -> bool;
+    def class_add_range(ReParse* p, RangeBuf* b, int lo, int hi) -> bool;
+    def class_add_shorthand(ReParse* p, RangeBuf* b, int kind, bool negated) -> bool;
+    def class_add_posix(ReParse* p, RangeBuf* b, byte* name, int len, bool negated) -> bool;
+    def class_add_nested(ReParse* p, RangeBuf* b) -> bool;
+
+    def ast_has_upper(ReParse* p, int idx) -> bool;
+    def emit_inst(ReParse* p, int op, int x, int y, int z) -> int;
+    def compile_node(ReParse* p, int node, int cont) -> int;
+    def compile_list(ReParse* p, int first, int cont) -> int;
+
+    def utf8_decode(byte* s, int len, int pos, int* cp_out) -> int;
+    def cp_char_eq(int a, int b, bool ci, bool unicode) -> bool;
+    def cp_is_word(int cp, bool unicode) -> bool;
+    def word_before(ReProgram* p, byte* hay, int len, int sp) -> bool;
+    def word_at(ReProgram* p, byte* hay, int len, int sp) -> bool;
+    def class_contains(ReProgram* p, int cls, int cp) -> bool;
+    def vm_assert_ok(ReProgram* p, int kind, int sp, byte* hay, int len) -> bool;
+    def vm_char_match(ReProgram* p, int pc, byte* hay, int len, int sp) -> int;
+    def vm_add_thread_rec(ReProgram* p, ReThreadList* list, int pc, int* work, int sp, byte* hay, int len) -> void;
+    def vm_add_thread(ReProgram* p, ReThreadList* list, int pc, int* slots, int sp, byte* hay, int len) -> void;
+    def tl_init(ReThreadList* t, int cap, int nslots) -> bool;
+    def tl_free(ReThreadList* t) -> void;
+    def tl_clear(ReThreadList* t) -> void;
+    def re_find_at(ReProgram* p, byte* hay, int len, int start, ReMatch* m) -> bool;
+
+    // ------------------------------------------------------------------
+    // Small string helpers
+    // ------------------------------------------------------------------
+
+    def r_strlen(byte* s) -> int
+    {
+        int n = 0;
+        while (s[n] !== (byte)0) { n++; };
+        return n;
+    };
+
+    def err_append(byte* buf, int cap, int* len, byte* s) -> void
+    {
+        int i = 0;
+        int n = *len;
+        while (s[i] !== (byte)0 & n < cap - 1)
+        {
+            buf[n] = s[i];
+            n++;
+            i++;
+        };
+        buf[n] = (byte)0;
+        *len = n;
+    };
+
+    def err_putc(byte* buf, int cap, int* len, byte c) -> void
+    {
+        int n = *len;
+        if (n < cap - 1)
+        {
+            buf[n] = c;
+            n++;
+            buf[n] = (byte)0;
+            *len = n;
+        };
+    };
+
+    def perr(ReParse* p, byte* msg, int at) -> void
+    {
+        int n = 0;
+        int i;
+        int col;
+        int lim;
+        if (p.failed) { return; };
+        p.failed = true;
+        if (p.errcap <= 0) { return; };
+        err_append(p.err, p.errcap, @n, "regex parse error:\n    (?:");
+        lim = p.plen;
+        if (lim > 200) { lim = 200; };
+        for (i = 0; i < lim; i++) { err_putc(p.err, p.errcap, @n, p.pat[i]); };
+        err_append(p.err, p.errcap, @n, ")\n    ");
+        col = 4 + 3 + at;
+        if (col > 300) { col = 300; };
+        for (i = 0; i < col; i++) { err_putc(p.err, p.errcap, @n, (byte)' '); };
+        err_putc(p.err, p.errcap, @n, (byte)'^');
+        err_append(p.err, p.errcap, @n, "\nerror: ");
+        err_append(p.err, p.errcap, @n, msg);
+    };
+
+    // ------------------------------------------------------------------
+    // Range buffer
+    // ------------------------------------------------------------------
+
+    def rb_init(RangeBuf* b, int cap0) -> bool
+    {
+        if (cap0 < 1) { cap0 = 1; };
+        b.r = (ReRange*)fmalloc((size_t)((sizeof(ReRange) / 8) * cap0));
+        if (b.r == (ReRange*)0) { b.n = 0; b.cap = 0; b.upper = 0; return false; };
+        b.n = 0;
+        b.cap = cap0;
+        b.upper = 0;
+        return true;
+    };
+
+    def rb_free(RangeBuf* b) -> void
+    {
+        if (b.r !== (ReRange*)0) { ffree((void*)b.r); };
+        b.r = (ReRange*)0;
+        b.n = 0;
+        b.cap = 0;
+        b.upper = 0;
+    };
+
+    def rb_take(RangeBuf* dst, RangeBuf* src) -> void
+    {
+        dst.r = src.r;
+        dst.n = src.n;
+        dst.cap = src.cap;
+        dst.upper = src.upper;
+        src.r = (ReRange*)0;
+        src.n = 0;
+        src.cap = 0;
+        src.upper = 0;
+    };
+
+    def rb_add(RangeBuf* b, int lo, int hi) -> bool
+    {
+        int cap;
+        ReRange* nr;
+        int i;
+        if (lo > hi) { return true; };
+        if (b.n >= b.cap)
+        {
+            cap = b.cap;
+            if (cap < 1) { cap = 4; };
+            if (cap > RE_MAX_RANGES / 2) { cap = RE_MAX_RANGES; } else { cap = cap * 2; };
+            if (cap <= b.n) { return false; };
+            nr = (ReRange*)fmalloc((size_t)((sizeof(ReRange) / 8) * cap));
+            if (nr == (ReRange*)0) { return false; };
+            for (i = 0; i < b.n; i++) { nr[i].lo = b.r[i].lo; nr[i].hi = b.r[i].hi; };
+            if (b.r !== (ReRange*)0) { ffree((void*)b.r); };
+            b.r = nr;
+            b.cap = cap;
+        };
+        b.r[b.n].lo = lo;
+        b.r[b.n].hi = hi;
+        b.n = b.n + 1;
+        return true;
+    };
+
+    def rb_qsort(ReRange* a, int lo, int hi) -> void
+    {
+        int i;
+        int j;
+        int plo;
+        int phi;
+        int tlo;
+        int thi;
+        if (lo >= hi) { return; };
+        plo = a[lo + (hi - lo) / 2].lo;
+        phi = a[lo + (hi - lo) / 2].hi;
+        i = lo;
+        j = hi;
+        while (i <= j)
+        {
+            while (a[i].lo < plo | (a[i].lo == plo & a[i].hi < phi)) { i++; };
+            while (a[j].lo > plo | (a[j].lo == plo & a[j].hi > phi)) { j--; };
+            if (i <= j)
+            {
+                tlo = a[i].lo;
+                thi = a[i].hi;
+                a[i].lo = a[j].lo;
+                a[i].hi = a[j].hi;
+                a[j].lo = tlo;
+                a[j].hi = thi;
+                i++;
+                j--;
+            };
+        };
+        if (lo < j) { rb_qsort(a, lo, j); };
+        if (i < hi) { rb_qsort(a, i, hi); };
+    };
+
+    def rb_normalize(RangeBuf* b) -> void
+    {
+        int i;
+        int w;
+        int cur_lo;
+        int cur_hi;
+        if (b.n <= 1) { return; };
+        rb_qsort(b.r, 0, b.n - 1);
+        w = 0;
+        i = 0;
+        while (i < b.n)
+        {
+            cur_lo = b.r[i].lo;
+            cur_hi = b.r[i].hi;
+            i++;
+            while (i < b.n & b.r[i].lo <= cur_hi + 1)
+            {
+                if (b.r[i].hi > cur_hi) { cur_hi = b.r[i].hi; };
+                i++;
+            };
+            b.r[w].lo = cur_lo;
+            b.r[w].hi = cur_hi;
+            w++;
+        };
+        b.n = w;
+    };
+
+    def rb_union_into(RangeBuf* dst, RangeBuf* src) -> bool
+    {
+        int i;
+        for (i = 0; i < src.n; i++)
+        {
+            if (!rb_add(dst, src.r[i].lo, src.r[i].hi)) { return false; };
+        };
+        if (src.upper) { dst.upper = 1; };
+        return true;
+    };
+
+    def rb_complement_into(RangeBuf* src, int maxcp, RangeBuf* out) -> bool
+    {
+        int i;
+        int cur = 0;
+        out.n = 0;
+        out.upper = src.upper;
+        for (i = 0; i < src.n; i++)
+        {
+            if (src.r[i].lo > cur)
+            {
+                if (!rb_add(out, cur, src.r[i].lo - 1)) { return false; };
+            };
+            if (src.r[i].hi + 1 > cur) { cur = src.r[i].hi + 1; };
+        };
+        if (cur <= maxcp)
+        {
+            if (!rb_add(out, cur, maxcp)) { return false; };
+        };
+        return true;
+    };
+
+    def rb_intersect_into(RangeBuf* a, RangeBuf* b, RangeBuf* out) -> bool
+    {
+        int i = 0;
+        int j = 0;
+        int lo;
+        int hi;
+        out.n = 0;
+        out.upper = a.upper | b.upper;
+        while (i < a.n & j < b.n)
+        {
+            lo = a.r[i].lo;
+            if (b.r[j].lo > lo) { lo = b.r[j].lo; };
+            hi = a.r[i].hi;
+            if (b.r[j].hi < hi) { hi = b.r[j].hi; };
+            if (lo <= hi)
+            {
+                if (!rb_add(out, lo, hi)) { return false; };
+            };
+            if (a.r[i].hi < b.r[j].hi) { i++; } else { j++; };
+        };
+        return true;
+    };
+
+    def rb_diff_into(RangeBuf* a, RangeBuf* b, RangeBuf* out) -> bool
+    {
+        int i = 0;
+        int j = 0;
+        int cur;
+        int hi;
+        out.n = 0;
+        out.upper = a.upper | b.upper;
+        while (i < a.n)
+        {
+            cur = a.r[i].lo;
+            hi = a.r[i].hi;
+            while (j < b.n & b.r[j].hi < cur) { j++; };
+            while (j < b.n & b.r[j].lo <= hi)
+            {
+                if (b.r[j].lo > cur)
+                {
+                    if (!rb_add(out, cur, b.r[j].lo - 1)) { return false; };
+                };
+                if (b.r[j].hi >= hi)
+                {
+                    cur = hi + 1;
+                    break;
+                };
+                cur = b.r[j].hi + 1;
+                j++;
+            };
+            if (cur <= hi)
+            {
+                if (!rb_add(out, cur, hi)) { return false; };
+            };
+            i++;
+        };
+        return true;
+    };
+
+    def rb_symdiff_into(RangeBuf* a, RangeBuf* b, RangeBuf* out) -> bool
+    {
+        RangeBuf d1;
+        RangeBuf d2;
+        out.n = 0;
+        out.upper = a.upper | b.upper;
+        if (!rb_init(@d1, 4)) { return false; };
+        if (!rb_init(@d2, 4)) { rb_free(@d1); return false; };
+        if (!rb_diff_into(a, b, @d1) | !rb_diff_into(b, a, @d2) |
+            !rb_union_into(out, @d1) | !rb_union_into(out, @d2))
+        {
+            rb_free(@d1);
+            rb_free(@d2);
+            return false;
+        };
+        rb_free(@d1);
+        rb_free(@d2);
+        return true;
+    };
+
+    // ------------------------------------------------------------------
+    // Program storage helpers
+    // ------------------------------------------------------------------
+
+    def prog_init(ReProgram* p) -> void
+    {
+        p.inst = (ReInst*)0;
+        p.ninst = 0;
+        p.inst_cap = 0;
+        p.ranges = (ReRange*)0;
+        p.nranges = 0;
+        p.ranges_cap = 0;
+        p.classes = (ReClass*)0;
+        p.nclasses = 0;
+        p.classes_cap = 0;
+        p.ngroups = 0;
+        p.nslots = 0;
+        p.start_pc = -1;
+        p.unicode = true;
+        p.crlf = false;
+        p.vm_ready = false;
+        p.l1.pcs = (int*)0;
+        p.l1.slots = (int*)0;
+        p.l1.seen = (int*)0;
+        p.l1.n = 0;
+        p.l1.cap = 0;
+        p.l1.nslots = 0;
+        p.l1.gen = 0;
+        p.l2.pcs = (int*)0;
+        p.l2.slots = (int*)0;
+        p.l2.seen = (int*)0;
+        p.l2.n = 0;
+        p.l2.cap = 0;
+        p.l2.nslots = 0;
+        p.l2.gen = 0;
+    };
+
+    def tl_free(ReThreadList* t) -> void
+    {
+        if (t.pcs !== (int*)0) { ffree((void*)t.pcs); };
+        if (t.slots !== (int*)0) { ffree((void*)t.slots); };
+        if (t.seen !== (int*)0) { ffree((void*)t.seen); };
+        t.pcs = (int*)0;
+        t.slots = (int*)0;
+        t.seen = (int*)0;
+        t.n = 0;
+        t.cap = 0;
+        t.nslots = 0;
+        t.gen = 0;
+    };
+
+    def re_prog_free(ReProgram* p) -> void
+    {
+        if (p.inst !== (ReInst*)0) { ffree((void*)p.inst); };
+        if (p.ranges !== (ReRange*)0) { ffree((void*)p.ranges); };
+        if (p.classes !== (ReClass*)0) { ffree((void*)p.classes); };
+        tl_free(@p.l1);
+        tl_free(@p.l2);
+        prog_init(p);
+    };
+
+    def prog_clear_pattern(ReProgram* p) -> void
+    {
+        if (p.inst !== (ReInst*)0) { ffree((void*)p.inst); };
+        if (p.ranges !== (ReRange*)0) { ffree((void*)p.ranges); };
+        if (p.classes !== (ReClass*)0) { ffree((void*)p.classes); };
+        p.inst = (ReInst*)0;
+        p.ninst = 0;
+        p.inst_cap = 0;
+        p.ranges = (ReRange*)0;
+        p.nranges = 0;
+        p.ranges_cap = 0;
+        p.classes = (ReClass*)0;
+        p.nclasses = 0;
+        p.classes_cap = 0;
+        p.ngroups = 0;
+    };
+
+    def prog_append_class(ReParse* p, RangeBuf* b) -> int
+    {
+        ReProgram* g = p.prog;
+        ReRange* nr;
+        ReClass* nc;
+        int i;
+        int cap;
+        int off;
+        int idx;
+        rb_normalize(b);
+        if (g.nranges + b.n > RE_MAX_RANGES)
+        {
+            perr(p, "compiled regex exceeds size limit", p.pos);
+            return -1;
+        };
+        if (g.nclasses >= RE_MAX_CLASSES)
+        {
+            perr(p, "compiled regex exceeds size limit", p.pos);
+            return -1;
+        };
+        if (g.nranges + b.n > g.ranges_cap)
+        {
+            cap = g.ranges_cap;
+            if (cap < 16) { cap = 16; };
+            while (cap < g.nranges + b.n)
+            {
+                if (cap > RE_MAX_RANGES / 2) { cap = RE_MAX_RANGES; break; };
+                cap = cap * 2;
+            };
+            nr = (ReRange*)fmalloc((size_t)((sizeof(ReRange) / 8) * cap));
+            if (nr == (ReRange*)0) { perr(p, "out of memory", p.pos); return -1; };
+            for (i = 0; i < g.nranges; i++) { nr[i].lo = g.ranges[i].lo; nr[i].hi = g.ranges[i].hi; };
+            if (g.ranges !== (ReRange*)0) { ffree((void*)g.ranges); };
+            g.ranges = nr;
+            g.ranges_cap = cap;
+        };
+        off = g.nranges;
+        for (i = 0; i < b.n; i++)
+        {
+            g.ranges[off + i].lo = b.r[i].lo;
+            g.ranges[off + i].hi = b.r[i].hi;
+        };
+        g.nranges = off + b.n;
+        if (g.nclasses >= g.classes_cap)
+        {
+            cap = g.classes_cap;
+            if (cap < 8) { cap = 8; };
+            while (cap <= g.nclasses)
+            {
+                if (cap > RE_MAX_CLASSES / 2) { cap = RE_MAX_CLASSES; break; };
+                cap = cap * 2;
+            };
+            nc = (ReClass*)fmalloc((size_t)((sizeof(ReClass) / 8) * cap));
+            if (nc == (ReClass*)0) { perr(p, "out of memory", p.pos); return -1; };
+            for (i = 0; i < g.nclasses; i++)
+            {
+                nc[i].off = g.classes[i].off;
+                nc[i].n = g.classes[i].n;
+                nc[i].upper = g.classes[i].upper;
+            };
+            if (g.classes !== (ReClass*)0) { ffree((void*)g.classes); };
+            g.classes = nc;
+            g.classes_cap = cap;
+        };
+        idx = g.nclasses;
+        g.classes[idx].off = off;
+        g.classes[idx].n = b.n;
+        g.classes[idx].upper = b.upper;
+        g.nclasses = idx + 1;
+        return idx;
+    };
+
+    // ------------------------------------------------------------------
+    // AST helpers
+    // ------------------------------------------------------------------
+
+    def ast_new(ReParse* p, int kind) -> int
+    {
+        RNode* nn;
+        int cap;
+        int i;
+        int idx;
+        if (p.failed) { return -1; };
+        if (p.nnodes >= RE_MAX_AST)
+        {
+            perr(p, "compiled regex exceeds size limit", p.pos);
+            return -1;
+        };
+        if (p.nnodes >= p.nodes_cap)
+        {
+            cap = p.nodes_cap;
+            if (cap < 16) { cap = 16; };
+            if (cap > RE_MAX_AST / 2) { cap = RE_MAX_AST; } else { cap = cap * 2; };
+            nn = (RNode*)fmalloc((size_t)((sizeof(RNode) / 8) * cap));
+            if (nn == (RNode*)0) { perr(p, "out of memory", p.pos); return -1; };
+            for (i = 0; i < p.nnodes; i++)
+            {
+                nn[i].kind = p.nodes[i].kind;
+                nn[i].cp = p.nodes[i].cp;
+                nn[i].cls = p.nodes[i].cls;
+                nn[i].ci = p.nodes[i].ci;
+                nn[i].dotall = p.nodes[i].dotall;
+                nn[i].child = p.nodes[i].child;
+                nn[i].sibling = p.nodes[i].sibling;
+                nn[i].min = p.nodes[i].min;
+                nn[i].max = p.nodes[i].max;
+                nn[i].greedy = p.nodes[i].greedy;
+                nn[i].group = p.nodes[i].group;
+            };
+            if (p.nodes !== (RNode*)0) { ffree((void*)p.nodes); };
+            p.nodes = nn;
+            p.nodes_cap = cap;
+        };
+        idx = p.nnodes;
+        p.nnodes = idx + 1;
+        p.nodes[idx].kind = kind;
+        p.nodes[idx].cp = 0;
+        p.nodes[idx].cls = -1;
+        p.nodes[idx].ci = 0;
+        p.nodes[idx].dotall = 0;
+        p.nodes[idx].child = -1;
+        p.nodes[idx].sibling = -1;
+        p.nodes[idx].min = 0;
+        p.nodes[idx].max = 0;
+        p.nodes[idx].greedy = 0;
+        p.nodes[idx].group = -1;
+        return idx;
+    };
+
+    def ast_append(ReParse* p, int* head, int* tail, int child) -> void
+    {
+        if (child < 0) { return; };
+        if (*tail >= 0) { p.nodes[*tail].sibling = child; } else { *head = child; };
+        *tail = child;
+    };
+
+    // Creates a CONCAT node over the given node indices (in order).
+    def ast_wrap_seq(ReParse* p, int* items, int n) -> int
+    {
+        int i;
+        int head;
+        int node;
+        if (n <= 0) { return ast_new(p, NK_EMPTY); };
+        if (n == 1) { return items[0]; };
+        node = ast_new(p, NK_CONCAT);
+        if (node < 0) { return -1; };
+        head = items[0];
+        for (i = 0; i < n - 1; i++) { p.nodes[items[i]].sibling = items[i + 1]; };
+        p.nodes[items[n - 1]].sibling = -1;
+        p.nodes[node].child = head;
+        return node;
+    };
+
+    // ------------------------------------------------------------------
+    // Pattern decoding helpers
+    // ------------------------------------------------------------------
+
+    def ascii_lower(int c) -> int
+    {
+        if (c >= 65 & c <= 90) { return c + 32; };
+        return c;
+    };
+
+    def ascii_upper(int c) -> int
+    {
+        if (c >= 97 & c <= 122) { return c - 32; };
+        return c;
+    };
+
+    def utf8_decode(byte* s, int len, int pos, int* cp_out) -> int
+    {
+        int b0;
+        int b1;
+        int b2;
+        int b3;
+        if (pos >= len) { *cp_out = -1; return 0; };
+        b0 = (int)s[pos];
+        if (b0 < 128) { *cp_out = b0; return 1; };
+        if (b0 >= 194 & b0 <= 223 & pos + 1 < len)
+        {
+            b1 = (int)s[pos + 1];
+            if (b1 >= 128 & b1 <= 191)
+            {
+                *cp_out = (b0 - 192) * 64 + (b1 - 128);
+                return 2;
+            };
+        };
+        if (b0 >= 224 & b0 <= 239 & pos + 2 < len)
+        {
+            b1 = (int)s[pos + 1];
+            b2 = (int)s[pos + 2];
+            if (b1 >= 128 & b1 <= 191 & b2 >= 128 & b2 <= 191)
+            {
+                if (!(b0 == 224 & b1 < 160) & !(b0 == 237 & b1 > 159))
+                {
+                    *cp_out = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
+                    return 3;
+                };
+            };
+        };
+        if (b0 >= 240 & b0 <= 244 & pos + 3 < len)
+        {
+            b1 = (int)s[pos + 1];
+            b2 = (int)s[pos + 2];
+            b3 = (int)s[pos + 3];
+            if (b1 >= 128 & b1 <= 191 & b2 >= 128 & b2 <= 191 & b3 >= 128 & b3 <= 191)
+            {
+                if (!(b0 == 240 & b1 < 144) & !(b0 == 244 & b1 > 143))
+                {
+                    *cp_out = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+                    return 4;
+                };
+            };
+        };
+        // Invalid UTF-8: consume one byte, flagged outside the Unicode domain.
+        *cp_out = RE_INVALID_BASE + b0;
+        return 1;
+    };
+
+    def cp_char_eq(int a, int b, bool ci, bool unicode) -> bool
+    {
+        if (a == b) { return true; };
+        if (!ci) { return false; };
+        if (!unicode) { return ascii_lower(a) == ascii_lower(b); };
+        if (rguni::fold_lower(a) == rguni::fold_lower(b)) { return true; };
+        if (rguni::fold_upper(a) == rguni::fold_upper(b)) { return true; };
+        return false;
+    };
+
+    def cp_is_word(int cp, bool unicode) -> bool
+    {
+        if (cp < 0) { return false; };
+        if (cp > UNI_MAX_CP) { return false; };
+        if (unicode) { return rguni::is_word_cp(cp); };
+        if (cp >= 48 & cp <= 57) { return true; };
+        if (cp >= 65 & cp <= 90) { return true; };
+        if (cp >= 97 & cp <= 122) { return true; };
+        return cp == 95;
+    };
+
+    def word_before(ReProgram* p, byte* hay, int len, int sp) -> bool
+    {
+        int k;
+        int cp;
+        int cl;
+        if (sp <= 0) { return false; };
+        if (!p.unicode) { return cp_is_word((int)hay[sp - 1], false); };
+        k = sp - 1;
+        while (k > 0 & ((int)hay[k] `& 0xC0) == 0x80 & sp - k < 4) { k--; };
+        cl = utf8_decode(hay, len, k, @cp);
+        if (cl > 0 & k + cl >= sp) { return cp_is_word(cp, true); };
+        return cp_is_word((int)hay[sp - 1], true);
+    };
+
+    def word_at(ReProgram* p, byte* hay, int len, int sp) -> bool
+    {
+        int k;
+        int cp;
+        int cl;
+        if (sp >= len) { return false; };
+        if (!p.unicode) { return cp_is_word((int)hay[sp], false); };
+        k = sp;
+        while (k > 0 & ((int)hay[k] `& 0xC0) == 0x80 & sp - k < 4) { k--; };
+        if (k < sp)
+        {
+            cl = utf8_decode(hay, len, k, @cp);
+            if (cl > 0 & k + cl > sp) { return cp_is_word(cp, true); };
+        };
+        cl = utf8_decode(hay, len, sp, @cp);
+        return cp_is_word(cp, true);
+    };
+
+    def domain_max(ReParse* p) -> int
+    {
+        if (p.unicode) { return UNI_MAX_CP; };
+        return UNI_MAX_BYTE;
+    };
+
+    // ------------------------------------------------------------------
+    // Class range construction helpers
+    // ------------------------------------------------------------------
+
+    def class_add_range_closed(ReParse* p, RangeBuf* b, int lo, int hi, int depth) -> bool
+    {
+        int n;
+        int i;
+        int il;
+        int ih;
+        if (!rb_add(b, lo, hi)) { return false; };
+        if (!p.ci) { return true; };
+        if (p.unicode)
+        {
+            if (depth >= 4) { return true; };
+            n = rguni::fold_images(lo, hi, p.img_buf, RE_IMG_PAIRS);
+            for (i = 0; i < n; i++)
+            {
+                il = p.img_buf[i * 2];
+                ih = p.img_buf[i * 2 + 1];
+                if (!class_add_range_closed(p, b, il, ih, depth + 1)) { return false; };
+            };
+            n = rguni::extra_fold_images(lo, hi, p.img_buf, RE_IMG_PAIRS);
+            for (i = 0; i < n; i++)
+            {
+                il = p.img_buf[i * 2];
+                ih = p.img_buf[i * 2 + 1];
+                if (!class_add_range_closed(p, b, il, ih, depth + 1)) { return false; };
+            };
+            return true;
+        };
+        if (lo <= 90 & hi >= 65)
+        {
+            il = lo;
+            if (il < 65) { il = 65; };
+            ih = hi;
+            if (ih > 90) { ih = 90; };
+            if (!rb_add(b, il + 32, ih + 32)) { return false; };
+        };
+        if (lo <= 122 & hi >= 97)
+        {
+            il = lo;
+            if (il < 97) { il = 97; };
+            ih = hi;
+            if (ih > 122) { ih = 122; };
+            if (!rb_add(b, il - 32, ih - 32)) { return false; };
+        };
+        return true;
+    };
+
+    def class_add_char(ReParse* p, RangeBuf* b, int cp) -> bool
+    {
+        if (!class_add_range_closed(p, b, cp, cp, 0)) { return false; };
+        if (p.unicode)
+        {
+            if (rguni::is_upper(cp)) { b.upper = 1; };
+        }
+        else
+        {
+            if (cp >= 65 & cp <= 90) { b.upper = 1; };
+        };
+        return true;
+    };
+
+    def class_add_range(ReParse* p, RangeBuf* b, int lo, int hi) -> bool
+    {
+        if (!class_add_range_closed(p, b, lo, hi, 0)) { return false; };
+        if (p.unicode)
+        {
+            if (rguni::range_has_upper(lo, hi)) { b.upper = 1; };
+        }
+        else
+        {
+            if (lo <= 90 & hi >= 65) { b.upper = 1; };
+        };
+        return true;
+    };
+
+    // kind: 0=word, 1=digit, 2=space
+    def class_add_shorthand(ReParse* p, RangeBuf* b, int kind, bool negated) -> bool
+    {
+        RangeBuf tmp;
+        RangeBuf comp;
+        int i;
+        int n;
+        int lo;
+        int hi;
+        if (!rb_init(@tmp, 8)) { return false; };
+        if (p.unicode)
+        {
+            n = rguni::range_table_count(kind);
+            for (i = 0; i < n; i++)
+            {
+                rguni::range_table_pair(kind, i, @lo, @hi);
+                if (!rb_add(@tmp, lo, hi)) { rb_free(@tmp); return false; };
+            };
+        }
+        else
+        {
+            if (kind == 0)
+            {
+                if (!rb_add(@tmp, 48, 57) | !rb_add(@tmp, 65, 90) |
+                    !rb_add(@tmp, 95, 95) | !rb_add(@tmp, 97, 122))
+                {
+                    rb_free(@tmp);
+                    return false;
+                };
+            }
+            elif (kind == 1)
+            {
+                if (!rb_add(@tmp, 48, 57)) { rb_free(@tmp); return false; };
+            }
+            else
+            {
+                if (!rb_add(@tmp, 9, 13) | !rb_add(@tmp, 32, 32))
+                {
+                    rb_free(@tmp);
+                    return false;
+                };
+            };
+        };
+        rb_normalize(@tmp);
+        if (negated)
+        {
+            if (!rb_init(@comp, 8)) { rb_free(@tmp); return false; };
+            if (!rb_complement_into(@tmp, domain_max(p), @comp))
+            {
+                rb_free(@tmp);
+                rb_free(@comp);
+                return false;
+            };
+            rb_free(@tmp);
+            if (!rb_union_into(b, @comp)) { rb_free(@comp); return false; };
+            rb_free(@comp);
+            return true;
+        };
+        if (!rb_union_into(b, @tmp)) { rb_free(@tmp); return false; };
+        rb_free(@tmp);
+        return true;
+    };
+
+    def posix_name_eq(byte* name, int len, byte* lit) -> bool
+    {
+        int i = 0;
+        while (i < len & lit[i] !== (byte)0)
+        {
+            if (name[i] !== lit[i]) { return false; };
+            i++;
+        };
+        return i == len & lit[i] == (byte)0;
+    };
+
+    def posix_ranges(ReParse* p, RangeBuf* tmp, byte* name, int len) -> bool
+    {
+        if (posix_name_eq(name, len, "alnum\0"))
+        {
+            return class_add_range(p, tmp, 48, 57) & class_add_range(p, tmp, 65, 90) &
+                   class_add_range(p, tmp, 97, 122);
+        };
+        if (posix_name_eq(name, len, "alpha\0"))
+        {
+            return class_add_range(p, tmp, 65, 90) & class_add_range(p, tmp, 97, 122);
+        };
+        if (posix_name_eq(name, len, "ascii\0")) { return class_add_range(p, tmp, 0, 127); };
+        if (posix_name_eq(name, len, "blank\0"))
+        {
+            return class_add_range(p, tmp, 9, 9) & class_add_range(p, tmp, 32, 32);
+        };
+        if (posix_name_eq(name, len, "cntrl\0"))
+        {
+            return class_add_range(p, tmp, 0, 31) & class_add_range(p, tmp, 127, 127);
+        };
+        if (posix_name_eq(name, len, "digit\0")) { return class_add_range(p, tmp, 48, 57); };
+        if (posix_name_eq(name, len, "graph\0")) { return class_add_range(p, tmp, 33, 126); };
+        if (posix_name_eq(name, len, "lower\0")) { return class_add_range(p, tmp, 97, 122); };
+        if (posix_name_eq(name, len, "print\0")) { return class_add_range(p, tmp, 32, 126); };
+        if (posix_name_eq(name, len, "punct\0"))
+        {
+            return class_add_range(p, tmp, 33, 47) & class_add_range(p, tmp, 58, 64) &
+                   class_add_range(p, tmp, 91, 96) & class_add_range(p, tmp, 123, 126);
+        };
+        if (posix_name_eq(name, len, "space\0"))
+        {
+            return class_add_range(p, tmp, 9, 13) & class_add_range(p, tmp, 32, 32);
+        };
+        if (posix_name_eq(name, len, "upper\0")) { return class_add_range(p, tmp, 65, 90); };
+        if (posix_name_eq(name, len, "word\0"))
+        {
+            return class_add_range(p, tmp, 48, 57) & class_add_range(p, tmp, 65, 90) &
+                   class_add_range(p, tmp, 95, 95) & class_add_range(p, tmp, 97, 122);
+        };
+        if (posix_name_eq(name, len, "xdigit\0"))
+        {
+            return class_add_range(p, tmp, 48, 57) & class_add_range(p, tmp, 65, 70) &
+                   class_add_range(p, tmp, 97, 102);
+        };
+        return false;
+    };
+
+    def class_add_posix(ReParse* p, RangeBuf* b, byte* name, int len, bool negated) -> bool
+    {
+        RangeBuf tmp;
+        RangeBuf comp;
+        if (!rb_init(@tmp, 8)) { return false; };
+        if (!posix_ranges(p, @tmp, name, len))
+        {
+            rb_free(@tmp);
+            return false;
+        };
+        // Smart-case treats POSIX classes as case-sensitive triggers.
+        tmp.upper = 1;
+        rb_normalize(@tmp);
+        if (negated)
+        {
+            if (!rb_init(@comp, 8)) { rb_free(@tmp); return false; };
+            if (!rb_complement_into(@tmp, domain_max(p), @comp))
+            {
+                rb_free(@tmp);
+                rb_free(@comp);
+                return false;
+            };
+            rb_free(@tmp);
+            if (!rb_union_into(b, @comp)) { rb_free(@comp); return false; };
+            rb_free(@comp);
+            return true;
+        };
+        if (!rb_union_into(b, @tmp)) { rb_free(@tmp); return false; };
+        rb_free(@tmp);
+        return true;
+    };
+
+    // ------------------------------------------------------------------
+    // Escape parsing
+    // ------------------------------------------------------------------
+
+    def hex_val(byte c) -> int
+    {
+        if (c >= (byte)'0' & c <= (byte)'9') { return (int)c - 48; };
+        if (c >= (byte)'a' & c <= (byte)'f') { return (int)c - 97 + 10; };
+        if (c >= (byte)'A' & c <= (byte)'F') { return (int)c - 65 + 10; };
+        return -1;
+    };
+
+    // p.pos points just after the x/u/U letter. digits is the fixed count
+    // when no brace is present; with braces the count is 1..6.
+    def parse_hex_escape(ReParse* p, int digits) -> int
+    {
+        int v = 0;
+        int n = 0;
+        int hv;
+        bool braced = false;
+        int start = p.pos;
+        int lim = digits;
+        if (p.pos < p.plen & p.pat[p.pos] == (byte)'{')
+        {
+            braced = true;
+            p.pos++;
+            lim = 6;
+        };
+        while (p.pos < p.plen)
+        {
+            if (braced & p.pat[p.pos] == (byte)'}') { break; };
+            hv = hex_val(p.pat[p.pos]);
+            if (hv < 0) { break; };
+            if (n >= lim) { break; };
+            v = v * 16 + hv;
+            n++;
+            p.pos++;
+        };
+        if (braced)
+        {
+            if (p.pos >= p.plen | p.pat[p.pos] !== (byte)'}' | n == 0)
+            {
+                perr(p, "invalid hexadecimal escape", start - 2);
+                return -1;
+            };
+            p.pos++;
+        }
+        else
+        {
+            if (n !== digits)
+            {
+                perr(p, "invalid hexadecimal escape", start - 2);
+                return -1;
+            };
+        };
+        if (v > UNI_MAX_CP)
+        {
+            perr(p, "invalid hexadecimal escape", start - 2);
+            return -1;
+        };
+        return v;
+    };
+
+    // Parses an escape sequence inside a character class; adds ranges to out.
+    def class_parse_escape(ReParse* p, RangeBuf* out) -> bool
+    {
+        int start = p.pos;
+        byte e;
+        int cp;
+        p.pos++;
+        if (p.pos >= p.plen)
+        {
+            perr(p, "incomplete escape sequence", start);
+            return false;
+        };
+        e = p.pat[p.pos];
+        p.pos++;
+        if (e == (byte)'d') { return class_add_shorthand(p, out, 1, false); };
+        if (e == (byte)'D') { return class_add_shorthand(p, out, 1, true); };
+        if (e == (byte)'w') { return class_add_shorthand(p, out, 0, false); };
+        if (e == (byte)'W') { return class_add_shorthand(p, out, 0, true); };
+        if (e == (byte)'s') { return class_add_shorthand(p, out, 2, false); };
+        if (e == (byte)'S') { return class_add_shorthand(p, out, 2, true); };
+        if (e == (byte)'p' | e == (byte)'P')
+        {
+            perr(p, "Unicode property classes are not supported by this engine", start);
+            return false;
+        };
+        if (e == (byte)'n') { cp = 10; }
+        elif (e == (byte)'r') { cp = 13; }
+        elif (e == (byte)'t') { cp = 9; }
+        elif (e == (byte)'f') { cp = 12; }
+        elif (e == (byte)'v') { cp = 11; }
+        elif (e == (byte)'a') { cp = 7; }
+        elif (e == (byte)'b') { cp = 8; }
+        elif (e == (byte)'x')
+        {
+            cp = parse_hex_escape(p, 2);
+            if (cp < 0) { return false; };
+        }
+        elif (e == (byte)'u')
+        {
+            cp = parse_hex_escape(p, 4);
+            if (cp < 0) { return false; };
+        }
+        elif (e == (byte)'U')
+        {
+            cp = parse_hex_escape(p, 8);
+            if (cp < 0) { return false; };
+        }
+        elif ((e >= (byte)'0' & e <= (byte)'9') | (e >= (byte)'a' & e <= (byte)'z') |
+               (e >= (byte)'A' & e <= (byte)'Z'))
+        {
+            perr(p, "unrecognized escape sequence", start);
+            return false;
+        }
+        else
+        {
+            cp = (int)e;
+        };
+        return class_add_char(p, out, cp);
+    };
+
+    // Parses the endpoint of a class range (must be a single character).
+    def class_parse_range_endpoint(ReParse* p, int* cp) -> bool
+    {
+        int start;
+        byte e;
+        int v;
+        int cl;
+        if (p.pos >= p.plen)
+        {
+            perr(p, "unclosed character class", p.pos);
+            return false;
+        };
+        if (p.pat[p.pos] == (byte)'\\')
+        {
+            start = p.pos;
+            p.pos++;
+            if (p.pos >= p.plen)
+            {
+                perr(p, "incomplete escape sequence", start);
+                return false;
+            };
+            e = p.pat[p.pos];
+            p.pos++;
+            if (e == (byte)'n') { *cp = 10; return true; };
+            if (e == (byte)'r') { *cp = 13; return true; };
+            if (e == (byte)'t') { *cp = 9; return true; };
+            if (e == (byte)'f') { *cp = 12; return true; };
+            if (e == (byte)'v') { *cp = 11; return true; };
+            if (e == (byte)'a') { *cp = 7; return true; };
+            if (e == (byte)'x')
+            {
+                v = parse_hex_escape(p, 2);
+                if (v < 0) { return false; };
+                *cp = v;
+                return true;
+            };
+            if (e == (byte)'u')
+            {
+                v = parse_hex_escape(p, 4);
+                if (v < 0) { return false; };
+                *cp = v;
+                return true;
+            };
+            if (e == (byte)'U')
+            {
+                v = parse_hex_escape(p, 8);
+                if (v < 0) { return false; };
+                *cp = v;
+                return true;
+            };
+            if ((e >= (byte)'0' & e <= (byte)'9') | (e >= (byte)'a' & e <= (byte)'z') |
+                (e >= (byte)'A' & e <= (byte)'Z'))
+            {
+                perr(p, "invalid character class range", start);
+                return false;
+            };
+            *cp = (int)e;
+            return true;
+        };
+        if (p.unicode)
+        {
+            cl = utf8_decode(p.pat, p.plen, p.pos, @v);
+            p.pos = p.pos + cl;
+            *cp = v;
+        }
+        else
+        {
+            *cp = (int)p.pat[p.pos];
+            p.pos++;
+        };
+        return true;
+    };
+
+    // Parses one item of a class union into out.
+    def class_parse_item(ReParse* p, RangeBuf* out, bool first) -> bool
+    {
+        int start = p.pos;
+        int cp;
+        int cp2;
+        int cl;
+        int nlen;
+        bool negp;
+        byte c;
+        if (p.pos >= p.plen)
+        {
+            perr(p, "unclosed character class", start);
+            return false;
+        };
+        c = p.pat[p.pos];
+        if (c == (byte)'[' )
+        {
+            if (p.pos + 1 < p.plen & p.pat[p.pos + 1] == (byte)':')
+            {
+                p.pos = p.pos + 2;
+                negp = false;
+                if (p.pos < p.plen & p.pat[p.pos] == (byte)'^')
+                {
+                    negp = true;
+                    p.pos++;
+                };
+                nlen = 0;
+                byte[32] nm;
+                while (p.pos < p.plen & p.pat[p.pos] !== (byte)':' & nlen < 31)
+                {
+                    nm[nlen] = p.pat[p.pos];
+                    nlen++;
+                    p.pos++;
+                };
+                nm[nlen] = (byte)0;
+                if (p.pos + 1 >= p.plen | p.pat[p.pos] !== (byte)':' | p.pat[p.pos + 1] !== (byte)']')
+                {
+                    perr(p, "invalid POSIX character class", start);
+                    return false;
+                };
+                p.pos = p.pos + 2;
+                if (!class_add_posix(p, out, @nm[0], nlen, negp))
+                {
+                    if (!p.failed) { perr(p, "invalid POSIX character class", start); };
+                    return false;
+                };
+                return true;
+            };
+            return class_add_nested(p, out);
+        };
+        if (c == (byte)'\\')
+        {
+            return class_parse_escape(p, out);
+        };
+        if (p.unicode)
+        {
+            cl = utf8_decode(p.pat, p.plen, p.pos, @cp);
+            p.pos = p.pos + cl;
+        }
+        else
+        {
+            if ((int)c >= 128)
+            {
+                perr(p, "Unicode not allowed here", start);
+                return false;
+            };
+            cp = (int)c;
+            p.pos++;
+        };
+        // Possible range: '-' followed by something other than ']' or '-'.
+        if (p.pos < p.plen & p.pat[p.pos] == (byte)'-' & p.pos + 1 < p.plen &
+            p.pat[p.pos + 1] !== (byte)']' & p.pat[p.pos + 1] !== (byte)'-')
+        {
+            p.pos++;
+            if (!class_parse_range_endpoint(p, @cp2)) { return false; };
+            if (cp > cp2)
+            {
+                perr(p, "invalid character class range, the start must be <= the end", start);
+                return false;
+            };
+            return class_add_range(p, out, cp, cp2);
+        };
+        return class_add_char(p, out, cp);
+    };
+
+    def class_parse_union(ReParse* p, RangeBuf* out) -> bool
+    {
+        bool first = true;
+        byte c;
+        byte d;
+        RangeBuf item;
+        while (true)
+        {
+            if (p.pos >= p.plen) { return true; };
+            c = p.pat[p.pos];
+            if (c == (byte)']' & !first) { return true; };
+            if (!first & p.pos + 1 < p.plen)
+            {
+                d = p.pat[p.pos + 1];
+                if ((c == (byte)'&' & d == (byte)'&') |
+                    (c == (byte)'-' & d == (byte)'-') |
+                    (c == (byte)'~' & d == (byte)'~'))
+                {
+                    return true;
+                };
+            };
+            if (!rb_init(@item, 4)) { perr(p, "out of memory", p.pos); return false; };
+            if (!class_parse_item(p, @item, first))
+            {
+                rb_free(@item);
+                return false;
+            };
+            if (!rb_union_into(out, @item))
+            {
+                rb_free(@item);
+                perr(p, "out of memory", p.pos);
+                return false;
+            };
+            rb_free(@item);
+            first = false;
+        };
+        return true;
+    };
+
+    def class_parse_intersect(ReParse* p, RangeBuf* out) -> bool
+    {
+        RangeBuf left;
+        RangeBuf right;
+        RangeBuf res;
+        if (!rb_init(@left, 8)) { perr(p, "out of memory", p.pos); return false; };
+        if (!class_parse_union(p, @left)) { rb_free(@left); return false; };
+        rb_normalize(@left);
+        while (p.pos + 1 < p.plen & p.pat[p.pos] == (byte)'&' & p.pat[p.pos + 1] == (byte)'&')
+        {
+            p.pos = p.pos + 2;
+            if (!rb_init(@right, 8)) { rb_free(@left); perr(p, "out of memory", p.pos); return false; };
+            if (!class_parse_union(p, @right)) { rb_free(@left); rb_free(@right); return false; };
+            rb_normalize(@right);
+            if (!rb_init(@res, 8)) { rb_free(@left); rb_free(@right); perr(p, "out of memory", p.pos); return false; };
+            if (!rb_intersect_into(@left, @right, @res))
+            {
+                rb_free(@left); rb_free(@right); rb_free(@res);
+                perr(p, "out of memory", p.pos);
+                return false;
+            };
+            rb_free(@left);
+            rb_free(@right);
+            rb_take(@left, @res);
+        };
+        rb_take(out, @left);
+        return true;
+    };
+
+    def class_parse_diff(ReParse* p, RangeBuf* out) -> bool
+    {
+        RangeBuf left;
+        RangeBuf right;
+        RangeBuf res;
+        if (!rb_init(@left, 8)) { perr(p, "out of memory", p.pos); return false; };
+        if (!class_parse_intersect(p, @left)) { rb_free(@left); return false; };
+        while (p.pos + 1 < p.plen & p.pat[p.pos] == (byte)'-' & p.pat[p.pos + 1] == (byte)'-')
+        {
+            p.pos = p.pos + 2;
+            if (!rb_init(@right, 8)) { rb_free(@left); perr(p, "out of memory", p.pos); return false; };
+            if (!class_parse_intersect(p, @right)) { rb_free(@left); rb_free(@right); return false; };
+            if (!rb_init(@res, 8)) { rb_free(@left); rb_free(@right); perr(p, "out of memory", p.pos); return false; };
+            if (!rb_diff_into(@left, @right, @res))
+            {
+                rb_free(@left); rb_free(@right); rb_free(@res);
+                perr(p, "out of memory", p.pos);
+                return false;
+            };
+            rb_free(@left);
+            rb_free(@right);
+            rb_take(@left, @res);
+        };
+        rb_take(out, @left);
+        return true;
+    };
+
+    def class_parse_symdiff(ReParse* p, RangeBuf* out) -> bool
+    {
+        RangeBuf left;
+        RangeBuf right;
+        RangeBuf res;
+        if (!rb_init(@left, 8)) { perr(p, "out of memory", p.pos); return false; };
+        if (!class_parse_diff(p, @left)) { rb_free(@left); return false; };
+        while (p.pos + 1 < p.plen & p.pat[p.pos] == (byte)'~' & p.pat[p.pos + 1] == (byte)'~')
+        {
+            p.pos = p.pos + 2;
+            if (!rb_init(@right, 8)) { rb_free(@left); perr(p, "out of memory", p.pos); return false; };
+            if (!class_parse_diff(p, @right)) { rb_free(@left); rb_free(@right); return false; };
+            if (!rb_init(@res, 8)) { rb_free(@left); rb_free(@right); perr(p, "out of memory", p.pos); return false; };
+            if (!rb_symdiff_into(@left, @right, @res))
+            {
+                rb_free(@left); rb_free(@right); rb_free(@res);
+                perr(p, "out of memory", p.pos);
+                return false;
+            };
+            rb_free(@left);
+            rb_free(@right);
+            rb_take(@left, @res);
+        };
+        rb_take(out, @left);
+        return true;
+    };
+
+    def class_parse_bracket(ReParse* p, RangeBuf* out) -> bool
+    {
+        int startpos = p.pos;
+        bool neg = false;
+        RangeBuf body;
+        RangeBuf comp;
+        int upper;
+        p.pos++;
+        if (p.pos < p.plen & p.pat[p.pos] == (byte)'^')
+        {
+            neg = true;
+            p.pos++;
+        };
+        if (!rb_init(@body, 8)) { perr(p, "out of memory", p.pos); return false; };
+        if (!class_parse_symdiff(p, @body)) { rb_free(@body); return false; };
+        if (p.pos >= p.plen | p.pat[p.pos] !== (byte)']')
+        {
+            rb_free(@body);
+            perr(p, "unclosed character class", startpos);
+            return false;
+        };
+        p.pos++;
+        rb_normalize(@body);
+        if (neg)
+        {
+            upper = body.upper;
+            if (!rb_init(@comp, 8)) { rb_free(@body); perr(p, "out of memory", p.pos); return false; };
+            if (!rb_complement_into(@body, domain_max(p), @comp))
+            {
+                rb_free(@body);
+                rb_free(@comp);
+                perr(p, "out of memory", p.pos);
+                return false;
+            };
+            comp.upper = upper;
+            rb_free(@body);
+            rb_take(out, @comp);
+            return true;
+        };
+        rb_take(out, @body);
+        return true;
+    };
+
+    def class_add_nested(ReParse* p, RangeBuf* b) -> bool
+    {
+        RangeBuf tmp;
+        if (!rb_init(@tmp, 8)) { perr(p, "out of memory", p.pos); return false; };
+        if (!class_parse_bracket(p, @tmp)) { rb_free(@tmp); return false; };
+        if (!rb_union_into(b, @tmp))
+        {
+            rb_free(@tmp);
+            perr(p, "out of memory", p.pos);
+            return false;
+        };
+        rb_free(@tmp);
+        return true;
+    };
+
+    def class_node_from_buf(ReParse* p, RangeBuf* b) -> int
+    {
+        int idx = prog_append_class(p, b);
+        int node;
+        if (idx < 0) { return -1; };
+        node = ast_new(p, NK_CLASS);
+        if (node < 0) { return -1; };
+        p.nodes[node].cls = idx;
+        return node;
+    };
+
+    // ------------------------------------------------------------------
+    // Pattern parser
+    // ------------------------------------------------------------------
+
+    def parse_atom(ReParse* p) -> int
+    {
+        int cp;
+        int cl;
+        int node;
+        int body;
+        int g;
+        int startpos;
+        int nlen;
+        int nd;
+        RangeBuf buf;
+        bool old_ci;
+        bool old_multi;
+        bool old_dotall;
+        bool old_swap;
+        int new_ci;
+        int new_multi;
+        int new_dotall;
+        int new_swap;
+        bool neg;
+        byte ch;
+        byte k;
+        byte[64] nm;
+
+        if (p.pos >= p.plen) { return ast_new(p, NK_EMPTY); };
+        ch = p.pat[p.pos];
+        if (ch == (byte)'|' | ch == (byte)')') { return ast_new(p, NK_EMPTY); };
+        if (ch == (byte)'(')
+        {
+            startpos = p.pos;
+            old_ci = p.ci;
+            old_multi = p.multi;
+            old_dotall = p.dotall;
+            old_swap = p.swap_greed;
+            p.pos++;
+            if (p.pos < p.plen & p.pat[p.pos] == (byte)'?')
+            {
+                p.pos++;
+                if (p.pos >= p.plen)
+                {
+                    perr(p, "unclosed group", startpos);
+                    return -1;
+                };
+                k = p.pat[p.pos];
+                if (k == (byte)':')
+                {
+                    p.pos++;
+                    body = parse_group_body(p, startpos, old_ci, old_multi, old_dotall, old_swap);
+                    if (body < 0) { return -1; };
+                    node = ast_new(p, NK_GROUP);
+                    if (node < 0) { return -1; };
+                    p.nodes[node].group = -1;
+                    p.nodes[node].child = body;
+                    return node;
+                };
+                if (k == (byte)'P')
+                {
+                    p.pos++;
+                    if (p.pos >= p.plen | p.pat[p.pos] !== (byte)'<')
+                    {
+                        perr(p, "unrecognized group prefix", startpos);
+                        return -1;
+                    };
+                    p.pos++;
+                    nlen = 0;
+                    while (p.pos < p.plen & p.pat[p.pos] !== (byte)'>' & nlen < 63)
+                    {
+                        nm[nlen] = p.pat[p.pos];
+                        nlen++;
+                        p.pos++;
+                    };
+                    nm[nlen] = (byte)0;
+                    if (p.pos >= p.plen | p.pat[p.pos] !== (byte)'>' | nlen == 0)
+                    {
+                        perr(p, "invalid capture group name", startpos);
+                        return -1;
+                    };
+                    p.pos++;
+                    if (p.next_group > RE_MAX_GROUPS)
+                    {
+                        perr(p, "too many capture groups", startpos);
+                        return -1;
+                    };
+                    g = p.next_group;
+                    p.next_group = p.next_group + 1;
+                    body = parse_group_body(p, startpos, old_ci, old_multi, old_dotall, old_swap);
+                    if (body < 0) { return -1; };
+                    node = ast_new(p, NK_GROUP);
+                    if (node < 0) { return -1; };
+                    p.nodes[node].group = g;
+                    p.nodes[node].child = body;
+                    return node;
+                };
+                if (k == (byte)'<')
+                {
+                    p.pos++;
+                    if (p.pos < p.plen & (p.pat[p.pos] == (byte)'=' | p.pat[p.pos] == (byte)'!'))
+                    {
+                        perr(p, "look-around, including look-ahead and look-behind, is not supported", startpos);
+                        return -1;
+                    };
+                    nlen = 0;
+                    while (p.pos < p.plen & p.pat[p.pos] !== (byte)'>' & nlen < 63)
+                    {
+                        nm[nlen] = p.pat[p.pos];
+                        nlen++;
+                        p.pos++;
+                    };
+                    nm[nlen] = (byte)0;
+                    if (p.pos >= p.plen | p.pat[p.pos] !== (byte)'>' | nlen == 0)
+                    {
+                        perr(p, "invalid capture group name", startpos);
+                        return -1;
+                    };
+                    p.pos++;
+                    if (p.next_group > RE_MAX_GROUPS)
+                    {
+                        perr(p, "too many capture groups", startpos);
+                        return -1;
+                    };
+                    g = p.next_group;
+                    p.next_group = p.next_group + 1;
+                    body = parse_group_body(p, startpos, old_ci, old_multi, old_dotall, old_swap);
+                    if (body < 0) { return -1; };
+                    node = ast_new(p, NK_GROUP);
+                    if (node < 0) { return -1; };
+                    p.nodes[node].group = g;
+                    p.nodes[node].child = body;
+                    return node;
+                };
+                if (k == (byte)'=' | k == (byte)'!')
+                {
+                    perr(p, "look-around, including look-ahead and look-behind, is not supported", startpos);
+                    return -1;
+                };
+                if (k == (byte)'i' | k == (byte)'m' | k == (byte)'s' | k == (byte)'U' |
+                    k == (byte)'-' | k == (byte)'x')
+                {
+                    new_ci = p.ci;
+                    new_multi = p.multi;
+                    new_dotall = p.dotall;
+                    new_swap = p.swap_greed;
+                    neg = false;
+                    while (p.pos < p.plen)
+                    {
+                        k = p.pat[p.pos];
+                        if (k == (byte)')')
+                        {
+                            p.pos++;
+                            p.ci = new_ci;
+                            p.multi = new_multi;
+                            p.dotall = new_dotall;
+                            p.swap_greed = new_swap;
+                            return ast_new(p, NK_EMPTY);
+                        };
+                        if (k == (byte)':')
+                        {
+                            p.pos++;
+                            p.ci = new_ci;
+                            p.multi = new_multi;
+                            p.dotall = new_dotall;
+                            p.swap_greed = new_swap;
+                            body = parse_group_body(p, startpos, old_ci, old_multi, old_dotall, old_swap);
+                            if (body < 0) { return -1; };
+                            node = ast_new(p, NK_GROUP);
+                            if (node < 0) { return -1; };
+                            p.nodes[node].group = -1;
+                            p.nodes[node].child = body;
+                            return node;
+                        };
+                        if (k == (byte)'-')
+                        {
+                            neg = true;
+                            p.pos++;
+                            continue;
+                        };
+                        if (k == (byte)'i') { if (neg) { new_ci = 0; } else { new_ci = 1; }; p.pos++; continue; };
+                        if (k == (byte)'m') { if (neg) { new_multi = 0; } else { new_multi = 1; }; p.pos++; continue; };
+                        if (k == (byte)'s') { if (neg) { new_dotall = 0; } else { new_dotall = 1; }; p.pos++; continue; };
+                        if (k == (byte)'U') { if (neg) { new_swap = 0; } else { new_swap = 1; }; p.pos++; continue; };
+                        if (k == (byte)'x')
+                        {
+                            perr(p, "inline flag x is not supported by this engine", p.pos);
+                            return -1;
+                        };
+                        perr(p, "unrecognized flag", p.pos);
+                        return -1;
+                    };
+                    perr(p, "unclosed group", startpos);
+                    return -1;
+                };
+                perr(p, "unrecognized group prefix", startpos);
+                return -1;
+            };
+            if (p.next_group > RE_MAX_GROUPS)
+            {
+                perr(p, "too many capture groups", startpos);
+                return -1;
+            };
+            g = p.next_group;
+            p.next_group = p.next_group + 1;
+            body = parse_group_body(p, startpos, old_ci, old_multi, old_dotall, old_swap);
+            if (body < 0) { return -1; };
+            node = ast_new(p, NK_GROUP);
+            if (node < 0) { return -1; };
+            p.nodes[node].group = g;
+            p.nodes[node].child = body;
+            return node;
+        };
+        if (ch == (byte)'[')
+        {
+            if (!rb_init(@buf, 8)) { perr(p, "out of memory", p.pos); return -1; };
+            if (!class_parse_bracket(p, @buf))
+            {
+                rb_free(@buf);
+                return -1;
+            };
+            nd = class_node_from_buf(p, @buf);
+            rb_free(@buf);
+            return nd;
+        };
+        if (ch == (byte)'.')
+        {
+            p.pos++;
+            node = ast_new(p, NK_ANY);
+            if (node < 0) { return -1; };
+            p.nodes[node].dotall = p.dotall;
+            return node;
+        };
+        if (ch == (byte)'^')
+        {
+            p.pos++;
+            node = ast_new(p, NK_ASSERT);
+            if (node < 0) { return -1; };
+            if (p.multi) { p.nodes[node].cp = AS_BOL; } else { p.nodes[node].cp = AS_BOT; };
+            return node;
+        };
+        if (ch == (byte)'$')
+        {
+            p.pos++;
+            node = ast_new(p, NK_ASSERT);
+            if (node < 0) { return -1; };
+            if (p.multi) { p.nodes[node].cp = AS_EOL; } else { p.nodes[node].cp = AS_EOT; };
+            return node;
+        };
+        if (ch == (byte)'*' | ch == (byte)'+' | ch == (byte)'?' | ch == (byte)'{')
+        {
+            perr(p, "repetition operator missing expression", p.pos);
+            return -1;
+        };
+        if (ch == (byte)'\\')
+        {
+            return parse_escape_atom(p);
+        };
+        if (p.unicode)
+        {
+            cl = utf8_decode(p.pat, p.plen, p.pos, @cp);
+            p.pos = p.pos + cl;
+        }
+        else
+        {
+            cp = (int)ch;
+            p.pos++;
+        };
+        node = ast_new(p, NK_CHAR);
+        if (node < 0) { return -1; };
+        p.nodes[node].cp = cp;
+        p.nodes[node].ci = p.ci;
+        return node;
+    };
+
+    def parse_escape_atom(ReParse* p) -> int
+    {
+        int start = p.pos;
+        byte e;
+        int cp;
+        int node;
+        int cls;
+        RangeBuf buf;
+        p.pos++;
+        if (p.pos >= p.plen)
+        {
+            perr(p, "incomplete escape sequence", start);
+            return -1;
+        };
+        e = p.pat[p.pos];
+        p.pos++;
+        if (e == (byte)'A' | e == (byte)'z' | e == (byte)'b' | e == (byte)'B')
+        {
+            node = ast_new(p, NK_ASSERT);
+            if (node < 0) { return -1; };
+            if (e == (byte)'A') { p.nodes[node].cp = AS_BOT; }
+            elif (e == (byte)'z') { p.nodes[node].cp = AS_EOT; }
+            elif (e == (byte)'b') { p.nodes[node].cp = AS_WB; }
+            else { p.nodes[node].cp = AS_NWB; };
+            return node;
+        };
+        if (e == (byte)'d' | e == (byte)'D' | e == (byte)'w' | e == (byte)'W' |
+            e == (byte)'s' | e == (byte)'S')
+        {
+            if (!rb_init(@buf, 8)) { perr(p, "out of memory", start); return -1; };
+            if (e == (byte)'d') { cls = 1; }
+            elif (e == (byte)'D') { cls = 1; }
+            elif (e == (byte)'w') { cls = 0; }
+            elif (e == (byte)'W') { cls = 0; }
+            elif (e == (byte)'s') { cls = 2; }
+            else { cls = 2; };
+            if (!class_add_shorthand(p, @buf, cls,
+                    e == (byte)'D' | e == (byte)'W' | e == (byte)'S'))
+            {
+                rb_free(@buf);
+                if (!p.failed) { perr(p, "out of memory", start); };
+                return -1;
+            };
+            node = class_node_from_buf(p, @buf);
+            rb_free(@buf);
+            return node;
+        };
+        if (e == (byte)'p' | e == (byte)'P')
+        {
+            perr(p, "Unicode property classes are not supported by this engine", start);
+            return -1;
+        };
+        if (e == (byte)'n') { cp = 10; }
+        elif (e == (byte)'r') { cp = 13; }
+        elif (e == (byte)'t') { cp = 9; }
+        elif (e == (byte)'f') { cp = 12; }
+        elif (e == (byte)'v') { cp = 11; }
+        elif (e == (byte)'a') { cp = 7; }
+        elif (e == (byte)'x')
+        {
+            cp = parse_hex_escape(p, 2);
+            if (cp < 0) { return -1; };
+        }
+        elif (e == (byte)'u')
+        {
+            cp = parse_hex_escape(p, 4);
+            if (cp < 0) { return -1; };
+        }
+        elif (e == (byte)'U')
+        {
+            cp = parse_hex_escape(p, 8);
+            if (cp < 0) { return -1; };
+        }
+        elif ((e >= (byte)'0' & e <= (byte)'9') | (e >= (byte)'a' & e <= (byte)'z') |
+               (e >= (byte)'A' & e <= (byte)'Z'))
+        {
+            perr(p, "unrecognized escape sequence", start);
+            return -1;
+        }
+        else
+        {
+            cp = (int)e;
+        };
+        node = ast_new(p, NK_CHAR);
+        if (node < 0) { return -1; };
+        p.nodes[node].cp = cp;
+        p.nodes[node].ci = p.ci;
+        return node;
+    };
+
+    def parse_group_body(ReParse* p, int startpos, bool old_ci, bool old_multi, bool old_dotall, bool old_swap) -> int
+    {
+        int body;
+        p.depth = p.depth + 1;
+        if (p.depth > RE_MAX_NEST)
+        {
+            p.depth = p.depth - 1;
+            perr(p, "pattern nesting exceeds limit", startpos);
+            return -1;
+        };
+        body = parse_alt(p);
+        p.depth = p.depth - 1;
+        if (body < 0) { return -1; };
+        if (p.pos >= p.plen | p.pat[p.pos] !== (byte)')')
+        {
+            perr(p, "unclosed group", startpos);
+            return -1;
+        };
+        p.pos++;
+        p.ci = old_ci;
+        p.multi = old_multi;
+        p.dotall = old_dotall;
+        p.swap_greed = old_swap;
+        return body;
+    };
+
+    def parse_repeat(ReParse* p) -> int
+    {
+        int atom;
+        int rep;
+        int min;
+        int max;
+        int v;
+        int start;
+        bool has_max;
+        bool greedy;
+        bool lazy;
+        byte c;
+        atom = parse_atom(p);
+        if (atom < 0) { return -1; };
+        while (p.pos < p.plen)
+        {
+            c = p.pat[p.pos];
+            if (c == (byte)'*') { min = 0; max = -1; p.pos++; }
+            elif (c == (byte)'+') { min = 1; max = -1; p.pos++; }
+            elif (c == (byte)'?') { min = 0; max = 1; p.pos++; }
+            elif (c == (byte)'{')
+            {
+                start = p.pos;
+                p.pos++;
+                if (p.pos >= p.plen | p.pat[p.pos] < (byte)'0' | p.pat[p.pos] > (byte)'9')
+                {
+                    perr(p, "repetition quantifier expects a valid decimal", start);
+                    return -1;
+                };
+                v = 0;
+                while (p.pos < p.plen & p.pat[p.pos] >= (byte)'0' & p.pat[p.pos] <= (byte)'9')
+                {
+                    v = v * 10 + (int)(p.pat[p.pos] - (byte)'0');
+                    if (v > RE_MAX_REPEAT * 10) { v = RE_MAX_REPEAT * 10; };
+                    p.pos++;
+                };
+                min = v;
+                if (p.pos < p.plen & p.pat[p.pos] == (byte)'}')
+                {
+                    max = min;
+                    p.pos++;
+                }
+                elif (p.pos < p.plen & p.pat[p.pos] == (byte)',')
+                {
+                    p.pos++;
+                    has_max = false;
+                    v = 0;
+                    while (p.pos < p.plen & p.pat[p.pos] >= (byte)'0' & p.pat[p.pos] <= (byte)'9')
+                    {
+                        has_max = true;
+                        v = v * 10 + (int)(p.pat[p.pos] - (byte)'0');
+                        if (v > RE_MAX_REPEAT * 10) { v = RE_MAX_REPEAT * 10; };
+                        p.pos++;
+                    };
+                    if (p.pos >= p.plen | p.pat[p.pos] !== (byte)'}')
+                    {
+                        perr(p, "repetition quantifier expects a valid decimal", start);
+                        return -1;
+                    };
+                    p.pos++;
+                    if (has_max) { max = v; } else { max = -1; };
+                }
+                else
+                {
+                    perr(p, "repetition quantifier expects a valid decimal", start);
+                    return -1;
+                };
+                if (min > RE_MAX_REPEAT | max > RE_MAX_REPEAT)
+                {
+                    perr(p, "repetition count is too large", start);
+                    return -1;
+                };
+                if (max >= 0 & min > max)
+                {
+                    perr(p, "invalid repetition count range, the start must be <= the end", start);
+                    return -1;
+                };
+            }
+            else
+            {
+                break;
+            };
+            greedy = !p.swap_greed;
+            lazy = false;
+            if (p.pos < p.plen & p.pat[p.pos] == (byte)'?')
+            {
+                lazy = true;
+                p.pos++;
+            };
+            if (lazy) { greedy = !greedy; };
+            rep = ast_new(p, NK_REPEAT);
+            if (rep < 0) { return -1; };
+            p.nodes[rep].child = atom;
+            p.nodes[rep].min = min;
+            p.nodes[rep].max = max;
+            p.nodes[rep].greedy = greedy;
+            atom = rep;
+        };
+        return atom;
+    };
+
+    def parse_concat(ReParse* p) -> int
+    {
+        int head = -1;
+        int tail = -1;
+        int count = 0;
+        int item;
+        int node;
+        byte c;
+        while (p.pos < p.plen)
+        {
+            c = p.pat[p.pos];
+            if (c == (byte)')' | c == (byte)'|') { break; };
+            item = parse_repeat(p);
+            if (item < 0) { return -1; };
+            if (p.nodes[item].kind !== NK_EMPTY)
+            {
+                ast_append(p, @head, @tail, item);
+                count++;
+            };
+        };
+        if (count == 0) { return ast_new(p, NK_EMPTY); };
+        if (count == 1) { return head; };
+        node = ast_new(p, NK_CONCAT);
+        if (node < 0) { return -1; };
+        p.nodes[node].child = head;
+        return node;
+    };
+
+    def parse_alt(ReParse* p) -> int
+    {
+        int first;
+        int head;
+        int tail;
+        int branch;
+        int count = 1;
+        int node;
+        first = parse_concat(p);
+        if (first < 0) { return -1; };
+        if (p.pos >= p.plen | p.pat[p.pos] !== (byte)'|') { return first; };
+        head = first;
+        tail = first;
+        while (p.pos < p.plen & p.pat[p.pos] == (byte)'|')
+        {
+            p.pos++;
+            branch = parse_concat(p);
+            if (branch < 0) { return -1; };
+            ast_append(p, @head, @tail, branch);
+            count++;
+        };
+        node = ast_new(p, NK_ALT);
+        if (node < 0) { return -1; };
+        p.nodes[node].child = head;
+        return node;
+    };
+
+    // Builds an AST for -F: every decoded character is a literal.
+    def parse_fixed_literal(ReParse* p) -> int
+    {
+        int head = -1;
+        int tail = -1;
+        int count = 0;
+        int node;
+        int cp;
+        int cl;
+        while (p.pos < p.plen)
+        {
+            if (p.unicode)
+            {
+                cl = utf8_decode(p.pat, p.plen, p.pos, @cp);
+                p.pos = p.pos + cl;
+            }
+            else
+            {
+                cp = (int)p.pat[p.pos];
+                p.pos++;
+            };
+            node = ast_new(p, NK_CHAR);
+            if (node < 0) { return -1; };
+            p.nodes[node].cp = cp;
+            p.nodes[node].ci = p.ci;
+            ast_append(p, @head, @tail, node);
+            count++;
+        };
+        if (count == 0) { return ast_new(p, NK_EMPTY); };
+        if (count == 1) { return head; };
+        node = ast_new(p, NK_CONCAT);
+        if (node < 0) { return -1; };
+        p.nodes[node].child = head;
+        return node;
+    };
+
+    // ------------------------------------------------------------------
+    // Smart-case scan and instruction compiler
+    // ------------------------------------------------------------------
+
+    def ast_has_upper(ReParse* p, int idx) -> bool
+    {
+        int k;
+        int child;
+        if (idx < 0) { return false; };
+        k = p.nodes[idx].kind;
+        if (k == NK_CHAR)
+        {
+            if (p.unicode) { return rguni::is_upper(p.nodes[idx].cp); };
+            return p.nodes[idx].cp >= 65 & p.nodes[idx].cp <= 90;
+        };
+        if (k == NK_CLASS)
+        {
+            int ci = p.nodes[idx].cls;
+            if (ci < 0 | ci >= p.prog.nclasses) { return false; };
+            return p.prog.classes[ci].upper !== 0;
+        };
+        if (k == NK_GROUP | k == NK_REPEAT)
+        {
+            return ast_has_upper(p, p.nodes[idx].child);
+        };
+        if (k == NK_CONCAT | k == NK_ALT)
+        {
+            child = p.nodes[idx].child;
+            while (child >= 0)
+            {
+                if (ast_has_upper(p, child)) { return true; };
+                child = p.nodes[child].sibling;
+            };
+            return false;
+        };
+        return false;
+    };
+
+    def emit_inst(ReParse* p, int op, int x, int y, int z) -> int
+    {
+        ReProgram* g = p.prog;
+        ReInst* ni;
+        int cap;
+        int i;
+        int idx;
+        if (p.failed) { return -1; };
+        if (g.ninst >= RE_MAX_INST)
+        {
+            perr(p, "compiled regex exceeds size limit", p.pos);
+            return -1;
+        };
+        if (g.ninst >= g.inst_cap)
+        {
+            cap = g.inst_cap;
+            if (cap < 32) { cap = 32; };
+            if (cap > RE_MAX_INST / 2) { cap = RE_MAX_INST; } else { cap = cap * 2; };
+            ni = (ReInst*)fmalloc((size_t)((sizeof(ReInst) / 8) * cap));
+            if (ni == (ReInst*)0) { perr(p, "out of memory", p.pos); return -1; };
+            for (i = 0; i < g.ninst; i++)
+            {
+                ni[i].op = g.inst[i].op;
+                ni[i].x = g.inst[i].x;
+                ni[i].y = g.inst[i].y;
+                ni[i].z = g.inst[i].z;
+            };
+            if (g.inst !== (ReInst*)0) { ffree((void*)g.inst); };
+            g.inst = ni;
+            g.inst_cap = cap;
+        };
+        idx = g.ninst;
+        g.ninst = idx + 1;
+        g.inst[idx].op = op;
+        g.inst[idx].x = x;
+        g.inst[idx].y = y;
+        g.inst[idx].z = z;
+        return idx;
+    };
+
+    def compile_children_reverse(ReParse* p, int first, int cont) -> int
+    {
+        int count = 0;
+        int child;
+        int i;
+        int cur;
+        int* arr;
+        child = first;
+        while (child >= 0)
+        {
+            count++;
+            child = p.nodes[child].sibling;
+        };
+        if (count == 0) { return cont; };
+        arr = (int*)fmalloc((size_t)((sizeof(int) / 8) * count));
+        if (arr == (int*)0) { perr(p, "out of memory", p.pos); return -1; };
+        child = first;
+        i = 0;
+        while (child >= 0)
+        {
+            arr[i] = child;
+            i++;
+            child = p.nodes[child].sibling;
+        };
+        cur = cont;
+        for (i = count - 1; i >= 0; i--)
+        {
+            cur = compile_node(p, arr[i], cur);
+            if (cur < 0)
+            {
+                ffree((void*)arr);
+                return -1;
+            };
+        };
+        ffree((void*)arr);
+        return cur;
+    };
+
+    def compile_node(ReParse* p, int node, int cont) -> int
+    {
+        int k;
+        int cur;
+        int sp;
+        int chs;
+        int child;
+        int g;
+        int close_pc;
+        int open_pc;
+        int i;
+        int opt_count;
+        int* starts;
+        int count;
+        if (node < 0) { return cont; };
+        if (p.failed) { return -1; };
+        k = p.nodes[node].kind;
+        if (k == NK_EMPTY) { return cont; };
+        if (k == NK_CHAR) { return emit_inst(p, OP_CHAR, p.nodes[node].cp, cont, p.nodes[node].ci); };
+        if (k == NK_CLASS) { return emit_inst(p, OP_CLASS, p.nodes[node].cls, cont, 0); };
+        if (k == NK_ANY) { return emit_inst(p, OP_ANY, p.nodes[node].dotall, cont, 0); };
+        if (k == NK_ASSERT) { return emit_inst(p, OP_ASSERT, p.nodes[node].cp, cont, 0); };
+        if (k == NK_GROUP)
+        {
+            g = p.nodes[node].group;
+            if (g < 0) { return compile_node(p, p.nodes[node].child, cont); };
+            close_pc = emit_inst(p, OP_SAVE, 2 * g + 1, cont, 0);
+            if (close_pc < 0) { return -1; };
+            chs = compile_node(p, p.nodes[node].child, close_pc);
+            if (chs < 0) { return -1; };
+            open_pc = emit_inst(p, OP_SAVE, 2 * g, chs, 0);
+            return open_pc;
+        };
+        if (k == NK_CONCAT)
+        {
+            return compile_children_reverse(p, p.nodes[node].child, cont);
+        };
+        if (k == NK_ALT)
+        {
+            child = p.nodes[node].child;
+            count = 0;
+            while (child >= 0) { count++; child = p.nodes[child].sibling; };
+            if (count == 0) { return cont; };
+            starts = (int*)fmalloc((size_t)((sizeof(int) / 8) * count));
+            if (starts == (int*)0) { perr(p, "out of memory", p.pos); return -1; };
+            child = p.nodes[node].child;
+            i = 0;
+            while (child >= 0)
+            {
+                starts[i] = compile_node(p, child, cont);
+                if (starts[i] < 0) { ffree((void*)starts); return -1; };
+                i++;
+                child = p.nodes[child].sibling;
+            };
+            cur = starts[count - 1];
+            for (i = count - 2; i >= 0; i--)
+            {
+                cur = emit_inst(p, OP_SPLIT, starts[i], cur, 0);
+                if (cur < 0) { ffree((void*)starts); return -1; };
+            };
+            ffree((void*)starts);
+            return cur;
+        };
+        if (k == NK_REPEAT)
+        {
+            child = p.nodes[node].child;
+            cur = cont;
+            // Optional copies for the {m,n} upper bound.
+            if (p.nodes[node].max >= 0)
+            {
+                opt_count = p.nodes[node].max - p.nodes[node].min;
+                for (i = 0; i < opt_count; i++)
+                {
+                    chs = compile_node(p, child, cur);
+                    if (chs < 0) { return -1; };
+                    if (p.nodes[node].greedy)
+                    {
+                        sp = emit_inst(p, OP_SPLIT, chs, cur, 0);
+                    }
+                    else
+                    {
+                        sp = emit_inst(p, OP_SPLIT, cur, chs, 0);
+                    };
+                    if (sp < 0) { return -1; };
+                    cur = sp;
+                };
+            };
+            // Mandatory copies.
+            for (i = 0; i < p.nodes[node].min; i++)
+            {
+                cur = compile_node(p, child, cur);
+                if (cur < 0) { return -1; };
+            };
+            // Unbounded tail loop.
+            if (p.nodes[node].max < 0)
+            {
+                sp = emit_inst(p, OP_SPLIT, -1, -1, 0);
+                if (sp < 0) { return -1; };
+                chs = compile_node(p, child, sp);
+                if (chs < 0) { return -1; };
+                if (p.nodes[node].greedy)
+                {
+                    p.prog.inst[sp].x = chs;
+                    p.prog.inst[sp].y = cur;
+                }
+                else
+                {
+                    p.prog.inst[sp].x = cur;
+                    p.prog.inst[sp].y = chs;
+                };
+                cur = sp;
+            };
+            return cur;
+        };
+        return cont;
+    };
+
+    def compile_root(ReParse* p, int root) -> bool
+    {
+        int match_pc;
+        int save1;
+        int body;
+        int save0;
+        match_pc = emit_inst(p, OP_MATCH, 0, 0, 0);
+        if (match_pc < 0) { return false; };
+        save1 = emit_inst(p, OP_SAVE, 1, match_pc, 0);
+        if (save1 < 0) { return false; };
+        body = compile_node(p, root, save1);
+        if (body < 0) { return false; };
+        save0 = emit_inst(p, OP_SAVE, 0, body, 0);
+        if (save0 < 0) { return false; };
+        p.prog.start_pc = save0;
+        return true;
+    };
+
+    // Parses the whole pattern and applies -w / -x wrappers. Returns root node.
+    def build_ast(ReParse* p, ReOptions* opts) -> int
+    {
+        int root;
+        int[4] items;
+        int wstart;
+        int wend;
+        int bot;
+        int eot;
+        if (opts.fixed_strings)
+        {
+            root = parse_fixed_literal(p);
+        }
+        else
+        {
+            root = parse_alt(p);
+            if (root >= 0 & p.pos < p.plen)
+            {
+                if (p.pat[p.pos] == (byte)')')
+                {
+                    perr(p, "unopened group", p.pos);
+                }
+                else
+                {
+                    perr(p, "unexpected token", p.pos);
+                };
+                return -1;
+            };
+        };
+        if (root < 0) { return -1; };
+        if (opts.word)
+        {
+            wstart = ast_new(p, NK_ASSERT);
+            wend = ast_new(p, NK_ASSERT);
+            if (wstart < 0 | wend < 0) { return -1; };
+            p.nodes[wstart].cp = AS_WSTART;
+            p.nodes[wend].cp = AS_WEND;
+            items[0] = wstart;
+            items[1] = root;
+            items[2] = wend;
+            root = ast_wrap_seq(p, @items[0], 3);
+            if (root < 0) { return -1; };
+        };
+        if (opts.line_regexp)
+        {
+            bot = ast_new(p, NK_ASSERT);
+            eot = ast_new(p, NK_ASSERT);
+            if (bot < 0 | eot < 0) { return -1; };
+            p.nodes[bot].cp = AS_BOT;
+            p.nodes[eot].cp = AS_EOT;
+            items[0] = bot;
+            items[1] = root;
+            items[2] = eot;
+            root = ast_wrap_seq(p, @items[0], 3);
+            if (root < 0) { return -1; };
+        };
+        return root;
+    };
+
+    def parse_reset_second_pass(ReParse* p) -> void
+    {
+        if (p.nodes !== (RNode*)0) { ffree((void*)p.nodes); };
+        p.nodes = (RNode*)0;
+        p.nnodes = 0;
+        p.nodes_cap = 0;
+        prog_clear_pattern(p.prog);
+        p.pos = 0;
+        p.failed = false;
+        p.next_group = 1;
+        p.depth = 0;
+    };
+
+    // ------------------------------------------------------------------
+    // VM helpers
+    // ------------------------------------------------------------------
+
+    def class_contains(ReProgram* p, int cls, int cp) -> bool
+    {
+        int off;
+        int n;
+        int lo;
+        int hi;
+        int mid;
+        int a;
+        int b;
+        if (cls < 0 | cls >= p.nclasses) { return false; };
+        off = p.classes[cls].off;
+        n = p.classes[cls].n;
+        lo = 0;
+        hi = n - 1;
+        while (lo <= hi)
+        {
+            mid = lo + (hi - lo) / 2;
+            a = p.ranges[off + mid].lo;
+            b = p.ranges[off + mid].hi;
+            if (cp < a) { hi = mid - 1; }
+            elif (cp > b) { lo = mid + 1; }
+            else { return true; };
+        };
+        return false;
+    };
+
+    def vm_assert_ok(ReProgram* p, int kind, int sp, byte* hay, int len) -> bool
+    {
+        bool prev_w;
+        bool next_w;
+        if (p.crlf)
+        {
+            if (kind == AS_BOL)
+            {
+                if (sp == 0) { return true; };
+                return hay[sp - 1] == (byte)'\n';
+            };
+            if (kind == AS_EOL)
+            {
+                if (sp == len) { return true; };
+                if (hay[sp] == (byte)'\n') { return true; };
+                return hay[sp] == (byte)'\r' & sp + 1 < len & hay[sp + 1] == (byte)'\n';
+            };
+        };
+        if (kind == AS_BOT) { return sp == 0; };
+        if (kind == AS_EOT) { return sp == len; };
+        if (kind == AS_BOL)
+        {
+            if (sp == 0) { return true; };
+            return hay[sp - 1] == (byte)'\n';
+        };
+        if (kind == AS_EOL)
+        {
+            if (sp == len) { return true; };
+            return hay[sp] == (byte)'\n';
+        };
+        if (kind == AS_WB | kind == AS_NWB | kind == AS_WSTART | kind == AS_WEND)
+        {
+            prev_w = word_before(p, hay, len, sp);
+            next_w = word_at(p, hay, len, sp);
+            if (kind == AS_WB) { return prev_w !== next_w; };
+            if (kind == AS_NWB) { return prev_w == next_w; };
+            if (kind == AS_WSTART) { return !prev_w; };
+            return !next_w;
+        };
+        return false;
+    };
+
+    // Returns the byte length consumed if the instruction matches at sp, else 0.
+    def vm_char_match(ReProgram* p, int pc, byte* hay, int len, int sp) -> int
+    {
+        int cp;
+        int cl;
+        int op;
+        if (sp >= len) { return 0; };
+        if (p.unicode)
+        {
+            cl = utf8_decode(hay, len, sp, @cp);
+        }
+        else
+        {
+            cp = (int)hay[sp];
+            cl = 1;
+        };
+        op = p.inst[pc].op;
+        if (op == OP_CHAR)
+        {
+            if (cp_char_eq(cp, p.inst[pc].x, p.inst[pc].z !== 0, p.unicode)) { return cl; };
+            return 0;
+        };
+        if (op == OP_CLASS)
+        {
+            if (class_contains(p, p.inst[pc].x, cp)) { return cl; };
+            return 0;
+        };
+        if (op == OP_ANY)
+        {
+            if (cp > UNI_MAX_CP) { return 0; };
+            if (p.inst[pc].x == 0 & cp == 10) { return 0; };
+            return cl;
+        };
+        return 0;
+    };
+
+    def vm_add_thread_rec(ReProgram* p, ReThreadList* list, int pc, int* work, int sp, byte* hay, int len) -> void
+    {
+        int op;
+        int slot;
+        int old;
+        int i;
+        int base;
+        if (pc < 0 | pc >= p.ninst) { return; };
+        if (list.seen[pc] == list.gen) { return; };
+        list.seen[pc] = list.gen;
+        op = p.inst[pc].op;
+        if (op == OP_JMP)
+        {
+            vm_add_thread_rec(p, list, p.inst[pc].x, work, sp, hay, len);
+            return;
+        };
+        if (op == OP_SPLIT)
+        {
+            vm_add_thread_rec(p, list, p.inst[pc].x, work, sp, hay, len);
+            vm_add_thread_rec(p, list, p.inst[pc].y, work, sp, hay, len);
+            return;
+        };
+        if (op == OP_SAVE)
+        {
+            slot = p.inst[pc].x;
+            if (slot >= 0 & slot < p.nslots)
+            {
+                old = work[slot];
+                work[slot] = sp;
+                vm_add_thread_rec(p, list, p.inst[pc].y, work, sp, hay, len);
+                work[slot] = old;
+            }
+            else
+            {
+                vm_add_thread_rec(p, list, p.inst[pc].y, work, sp, hay, len);
+            };
+            return;
+        };
+        if (op == OP_ASSERT)
+        {
+            if (vm_assert_ok(p, p.inst[pc].x, sp, hay, len))
+            {
+                vm_add_thread_rec(p, list, p.inst[pc].y, work, sp, hay, len);
+            };
+            return;
+        };
+        // Consuming instruction or OP_MATCH: store a thread.
+        if (list.n < list.cap)
+        {
+            i = list.n;
+            list.pcs[i] = pc;
+            base = i * p.nslots;
+            for (slot = 0; slot < p.nslots; slot++) { list.slots[base + slot] = work[slot]; };
+            list.n = i + 1;
+        };
+    };
+
+    def vm_add_thread(ReProgram* p, ReThreadList* list, int pc, int* slots, int sp, byte* hay, int len) -> void
+    {
+        int[RE_MAX_SLOTS] work;
+        int i;
+        for (i = 0; i < p.nslots; i++) { work[i] = slots[i]; };
+        vm_add_thread_rec(p, list, pc, @work[0], sp, hay, len);
+    };
+
+    def tl_init(ReThreadList* t, int cap, int nslots) -> bool
+    {
+        int i;
+        t.pcs = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
+        t.seen = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
+        t.slots = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap * nslots));
+        t.n = 0;
+        t.cap = cap;
+        t.nslots = nslots;
+        t.gen = 0;
+        if (t.pcs == (int*)0 | t.seen == (int*)0 | t.slots == (int*)0)
+        {
+            tl_free(t);
+            return false;
+        };
+        for (i = 0; i < cap; i++) { t.seen[i] = 0; };
+        return true;
+    };
+
+    def tl_clear(ReThreadList* t) -> void
+    {
+        int i;
+        t.n = 0;
+        t.gen = t.gen + 1;
+        if (t.gen >= 2000000000)
+        {
+            for (i = 0; i < t.cap; i++) { t.seen[i] = 0; };
+            t.gen = 1;
+        };
+    };
+
+    // ------------------------------------------------------------------
+    // Public API
+    // ------------------------------------------------------------------
+
+    def re_options_init(ReOptions* o) -> void
+    {
+        o.case_insensitive = false;
+        o.smart_case = false;
+        o.word = false;
+        o.line_regexp = false;
+        o.fixed_strings = false;
+        o.multiline = false;
+        o.dotall = false;
+        o.unicode = true;
+        o.crlf = false;
+    };
+
+    def parse_ctx_init(ReParse* rp, ReProgram* prog, byte* pattern, int plen, ReOptions* opts, byte* err, int errcap) -> bool
+    {
+        int i;
+        rp.prog = prog;
+        rp.pat = pattern;
+        rp.plen = plen;
+        rp.pos = 0;
+        rp.unicode = opts.unicode;
+        rp.crlf = opts.crlf;
+        rp.ci = opts.case_insensitive;
+        rp.multi = opts.multiline;
+        rp.dotall = opts.dotall;
+        rp.swap_greed = false;
+        rp.err = err;
+        rp.errcap = errcap;
+        rp.failed = false;
+        rp.nodes = (RNode*)0;
+        rp.nnodes = 0;
+        rp.nodes_cap = 0;
+        rp.next_group = 1;
+        rp.depth = 0;
+        rp.img_buf = (int*)fmalloc((size_t)((sizeof(int) / 8) * RE_IMG_PAIRS * 2));
+        if (rp.img_buf == (int*)0) { return false; };
+        for (i = 0; i < RE_IMG_PAIRS * 2; i++) { rp.img_buf[i] = 0; };
+        if (errcap > 0) { err[0] = (byte)0; };
+        return true;
+    };
+
+    def parse_ctx_free(ReParse* rp) -> void
+    {
+        if (rp.nodes !== (RNode*)0) { ffree((void*)rp.nodes); };
+        if (rp.img_buf !== (int*)0) { ffree((void*)rp.img_buf); };
+        rp.nodes = (RNode*)0;
+        rp.nnodes = 0;
+        rp.nodes_cap = 0;
+        rp.img_buf = (int*)0;
+    };
+
+    def compile_master(ReParse* rp, ReOptions* opts) -> bool
+    {
+        int root;
+        bool has_upper;
+        root = build_ast(rp, opts);
+        if (root < 0 | rp.failed) { return false; };
+        if (opts.smart_case & !opts.case_insensitive)
+        {
+            has_upper = ast_has_upper(rp, root);
+            if (!has_upper)
+            {
+                parse_reset_second_pass(rp);
+                rp.ci = true;
+                root = build_ast(rp, opts);
+                if (root < 0 | rp.failed) { return false; };
+            };
+        };
+        if (!compile_root(rp, root)) { return false; };
+        rp.prog.ngroups = rp.next_group - 1;
+        rp.prog.nslots = 2 * (rp.prog.ngroups + 1);
+        if (rp.prog.nslots > RE_MAX_SLOTS)
+        {
+            perr(rp, "too many capture groups", 0);
+            return false;
+        };
+        return true;
+    };
+
+    def re_compile(ReProgram* p, byte* pattern, int plen, ReOptions* opts, byte* err, int errcap) -> bool
+    {
+        ReParse rp;
+        bool ok;
+        long cells;
+        prog_init(p);
+        p.unicode = opts.unicode;
+        p.crlf = opts.crlf;
+        if (plen < 0) { plen = 0; };
+        if (!parse_ctx_init(@rp, p, pattern, plen, opts, err, errcap))
+        {
+            if (errcap > 0)
+            {
+                int en = 0;
+                err_append(err, errcap, @en, "regex: out of memory");
+            };
+            re_prog_free(p);
+            return false;
+        };
+        ok = compile_master(@rp, opts);
+        parse_ctx_free(@rp);
+        if (!ok)
+        {
+            re_prog_free(p);
+            return false;
+        };
+        cells = (long)p.ninst * (long)p.nslots;
+        if (cells > (long)RE_MAX_VM_CELLS)
+        {
+            if (errcap > 0)
+            {
+                int n = 0;
+                err_append(err, errcap, @n, "regex: compiled regex exceeds size limit");
+            };
+            re_prog_free(p);
+            return false;
+        };
+        if (!tl_init(@p.l1, p.ninst, p.nslots) | !tl_init(@p.l2, p.ninst, p.nslots))
+        {
+            if (errcap > 0)
+            {
+                int n = 0;
+                err_append(err, errcap, @n, "regex: out of memory");
+            };
+            re_prog_free(p);
+            return false;
+        };
+        p.vm_ready = true;
+        return true;
+    };
+
+    def re_free(ReProgram* p) -> void
+    {
+        re_prog_free(p);
+    };
+
+    def re_find_at(ReProgram* p, byte* hay, int len, int start, ReMatch* m) -> bool
+    {
+        int[RE_MAX_SLOTS] work;
+        int[RE_MAX_SLOTS] best;
+        int i;
+        int sp;
+        int idx;
+        int pc;
+        int clen;
+        int* tslots;
+        bool matched;
+        int step;
+        ReThreadList* cl;
+        ReThreadList* nl;
+        ReThreadList* tmp;
+        if (!p.vm_ready) { return false; };
+        if (len < 0) { len = 0; };
+        if (start < 0) { start = 0; };
+        if (start > len) { return false; };
+        if (hay == (byte*)0 & len > 0) { return false; };
+        for (i = 0; i < p.nslots; i++) { work[i] = -1; best[i] = -1; };
+        cl = @p.l1;
+        nl = @p.l2;
+        tl_clear(cl);
+        tl_clear(nl);
+        matched = false;
+        sp = start;
+        while (true)
+        {
+            tl_clear(nl);
+            if (!matched)
+            {
+                vm_add_thread(p, cl, p.start_pc, @work[0], sp, hay, len);
+            };
+            idx = 0;
+            step = 1;
+            while (idx < cl.n)
+            {
+                pc = cl.pcs[idx];
+                tslots = cl.slots + idx * p.nslots;
+                if (p.inst[pc].op == OP_MATCH)
+                {
+                    matched = true;
+                    for (i = 0; i < p.nslots; i++) { best[i] = tslots[i]; };
+                    break;
+                };
+                if (sp < len)
+                {
+                    clen = vm_char_match(p, pc, hay, len, sp);
+                    if (clen > 0)
+                    {
+                        step = clen;
+                        vm_add_thread(p, nl, p.inst[pc].y, tslots, sp + clen, hay, len);
+                    };
+                };
+                idx++;
+            };
+            if (sp == len) { break; };
+            if (matched & nl.n == 0) { break; };
+            tmp = cl;
+            cl = nl;
+            nl = tmp;
+            sp = sp + step;
+        };
+        if (!matched) { return false; };
+        m.start = best[0];
+        m.end = best[1];
+        if (m.start < 0) { m.start = start; };
+        if (m.end < m.start) { m.end = m.start; };
+        m.ngroups = p.ngroups;
+        for (i = 0; i < p.nslots; i++) { m.slots[i] = best[i]; };
+        for (i = p.nslots; i < RE_MAX_SLOTS; i++) { m.slots[i] = -1; };
+        return true;
+    };
+
+    def re_find(ReProgram* p, byte* hay, int len, int start, ReMatch* m) -> bool
+    {
+        return re_find_at(p, hay, len, start, m);
+    };
+
+    def re_is_match(ReProgram* p, byte* hay, int len) -> bool
+    {
+        ReMatch m;
+        return re_find_at(p, hay, len, 0, @m);
+    };
+
+    def re_match_group(ReMatch* m, int g, int* s, int* e) -> bool
+    {
+        if (g < 0 | g >= m.ngroups + 1) { *s = -1; *e = -1; return false; };
+        if (m.slots[2 * g] < 0 | m.slots[2 * g + 1] < 0) { *s = -1; *e = -1; return false; };
+        *s = m.slots[2 * g];
+        *e = m.slots[2 * g + 1];
+        return true;
+    };
+
+    def re_iter_init(ReIter* it, int start) -> void
+    {
+        it.pos = start;
+        it.last_end = -1;
+        it.done = false;
+    };
+
+    def re_iter_next(ReProgram* p, byte* hay, int len, ReIter* it, ReMatch* m) -> bool
+    {
+        if (it.done) { return false; };
+        while (true)
+        {
+            if (it.pos > len)
+            {
+                it.done = true;
+                return false;
+            };
+            if (!re_find_at(p, hay, len, it.pos, m))
+            {
+                it.done = true;
+                return false;
+            };
+            if (m.start == m.end)
+            {
+                if (m.start == it.last_end)
+                {
+                    if (m.end >= len)
+                    {
+                        it.done = true;
+                        return false;
+                    };
+                    // ripgrep uses the byte-oriented regex API, where empty
+                    // matches advance by one byte.
+                    it.pos = m.end + 1;
+                    continue;
+                };
+                if (m.start >= len)
+                {
+                    it.done = true;
+                    return false;
+                };
+                it.last_end = m.end;
+                it.pos = m.end + 1;
+                return true;
+            };
+            it.last_end = m.end;
+            it.pos = m.end;
+            return true;
+        };
+        return false;
+    };
+};
+
+#endif;
