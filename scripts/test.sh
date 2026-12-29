@@ -12,11 +12,14 @@ WALK_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/walk_test.idk" | tail -n 
 "$WALK_BIN"
 IGNORE_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/ignore_parser_test.idk" | tail -n 1)"
 "$IGNORE_BIN"
+BUFFER_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/buffer_reader_test.idk" | tail -n 1)"
+"$BUFFER_BIN"
 
 echo "== integration =="
 bash "$ROOT/tests/integration/test_main.sh"
 bash "$ROOT/tests/integration/test_cli.sh"
 bash "$ROOT/tests/integration/test_walk.sh"
 bash "$ROOT/tests/integration/test_ignore.sh"
+bash "$ROOT/tests/integration/test_buffers.sh"
 
 echo "All tests passed."

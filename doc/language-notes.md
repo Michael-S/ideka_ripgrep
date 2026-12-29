@@ -116,8 +116,11 @@ Read the actual sources for exact signatures; entry points worth remembering:
 - **`path_join(a, b, out, cap)` in `filesystem.idk` leaves `i` uninitialized**
   and misbehaves when `a` is `""`. The walker copies the entry name directly
   when the output prefix is empty.
-- **`local` is a reserved keyword** and cannot be used as a struct field or
-  variable name; the parser reports `Unexpected local, expected IDENTIFIER`.
+- **`local` and `data` are reserved keywords** and cannot be used as struct
+  fields or variable names; the parser reports `Unexpected local/data,
+  expected IDENTIFIER`.
+- **Logical operators:** use `&` / `|` (not `&&` / `||`, which are parse
+  errors); `!` is logical negation. Bitwise operators are backtick-prefixed.
 - **Assignment through an `@` address expression fails in codegen**
   (e.g. `@e.field[0] = (byte)0;`) with `assignment target`; index/field lvalue
   syntax (`e.field[0] = ...`) works without `@`.

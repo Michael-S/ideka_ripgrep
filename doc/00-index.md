@@ -67,8 +67,8 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 03 | implemented | CLI parser, `Options`, config loading, help/version, exit codes. |
 | 04 | implemented | Recursive walker, glob/type filters, sorting, `--files`, `--type-list`; ignore files remain a no-op hook for step 05. |
 | 05 | implemented | Ignore engine (.gitignore/.ignore/.rgignore, parent dirs, info/exclude, global ignore, `--ignore-file`, all ignore flags); differential fixture suite passes. |
-| 06 | planned | Next in plan order. |
-| 07 | planned | |
+| 06 | implemented | Buffered streaming LineReader (files/fd/stdin/memory/ByteSource hook), arbitrary-length lines, CRLF, `--null-data`, byte scan helpers, binary detection policy and message; differential binary tests pass. |
+| 07 | planned | Next in plan order. |
 | 08 | planned | |
 | 09 | planned | |
 | 10 | planned | |
@@ -79,12 +79,11 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 15 | planned | |
 | 16 | planned | |
 
-Next unimplemented step: **06 — Buffers, Streaming and Binary** (depends on
-02, which is implemented). Step 05 has replaced the `w_ignore_entry()` hook in
-`src/walk/walker.idk` with the ignore engine in `src/walk/ignore.idk`, keeping
-the existing traversal order (hidden filter -> ignore hook -> glob/type filters
--> depth/size -> emit). Step 07 also has its dependency met and may be started
-if 06 is deferred.
+Next unimplemented step: **07 — Core Regex Engine** (depends on 02, which is
+implemented). Step 06 provides the low-level streaming layer in
+`src/io/buffer.idk` for the search pipeline in step 09; step 07 now builds the
+Rust-regex-compatible matcher on top of it. Steps 08 and later remain in
+dependency order (08 needs 07; 09 needs 03, 04, 05, 06, and 07).
 
 ## Global definition of done
 

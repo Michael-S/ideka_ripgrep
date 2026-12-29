@@ -1,0 +1,248 @@
+// Unit tests for buffers, line reading, byte scanning and binary detection
+// (step 06).
+
+#import <standard.idk>;
+#import "src/io/buffer.idk";
+
+using standard::io::console;
+using rgbuf;
+
+struct SrcCtx
+{
+    byte* p;
+    int n;
+    int pos;
+    int closed;
+};
+
+def src_read(void* ctx, byte* buf, int cap) -> long
+{
+    SrcCtx* c = (SrcCtx*)ctx;
+    int i;
+    int take = c.n - c.pos;
+    if (take > cap) { take = cap; };
+    for (i = 0; i < take; i++) { buf[i] = c.p[c.pos + i]; };
+    c.pos = c.pos + take;
+    return (long)take;
+};
+
+def src_close(void* ctx) -> void
+{
+    SrcCtx* c = (SrcCtx*)ctx;
+    c.closed = 1;
+};
+
+def fail(byte* msg) -> int
+{
+    println("FAIL: ");
+    println(msg);
+    return 1;
+};
+
+def str_len(byte* s) -> int
+{
+    int n;
+    while (s[n] !== (byte)0) { n++; };
+    return n;
+};
+
+def line_is(LineReader* r, byte* expected) -> bool
+{
+    int n = str_len(expected);
+    int i;
+    if (r.line.len !== n) { return false; };
+    for (i = 0; i < n; i++)
+    {
+        if (r.line.buf[i] !== expected[i]) { return false; };
+    };
+    return true;
+};
+
+def main() -> int
+{
+    LineReader r;
+    bool ok;
+    i64 n;
+    int st;
+
+    // Empty file
+    ok = lr_init_path(@r, "tests/corpus/buffer/empty.txt\0", false, false, BIN_AUTO);
+    if (!ok) { return fail("empty open"); };
+    if (lr_scan_all(@r) !== (i64)0) { return fail("empty lines"); };
+    if (r.binary_found) { return fail("empty binary"); };
+    lr_close(@r);
+
+    // No trailing newline
+    ok = lr_init_path(@r, "tests/corpus/buffer/no_trailing_nl.txt\0", false, false, BIN_AUTO);
+    if (!ok) { return fail("no_trailing open"); };
+    if (lr_next(@r) !== 1) { return fail("no_trailing line1 st"); };
+    if (!line_is(@r, "abc\0")) { return fail("no_trailing line1"); };
+    if (r.offset !== (i64)0 | r.raw_len !== (i64)4 | !r.has_term) { return fail("no_trailing line1 meta"); };
+    if (lr_next(@r) !== 1) { return fail("no_trailing line2 st"); };
+    if (!line_is(@r, "def\0")) { return fail("no_trailing line2"); };
+    if (r.offset !== (i64)4 | r.raw_len !== (i64)3 | r.has_term) { return fail("no_trailing line2 meta"); };
+    if (lr_next(@r) !== 0) { return fail("no_trailing eof"); };
+    lr_close(@r);
+
+    // Consecutive and leading newlines
+    ok = lr_init_path(@r, "tests/corpus/buffer/consecutive_newlines.txt\0", false, false, BIN_AUTO);
+    if (!ok) { return fail("consecutive open"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "\0")) { return fail("consecutive 1"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "\0")) { return fail("consecutive 2"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "a\0")) { return fail("consecutive 3"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "\0")) { return fail("consecutive 4"); };
+    if (lr_next(@r) !== 0) { return fail("consecutive eof"); };
+    lr_close(@r);
+
+    // CRLF default preserves '\r'
+    ok = lr_init_path(@r, "tests/corpus/buffer/crlf.txt\0", false, false, BIN_AUTO);
+    if (!ok) { return fail("crlf open"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "a\r\0")) { return fail("crlf default 1"); };
+    if (r.had_cr) { return fail("crlf default had_cr"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "b\r\0")) { return fail("crlf default 2"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "c\0")) { return fail("crlf default 3"); };
+    if (lr_next(@r) !== 0) { return fail("crlf default eof"); };
+    lr_close(@r);
+
+    // --crlf strips trailing '\r' from the body but keeps raw_len
+    ok = lr_init_path(@r, "tests/corpus/buffer/crlf.txt\0", false, true, BIN_AUTO);
+    if (!ok) { return fail("crlf mode open"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "a\0")) { return fail("crlf mode 1"); };
+    if (!r.had_cr | r.raw_len !== (i64)3) { return fail("crlf mode 1 meta"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "b\0")) { return fail("crlf mode 2"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "c\0")) { return fail("crlf mode 3"); };
+    if (r.had_cr | r.raw_len !== (i64)2) { return fail("crlf mode 3 meta"); };
+    lr_close(@r);
+
+    // Lone CR is never stripped
+    ok = lr_init_path(@r, "tests/corpus/buffer/lone_cr.txt\0", false, true, BIN_AUTO);
+    if (!ok) { return fail("lone_cr open"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "x\rb\0")) { return fail("lone_cr body"); };
+    if (!r.had_cr) { return fail("lone_cr had_cr"); };
+    lr_close(@r);
+
+    // --null-data splits records on NUL and disables binary detection
+    ok = lr_init_path(@r, "tests/corpus/buffer/nulls.bin\0", true, false, BIN_AUTO);
+    if (!ok) { return fail("null-data open"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "a\0")) { return fail("null-data 1"); };
+    if (r.binary_found) { return fail("null-data binary"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "b\0")) { return fail("null-data 2"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "c\0")) { return fail("null-data 3"); };
+    if (r.has_term) { return fail("null-data last term"); };
+    if (lr_next(@r) !== 0) { return fail("null-data eof"); };
+    lr_close(@r);
+
+    // Default mode treats NUL as data and flags the file as binary
+    ok = lr_init_path(@r, "tests/corpus/buffer/nulls.bin\0", false, false, BIN_AUTO);
+    if (!ok) { return fail("nulls default open"); };
+    if (lr_scan_all(@r) !== (i64)1) { return fail("nulls default lines"); };
+    if (!r.binary_found | r.binary_offset !== (i64)1) { return fail("nulls default offset"); };
+    lr_close(@r);
+
+    // Binary detection modes and offsets
+    ok = lr_init_path(@r, "tests/corpus/buffer/binary_early.bin\0", false, false, BIN_AUTO);
+    if (!ok) { return fail("binary_early open"); };
+    if (lr_scan_all(@r) !== (i64)2) { return fail("binary_early lines"); };
+    if (!r.binary_found | r.binary_offset !== (i64)3) { return fail("binary_early offset"); };
+    lr_close(@r);
+
+    ok = lr_init_path(@r, "tests/corpus/buffer/binary_after.bin\0", false, false, BIN_BINARY);
+    if (!ok) { return fail("binary_after open"); };
+    lr_scan_all(@r);
+    if (!r.binary_found | r.binary_offset !== (i64)9) { return fail("binary_after offset"); };
+    lr_close(@r);
+
+    ok = lr_init_path(@r, "tests/corpus/buffer/binary_early.bin\0", false, false, BIN_TEXT);
+    if (!ok) { return fail("binary text open"); };
+    lr_scan_all(@r);
+    if (r.binary_found) { return fail("binary text still detected"); };
+    lr_close(@r);
+
+    ok = lr_init_path(@r, "tests/corpus/buffer/binary_only.bin\0", false, false, BIN_AUTO);
+    if (!ok) { return fail("binary_only open"); };
+    if (lr_scan_all(@r) !== (i64)1) { return fail("binary_only lines"); };
+    if (!r.binary_found | r.binary_offset !== (i64)3) { return fail("binary_only offset"); };
+    lr_close(@r);
+
+    // Binary message text matches rg 14.1.0
+    byte[256] msg;
+    bin_message((i64)3, @msg[0], 256);
+    byte* want = "binary file matches (found \"\\0\" byte around offset 3)\0";
+    if (str_len(@msg[0]) !== str_len(want)) { return fail("bin_message len"); };
+    int mi;
+    for (mi = 0; mi < str_len(want); mi++)
+    {
+        if (msg[mi] !== want[mi]) { return fail("bin_message bytes"); };
+    };
+
+    // Buffer helper growth and overflow checks
+    ByteBuf b;
+    if (!bb_init(@b, 4)) { return fail("bb_init"); };
+    if (!bb_append(@b, "abcdefgh\0", 8)) { return fail("bb grow"); };
+    if (b.len !== 8) { return fail("bb len"); };
+    if (b.cap < 8) { return fail("bb cap"); };
+    bb_clear(@b);
+    if (b.len !== 0) { return fail("bb clear"); };
+    if (bb_reserve(@b, BUF_MAX_LINE + 1)) { return fail("bb overflow accepted"); };
+    bb_free(@b);
+
+    // Raw byte search helpers
+    byte* hay = "xxabzab\0";
+    if (mem_find_byte(hay, 6, (byte)'b') !== 3) { return fail("mem_find_byte"); };
+    if (mem_find_byte(hay, 6, (byte)'q') !== -1) { return fail("mem_find_byte miss"); };
+    if (mem_find_2(hay, 6, (byte)'a', (byte)'b') !== 2) { return fail("mem_find_2"); };
+    if (mem_find_literal(hay, 6, "ab\0", 2) !== 2) { return fail("mem_find_literal"); };
+    if (mem_find_literal(hay, 6, "zz\0", 2) !== -1) { return fail("mem_find_literal miss"); };
+
+    // Arbitrary-length line split across internal 64 KiB read chunks
+    byte* big = (byte*)fmalloc((size_t)200000);
+    int bi;
+    for (bi = 0; bi < 150000; bi++) { big[bi] = (byte)'x'; };
+    big[150000] = (byte)'\n';
+    big[150001] = (byte)'t';
+    big[150002] = (byte)'a';
+    big[150003] = (byte)'i';
+    big[150004] = (byte)'l';
+    big[150005] = (byte)'\n';
+    ok = lr_init_mem(@r, big, (i64)150006, false, false, BIN_AUTO);
+    if (!ok) { return fail("long mem open"); };
+    if (lr_next(@r) !== 1) { return fail("long line st"); };
+    if (r.line.len !== 150000) { return fail("long line len"); };
+    if (r.line.buf[0] !== (byte)'x' | r.line.buf[149999] !== (byte)'x') { return fail("long line bytes"); };
+    if (lr_next(@r) !== 1 | !line_is(@r, "tail\0")) { return fail("tail line"); };
+    if (lr_next(@r) !== 0) { return fail("long eof"); };
+    lr_close(@r);
+    ffree((void*)big);
+
+    // Hookable ByteSource stream
+    SrcCtx sc;
+    byte* sdata = "one\ntwo\n";
+    sc.p = sdata;
+    sc.n = 8;
+    sc.pos = 0;
+    sc.closed = 0;
+    ByteSource src;
+    src.ctx = (void*)@sc;
+    src.read_fn = (void*)@src_read;
+    src.close_fn = (void*)@src_close;
+    ok = lr_init_source(@r, @src, false, false, BIN_AUTO);
+    if (!ok) { return fail("source open"); };
+    if (lr_scan_all(@r) !== (i64)2) { return fail("source lines"); };
+    lr_close(@r);
+    if (sc.closed !== 1) { return fail("source close hook"); };
+
+    // Error propagation
+    ok = lr_init_path(@r, "tests/corpus/buffer/does_not_exist\0", false, false, BIN_AUTO);
+    if (ok) { return fail("missing file opened"); };
+    if (r.err == 0) { return fail("missing file no errno"); };
+    lr_close(@r);
+
+    ok = lr_init_fd(@r, -1, false, false, false, BIN_AUTO);
+    if (!ok) { return fail("bad fd init"); };
+    st = lr_next(@r);
+    if (st !== -1 | r.err == 0) { return fail("bad fd read error"); };
+    lr_close(@r);
+
+    println("buffer reader tests passed");
+    return 0;
+};

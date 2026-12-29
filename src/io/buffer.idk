@@ -1,0 +1,637 @@
+// Low-level buffer, streaming line reader, byte scanning and binary detection
+// layer (step 06).
+//
+// LineReader consumes bytes from a file descriptor, an in-memory buffer, or a
+// generic ByteSource callback (the hook used later for decompression and
+// preprocessor command output). It splits records on '\n' by default or on
+// NUL when null_data is enabled. Lines may be arbitrarily long: both the
+// read chunk buffer and the line assembly buffer grow by doubling with
+// explicit overflow checks. Callers own byte buffers via ByteBuf and release
+// them with bb_free / lr_close.
+//
+// Binary detection follows ripgrep: a NUL byte marks the file as binary and
+// its absolute byte offset is recorded. Detection is disabled in --text mode
+// and in --null-data mode. The default and --binary modes both record the
+// first NUL; the search layer decides how to report it.
+
+#ifndef IDEKA_RG_BUFFER
+#def IDEKA_RG_BUFFER 1;
+
+#import <standard.idk>;
+
+using standard::io::console;
+
+extern
+{
+    def !!
+        open(byte*, int, int) -> int,
+        read(int, void*, size_t) -> long,
+        close(int) -> int,
+        write(int, void*, size_t) -> long,
+        dlsym(void*, byte*) -> void*,
+        strerror(int) -> byte*;
+};
+
+namespace rgbuf
+{
+    #def BUF_CHUNK 65536;
+    #def BUF_INIT_LINE 1024;
+    #def BUF_MAX_LINE 1073741824;
+    #def BUF_ERR_TOO_LONG 27;
+    #def BUF_ERR_NOMEM 12;
+
+    // Binary detection modes.
+    #def BIN_AUTO 0;
+    #def BIN_BINARY 1;
+    #def BIN_TEXT 2;
+
+    // ------------------------------------------------------------------
+    // Growable byte buffer
+    // ------------------------------------------------------------------
+
+    struct ByteBuf
+    {
+        byte* buf;
+        int len;
+        int cap;
+    };
+
+    def bb_init(ByteBuf* b, int initial_cap) -> bool
+    {
+        int cap = initial_cap;
+        if (cap < 1) { cap = 1; };
+        if (cap > BUF_MAX_LINE) { cap = BUF_MAX_LINE; };
+        b.buf = (byte*)fmalloc((size_t)cap);
+        if (b.buf == (byte*)0) { b.cap = 0; b.len = 0; return false; };
+        b.cap = cap;
+        b.len = 0;
+        return true;
+    };
+
+    def bb_free(ByteBuf* b) -> void
+    {
+        if (b.buf !== (byte*)0) { ffree((void*)b.buf); };
+        b.buf = (byte*)0;
+        b.len = 0;
+        b.cap = 0;
+    };
+
+    def bb_clear(ByteBuf* b) -> void
+    {
+        b.len = 0;
+    };
+
+    def bb_reserve(ByteBuf* b, int need) -> bool
+    {
+        int cap;
+        byte* nb;
+        int i;
+        if (need <= b.cap) { return true; };
+        if (need > BUF_MAX_LINE | need < 0) { return false; };
+        cap = b.cap;
+        if (cap < 1) { cap = 1; };
+        while (cap < need)
+        {
+            if (cap > BUF_MAX_LINE / 2)
+            {
+                cap = BUF_MAX_LINE;
+                break;
+            };
+            cap = cap * 2;
+        };
+        if (cap < need) { return false; };
+        nb = (byte*)fmalloc((size_t)cap);
+        if (nb == (byte*)0) { return false; };
+        for (i = 0; i < b.len; i++) { nb[i] = b.buf[i]; };
+        if (b.buf !== (byte*)0) { ffree((void*)b.buf); };
+        b.buf = nb;
+        b.cap = cap;
+        return true;
+    };
+
+    def bb_append(ByteBuf* b, byte* src, int n) -> bool
+    {
+        int need;
+        int i;
+        if (n <= 0) { return true; };
+        if (n > BUF_MAX_LINE - b.len | n < 0) { return false; };
+        need = b.len + n;
+        if (!bb_reserve(b, need)) { return false; };
+        for (i = 0; i < n; i++) { b.buf[b.len + i] = src[i]; };
+        b.len = need;
+        return true;
+    };
+
+    def bb_append_byte(ByteBuf* b, byte c) -> bool
+    {
+        byte[1] t;
+        t[0] = c;
+        return bb_append(b, @t[0], 1);
+    };
+
+    // ------------------------------------------------------------------
+    // Raw byte search helpers (naive in IDEKA; step 14 can optimize)
+    // ------------------------------------------------------------------
+
+    def mem_find_byte(byte* buf, int len, byte target) -> int
+    {
+        int i;
+        for (i = 0; i < len; i++)
+        {
+            if (buf[i] == target) { return i; };
+        };
+        return -1;
+    };
+
+    def mem_find_2(byte* buf, int len, byte b1, byte b2) -> int
+    {
+        int i;
+        for (i = 0; i + 1 < len; i++)
+        {
+            if (buf[i] == b1 & buf[i + 1] == b2) { return i; };
+        };
+        return -1;
+    };
+
+    def mem_find_literal(byte* buf, int len, byte* needle, int nlen) -> int
+    {
+        int i;
+        int j;
+        if (nlen <= 0) { return 0; };
+        if (nlen > len) { return -1; };
+        for (i = 0; i <= len - nlen; i++)
+        {
+            j = 0;
+            while (j < nlen & buf[i + j] == needle[j]) { j++; };
+            if (j == nlen) { return i; };
+        };
+        return -1;
+    };
+
+    // ------------------------------------------------------------------
+    // Error helpers
+    // ------------------------------------------------------------------
+
+    def lr_errno(LineReader* r) -> int
+    {
+        if (r.errno_fn == (void*)0) { return 0; };
+        def{}* ef() -> int* = (byte*)r.errno_fn;
+        int* p = ef();
+        if (p == (int*)0) { return 0; };
+        return *p;
+    };
+
+    // ------------------------------------------------------------------
+    // Hookable byte source
+    // ------------------------------------------------------------------
+
+    // read_fn contract: long read(void* ctx, byte* buf, int cap), returning
+    // bytes read, 0 on EOF, or -1 on error (errno may be set). close_fn is
+    // optional: void close(void* ctx). Step 12 decompression and preprocessor
+    // output can provide either a pipe fd (lr_init_fd) or a ByteSource.
+    struct ByteSource
+    {
+        void* ctx;
+        void* read_fn;
+        void* close_fn;
+    };
+
+    // ------------------------------------------------------------------
+    // LineReader
+    // ------------------------------------------------------------------
+
+    struct LineReader
+    {
+        int fd;
+        bool owns_fd;
+        bool use_source;
+        bool use_mem;
+        ByteSource src;
+        byte* mem_data;
+        i64 mem_len;
+        i64 mem_pos;
+        bool null_data;
+        bool crlf;
+        int binary_mode;
+        byte* rbuf;
+        int rbuf_cap;
+        int rbuf_len;
+        ByteBuf line;
+        int line_status;
+        byte term;
+        bool has_term;
+        bool had_cr;
+        i64 offset;
+        i64 raw_len;
+        i64 total_loaded;
+        bool eof;
+        bool failed;
+        int err;
+        void* errno_fn;
+        bool binary_found;
+        i64 binary_offset;
+    };
+
+    def lr_resolve_errno(LineReader* r) -> void
+    {
+        if (r.errno_fn == (void*)0)
+        {
+            r.errno_fn = dlsym((void*)0, "__errno_location\0");
+        };
+    };
+
+    def lr_set_errno(LineReader* r) -> void
+    {
+        r.err = lr_errno(r);
+        if (r.err == 0) { r.err = 5; };
+    };
+
+    def lr_common_init(LineReader* r, bool null_data, bool crlf, int binary_mode) -> bool
+    {
+        r.fd = -1;
+        r.owns_fd = false;
+        r.use_source = false;
+        r.use_mem = false;
+        r.src.ctx = (void*)0;
+        r.src.read_fn = (void*)0;
+        r.src.close_fn = (void*)0;
+        r.mem_data = (byte*)0;
+        r.mem_len = (i64)0;
+        r.mem_pos = (i64)0;
+        r.null_data = null_data;
+        r.crlf = crlf;
+        r.binary_mode = binary_mode;
+        r.rbuf_cap = BUF_CHUNK;
+        r.rbuf = (byte*)fmalloc((size_t)r.rbuf_cap);
+        if (r.rbuf == (byte*)0)
+        {
+            r.err = BUF_ERR_NOMEM;
+            return false;
+        };
+        r.rbuf_len = 0;
+        if (!bb_init(@r.line, BUF_INIT_LINE))
+        {
+            ffree((void*)r.rbuf);
+            r.rbuf = (byte*)0;
+            r.err = BUF_ERR_NOMEM;
+            return false;
+        };
+        r.line_status = 0;
+        r.term = (byte)0;
+        r.has_term = false;
+        r.had_cr = false;
+        r.offset = (i64)0;
+        r.raw_len = (i64)0;
+        r.total_loaded = (i64)0;
+        r.eof = false;
+        r.failed = false;
+        r.err = 0;
+        r.errno_fn = (void*)0;
+        r.binary_found = false;
+        r.binary_offset = (i64)0;
+        lr_resolve_errno(r);
+        return true;
+    };
+
+    def lr_init_fd(LineReader* r, int fd, bool owns_fd, bool null_data, bool crlf, int binary_mode) -> bool
+    {
+        if (!lr_common_init(r, null_data, crlf, binary_mode)) { return false; };
+        r.fd = fd;
+        r.owns_fd = owns_fd;
+        return true;
+    };
+
+    def lr_init_path(LineReader* r, byte* path, bool null_data, bool crlf, int binary_mode) -> bool
+    {
+        int fd = open(path, 0, 0);
+        if (fd < 0)
+        {
+            if (!lr_common_init(r, null_data, crlf, binary_mode)) { return false; };
+            lr_resolve_errno(r);
+            lr_set_errno(r);
+            r.failed = true;
+            r.fd = -1;
+            return false;
+        };
+        if (!lr_init_fd(r, fd, true, null_data, crlf, binary_mode))
+        {
+            close(fd);
+            return false;
+        };
+        return true;
+    };
+
+    def lr_init_mem(LineReader* r, byte* srcbuf, i64 len, bool null_data, bool crlf, int binary_mode) -> bool
+    {
+        if (!lr_common_init(r, null_data, crlf, binary_mode)) { return false; };
+        r.use_mem = true;
+        r.mem_data = srcbuf;
+        r.mem_len = len;
+        r.mem_pos = (i64)0;
+        return true;
+    };
+
+    def lr_init_source(LineReader* r, ByteSource* src, bool null_data, bool crlf, int binary_mode) -> bool
+    {
+        if (!lr_common_init(r, null_data, crlf, binary_mode)) { return false; };
+        r.use_source = true;
+        r.src.ctx = src.ctx;
+        r.src.read_fn = src.read_fn;
+        r.src.close_fn = src.close_fn;
+        return true;
+    };
+
+    def lr_close(LineReader* r) -> void
+    {
+        if (r.owns_fd & r.fd >= 0)
+        {
+            close(r.fd);
+            r.fd = -1;
+            r.owns_fd = false;
+        };
+        if (r.use_source & r.src.close_fn !== (void*)0)
+        {
+            def{}* cf(void*) -> void = (byte*)r.src.close_fn;
+            cf(r.src.ctx);
+            r.src.close_fn = (void*)0;
+        };
+        if (r.rbuf !== (byte*)0)
+        {
+            ffree((void*)r.rbuf);
+            r.rbuf = (byte*)0;
+        };
+        bb_free(@r.line);
+        r.line_status = 0;
+    };
+
+    def lr_should_detect_binary(LineReader* r) -> bool
+    {
+        if (r.null_data) { return false; };
+        if (r.binary_mode == BIN_TEXT) { return false; };
+        return true;
+    };
+
+    def lr_scan_chunk(LineReader* r, byte* buf, int n) -> void
+    {
+        int idx;
+        if (!lr_should_detect_binary(r)) { return; };
+        if (r.binary_found) { return; };
+        idx = mem_find_byte(buf, n, (byte)0);
+        if (idx >= 0)
+        {
+            r.binary_found = true;
+            r.binary_offset = r.total_loaded + (i64)idx;
+        };
+    };
+
+    // Reads the next chunk into r.rbuf. Returns bytes read, 0 EOF, -1 error.
+    def lr_fill(LineReader* r) -> int
+    {
+        long n;
+        int retry;
+        if (r.failed) { return -1; };
+        if (r.use_mem)
+        {
+            i64 rem = r.mem_len - r.mem_pos;
+            if (rem <= (i64)0)
+            {
+                r.eof = true;
+                r.rbuf_len = 0;
+                return 0;
+            };
+            int take = (int)rem;
+            if (take > r.rbuf_cap) { take = r.rbuf_cap; };
+            int i;
+            for (i = 0; i < take; i++) { r.rbuf[i] = r.mem_data[r.mem_pos + i]; };
+            r.mem_pos = r.mem_pos + (i64)take;
+            lr_scan_chunk(r, r.rbuf, take);
+            r.total_loaded = r.total_loaded + (i64)take;
+            r.rbuf_len = take;
+            return take;
+        };
+        if (r.use_source)
+        {
+            if (r.src.read_fn == (void*)0)
+            {
+                r.err = 5;
+                r.failed = true;
+                return -1;
+            };
+            def{}* rf(void*, byte*, int) -> long = (byte*)r.src.read_fn;
+            retry = 0;
+            while (retry < 32)
+            {
+                n = rf(r.src.ctx, r.rbuf, r.rbuf_cap);
+                if (n < (long)0)
+                {
+                    r.err = 5;
+                    r.failed = true;
+                    return -1;
+                };
+                break;
+            };
+            if (n == (long)0)
+            {
+                r.eof = true;
+                r.rbuf_len = 0;
+                return 0;
+            };
+            int take = (int)n;
+            if (take > r.rbuf_cap) { take = r.rbuf_cap; };
+            lr_scan_chunk(r, r.rbuf, take);
+            r.total_loaded = r.total_loaded + (i64)take;
+            r.rbuf_len = take;
+            return take;
+        };
+        if (r.fd < 0)
+        {
+            r.err = 9;
+            r.failed = true;
+            return -1;
+        };
+        retry = 0;
+        while (true)
+        {
+            n = read(r.fd, (void*)r.rbuf, (size_t)r.rbuf_cap);
+            if (n < (long)0)
+            {
+                int en = lr_errno(r);
+                if (en == 4 & retry < 32)
+                {
+                    retry++;
+                    continue;
+                };
+                r.err = en;
+                if (r.err == 0) { r.err = 5; };
+                r.failed = true;
+                return -1;
+            };
+            break;
+        };
+        if (n == (long)0)
+        {
+            r.eof = true;
+            r.rbuf_len = 0;
+            return 0;
+        };
+        int take = (int)n;
+        if (take > r.rbuf_cap) { take = r.rbuf_cap; };
+        lr_scan_chunk(r, r.rbuf, take);
+        r.total_loaded = r.total_loaded + (i64)take;
+        r.rbuf_len = take;
+        return take;
+    };
+
+    // Reads the next line. Returns 1 when a line is available, 0 at EOF, -1
+    // on error. The line body is r.line.buf / r.line.len (terminator not
+    // included). r.term / r.has_term describe the terminator, r.had_cr is
+    // true when crlf mode stripped a trailing '\r', r.raw_len is the full
+    // raw record length including terminator, and r.offset is its starting
+    // byte offset in the stream.
+    def lr_next(LineReader* r) -> int
+    {
+        int idx;
+        byte delim;
+        int avail;
+        int old_len;
+        int k;
+        int s;
+        if (r.failed) { return -1; };
+        bb_clear(@r.line);
+        r.has_term = false;
+        r.had_cr = false;
+        r.term = (byte)0;
+        r.offset = r.offset + r.raw_len;
+        r.raw_len = (i64)0;
+        if (r.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
+        while (true)
+        {
+            if (r.rbuf_len <= 0)
+            {
+                int got = lr_fill(r);
+                if (got < 0) { return -1; };
+                if (got == 0)
+                {
+                    if (r.line.len > 0 | r.raw_len > (i64)0)
+                    {
+                        r.line_status = 1;
+                        return 1;
+                    };
+                    return 0;
+                };
+            };
+            idx = mem_find_byte(r.rbuf, r.rbuf_len, delim);
+            if (idx >= 0)
+            {
+                if (!bb_append(@r.line, r.rbuf, idx))
+                {
+                    r.err = BUF_ERR_TOO_LONG;
+                    r.failed = true;
+                    return -1;
+                };
+                r.raw_len = r.raw_len + (i64)idx + (i64)1;
+                r.term = delim;
+                r.has_term = true;
+                old_len = r.rbuf_len;
+                s = idx + 1;
+                for (k = 0; k + s < old_len; k++) { r.rbuf[k] = r.rbuf[s + k]; };
+                r.rbuf_len = old_len - s;
+                if (r.crlf & !r.null_data & delim == (byte)'\n')
+                {
+                    if (r.line.len > 0)
+                    {
+                        if (r.line.buf[r.line.len - 1] == (byte)'\r')
+                        {
+                            r.line.len = r.line.len - 1;
+                            r.had_cr = true;
+                        };
+                    };
+                };
+                r.line_status = 1;
+                return 1;
+            };
+            avail = r.rbuf_len;
+            if (!bb_append(@r.line, r.rbuf, avail))
+            {
+                r.err = BUF_ERR_TOO_LONG;
+                r.failed = true;
+                return -1;
+            };
+            r.raw_len = r.raw_len + (i64)avail;
+            r.rbuf_len = 0;
+        };
+        return 0;
+    };
+
+    // Convenience wrapper: reads all lines until EOF and returns the number of
+    // lines, or -1 on error. Used by tests and by callers that only need to
+    // drive binary detection over a stream.
+    def lr_scan_all(LineReader* r) -> i64
+    {
+        i64 count = (i64)0;
+        while (true)
+        {
+            int st = lr_next(r);
+            if (st == 0) { return count; };
+            if (st < 0) { return (i64)-1; };
+            count = count + (i64)1;
+        };
+        return count;
+    };
+
+    // Formats the exact ripgrep 14.1.0 binary-match message body (without
+    // trailing newline) into out.
+    def bin_message(i64 offset, byte* out, int cap) -> void
+    {
+        byte[32] num;
+        byte[256] msg;
+        int n = 0;
+        i64 v = offset;
+        int i;
+        if (v < (i64)0) { v = (i64)0; };
+        if (v == (i64)0) { num[0] = (byte)'0'; n = 1; }
+        else
+        {
+            while (v > (i64)0)
+            {
+                num[n] = (byte)((int)(v % (i64)10) + 48);
+                v = v / (i64)10;
+                n++;
+            };
+        };
+        byte[32] rev;
+        for (i = 0; i < n; i++) { rev[i] = num[n - 1 - i]; };
+        rev[n] = (byte)0;
+        byte* p = "binary file matches (found \"\\0\" byte around offset ";
+        int k = 0;
+        while (p[k] !== (byte)0)
+        {
+            if (k < 255) { msg[k] = p[k]; };
+            k++;
+        };
+        int pos = k;
+        for (i = 0; i < n; i++)
+        {
+            if (pos < 255) { msg[pos] = rev[i]; };
+            pos++;
+        };
+        if (pos < 255) { msg[pos] = (byte)')'; pos++; };
+        msg[pos] = (byte)0;
+        int j = 0;
+        while (msg[j] !== (byte)0 & j < cap - 1)
+        {
+            out[j] = msg[j];
+            j++;
+        };
+        out[j] = (byte)0;
+    };
+
+    def bin_strerror(int err) -> byte*
+    {
+        byte* s = strerror(err);
+        if (s == (byte*)0) { return "Unknown error\0"; };
+        return s;
+    };
+};
+
+#endif;

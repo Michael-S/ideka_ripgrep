@@ -1,0 +1,120 @@
+// Diagnostic driver for the step 06 streaming layer.
+// Used by tests/integration/test_buffers.sh to compare binary detection with
+// rg and to measure memory use. Not part of the rg binary.
+
+#import <standard.idk>;
+#import "src/io/buffer.idk";
+
+using standard::io::console;
+using rgbuf;
+
+def eq(byte* a, byte* b) -> bool
+{
+    int i;
+    while (a[i] !== (byte)0 & a[i] == b[i]) { i++; };
+    return a[i] == b[i];
+};
+
+def main(int argc, byte** argv) -> int
+{
+    bool text = false;
+    bool binary = false;
+    bool null_data = false;
+    bool crlf = false;
+    bool use_stdin = false;
+    int repeat = 1;
+    byte* path = (byte*)0;
+    int i;
+    for (i = 1; i < argc; i++)
+    {
+        byte* a = argv[i];
+        if (eq(a, "--text\0")) { text = true; }
+        elif (eq(a, "--binary\0")) { binary = true; }
+        elif (eq(a, "--null-data\0")) { null_data = true; }
+        elif (eq(a, "--crlf\0")) { crlf = true; }
+        elif (eq(a, "--stdin\0")) { use_stdin = true; }
+        elif (a[0] == (byte)'-' & a[1] == (byte)'-' & a[2] == (byte)'r')
+        {
+            int k = 2;
+            int v = 0;
+            while (a[k] !== (byte)0 & a[k] !== (byte)'=')
+            {
+                k++;
+            };
+            if (a[k] == (byte)'=') { k++; };
+            while (a[k] !== (byte)0)
+            {
+                if (a[k] >= (byte)'0' & a[k] <= (byte)'9')
+                {
+                    v = v * 10 + (int)(a[k] - (byte)'0');
+                };
+                k++;
+            };
+            if (v > 0) { repeat = v; };
+        }
+        else { path = a; };
+    };
+
+    int mode = BIN_AUTO;
+    if (text) { mode = BIN_TEXT; };
+    if (binary) { mode = BIN_BINARY; };
+
+    i64 total_lines = (i64)0;
+    bool bfound = false;
+    i64 boff = (i64)0;
+    int r;
+    for (r = 0; r < repeat; r++)
+    {
+        LineReader lr;
+        bool ok;
+        if (use_stdin | path == (byte*)0)
+        {
+            ok = lr_init_fd(@lr, 0, false, null_data, crlf, mode);
+        }
+        else
+        {
+            ok = lr_init_path(@lr, path, null_data, crlf, mode);
+        };
+        if (!ok)
+        {
+            println("open-error");
+            println((i64)lr.err);
+            lr_close(@lr);
+            return 2;
+        };
+        i64 n = lr_scan_all(@lr);
+        if (n < (i64)0)
+        {
+            println("read-error");
+            println((i64)lr.err);
+            lr_close(@lr);
+            return 3;
+        };
+        total_lines = total_lines + n;
+        if (lr.binary_found)
+        {
+            bfound = true;
+            boff = lr.binary_offset;
+        };
+        lr_close(@lr);
+    };
+
+    if (bfound)
+    {
+        println("binary");
+        println(boff);
+        byte[256] msg;
+        bin_message(boff, @msg[0], 256);
+        println(@msg[0]);
+    }
+    else
+    {
+        println("text");
+    };
+    if (repeat > 1)
+    {
+        println("lines");
+        println(total_lines);
+    };
+    return 0;
+};

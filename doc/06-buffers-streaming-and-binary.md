@@ -63,6 +63,34 @@ Provide the low-level I/O and memory layer for scanning files and streams.
 
 ## Completion record
 
-- LineReader API and tests:
-- Binary behavior verified against rg:
-- Memory measurements:
+- LineReader API and tests: `src/io/buffer.idk` provides growable `ByteBuf`
+  (doubling growth, explicit overflow/length checks), `LineReader` over file
+  descriptors (`lr_init_fd`/`lr_init_path`), in-memory buffers (`lr_init_mem`),
+  and hookable `ByteSource` callbacks (`lr_init_source`) for step 12
+  decompression/preprocessor command output, plus `lr_next`/`lr_scan_all`,
+  `mem_find_byte`/`mem_find_2`/`mem_find_literal`, binary detection policy
+  (`BIN_AUTO`/`BIN_BINARY`/`BIN_TEXT`, disabled under `--null-data`) and
+  `bin_message` formatting. `tests/unit/buffer_reader_test.idk` passes:
+  empty files, missing trailing newline, consecutive newlines, CRLF default
+  and `--crlf` stripping (raw byte span preserved via `raw_len`/`had_cr`),
+  lone CR, `--null-data` records, NUL/binary offsets, all binary modes,
+  message text, buffer growth/overflow, byte search helpers, a 150 KB line
+  across read-chunk boundaries, ByteSource hook call/close, missing-file
+  error propagation and bad-fd read errors. `scripts/test.sh` passes.
+- Binary behavior verified against rg: `tests/integration/test_buffers.sh`
+  (14/14) compares LineReader binary offsets and `bin_message` output with
+  `/usr/bin/rg` 14.1.0 on `tests/corpus/buffer/binary_early.bin` and
+  `binary_after.bin` for default, `--binary`, and `--text` modes, verifies
+  text/`--null-data` files are not flagged, and exercises stdin.
+- Memory measurements: 20 repeated scans of a 2 MiB single-line file
+  (+1000 short lines) peaked at 3244 KiB max RSS (driver measured with
+  `/usr/bin/time -f '%M'`; test asserts < 32 MiB). Each scan closes and frees
+  its reader buffers; the line assembly buffer is reused across lines.
+- Files: `src/io/buffer.idk`, `tests/unit/buffer_reader_test.idk`,
+  `tests/unit/buffer_scan_driver.idk`, `tests/integration/test_buffers.sh`,
+  `tests/corpus/buffer/`, `scripts/test.sh`.
+- Known gaps: buffered reads only by default; `--mmap`/`--no-mmap` are parsed
+  but mmap is not used (correctness does not depend on it). Line assembly
+  copies into a reusable buffer rather than returning zero-copy slices;
+  optimization belongs to step 14. Decompression and preprocessor hooks are
+  interfaces (`ByteSource`/fd) only; implementations land in step 12.
