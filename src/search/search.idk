@@ -19,6 +19,7 @@
 #import "src/walk/walker.idk";
 #import "src/io/buffer.idk";
 #import "src/codec/encoding.idk";
+#import "src/codec/compress.idk";
 #import "src/output/output.idk";
 #import "src/pattern/regex.idk";
 #import "src/pattern/pcre.idk";
@@ -28,6 +29,7 @@ using rgcli;
 using rgwalk;
 using rgbuf;
 using rgcodec;
+using rgcomp;
 using rgout;
 using rgpat;
 using rgpcre;
@@ -268,6 +270,111 @@ namespace rgsearch
         write(2, " (os error ", (size_t)11);
         s_write_int_err((i64)e);
         write(2, ")\n", (size_t)2);
+    };
+
+    // ------------------------------------------------------------------
+    // Step 12 decompression / preprocessor error formatting
+    // ------------------------------------------------------------------
+
+    def s_eputs(byte* s) -> void
+    {
+        int n = s_len(s);
+        if (n > 0) { write(2, (void*)s, (size_t)n); };
+    };
+
+    def s_dashes() -> void
+    {
+        int i;
+        for (i = 0; i < 79; i++) { write(2, "-", (size_t)1); };
+        write(2, "\n", (size_t)1);
+    };
+
+    // Rust Debug-style quoting used by rg for command arguments: double
+    // quoted with backslash escapes for quote, backslash and common controls.
+    def s_write_quoted(byte* s) -> void
+    {
+        int i = 0;
+        byte c;
+        byte[1] one;
+        write(2, "\"", (size_t)1);
+        while (s[i] !== (byte)0)
+        {
+            c = s[i];
+            if (c == (byte)'"') { write(2, "\\\"", (size_t)2); i++; continue; };
+            if (c == (byte)'\\') { write(2, "\\\\", (size_t)2); i++; continue; };
+            if (c == (byte)10) { write(2, "\\n", (size_t)2); i++; continue; };
+            if (c == (byte)13) { write(2, "\\r", (size_t)2); i++; continue; };
+            if (c == (byte)9) { write(2, "\\t", (size_t)2); i++; continue; };
+            one[0] = c;
+            write(2, @one[0], (size_t)1);
+            i++;
+        };
+        write(2, "\"", (size_t)1);
+    };
+
+    // Formats rg's child-command error:
+    //   rg: PATH: MSG: 'PROG' 'PATH': <stderr is empty>
+    // or with a 79-dash box around the captured stderr.
+    def s_cmd_error_box(byte* path, bool has_cmd_msg, byte* prog, ByteBuf* errbuf) -> void
+    {
+        int a = 0;
+        int b = errbuf.len;
+        byte c;
+        // rg trims whitespace from captured child stderr before printing.
+        while (a < b)
+        {
+            c = errbuf.buf[a];
+            if (c == (byte)32 | c == (byte)10 | c == (byte)13 | c == (byte)9 | c == (byte)11 | c == (byte)12) { a++; }
+            else { break; };
+        };
+        while (b > a)
+        {
+            c = errbuf.buf[b - 1];
+            if (c == (byte)32 | c == (byte)10 | c == (byte)13 | c == (byte)9 | c == (byte)11 | c == (byte)12) { b--; }
+            else { break; };
+        };
+        write(2, "rg: ", (size_t)4);
+        write(2, (void*)path, (size_t)s_len(path));
+        write(2, ": ", (size_t)2);
+        if (has_cmd_msg)
+        {
+            s_eputs("preprocessor command failed: '");
+            s_write_quoted(prog);
+            s_eputs(" ");
+            s_write_quoted(path);
+            s_eputs("'");
+        };
+        if (b <= a)
+        {
+            if (has_cmd_msg) { s_eputs(": <stderr is empty>\n"); }
+            else { s_eputs("<stderr is empty>\n"); };
+            return;
+        };
+        if (has_cmd_msg) { s_eputs(": \n"); }
+        else { s_eputs("\n"); };
+        s_dashes();
+        write(2, (void*)(errbuf.buf + a), (size_t)(b - a));
+        write(2, "\n", (size_t)1);
+        s_dashes();
+    };
+
+    def s_pre_start_error(byte* path, byte* pre, int e) -> void
+    {
+        byte* es;
+        if (e == 0) { e = 2; };
+        es = strerror(e);
+        if (es == (byte*)0) { es = "Unknown error\0"; };
+        s_eputs("rg: ");
+        write(2, (void*)path, (size_t)s_len(path));
+        s_eputs(": preprocessor command could not start: '");
+        s_write_quoted(pre);
+        s_eputs(" ");
+        s_write_quoted(path);
+        s_eputs("': ");
+        s_eputs(es);
+        s_eputs(" (os error ");
+        s_write_int_err((i64)e);
+        s_eputs(")\n");
     };
 
     // ------------------------------------------------------------------
@@ -1603,6 +1710,10 @@ namespace rgsearch
         int forced_left = 0;
         bool stop_read = false;
         int keep_n = 0;
+        ByteBuf comp_err;
+        int comp_status;
+        int comp_spawn_errno;
+        bool input_failed = false;
 
         st.file_heading_printed = false;
         if (!bb_init(@buf, 4096)) { st.errors = true; return; };
@@ -1625,6 +1736,46 @@ namespace rgsearch
                 bb_free(@buf);
                 return;
             };
+            // Step 12: --pre takes precedence over -z; both produce a
+            // decoded byte stream in buf before encoding/binary handling.
+            if (!bb_init(@comp_err, 256))
+            {
+                st.errors = true;
+                bb_free(@buf);
+                return;
+            };
+            comp_status = comp_apply(path, o.pre, o.search_zip, @o.pre_globs[0],
+                                     o.n_pre_globs, @buf, @comp_err, @comp_spawn_errno);
+            if (comp_status == COMP_START_FAILED)
+            {
+                s_pre_start_error(path, o.pre, comp_spawn_errno);
+                bb_free(@comp_err);
+                st.errors = true;
+                bb_free(@buf);
+                return;
+            };
+            if (comp_status == COMP_CHILD_FAILED)
+            {
+                if (o.pre !== (byte*)0)
+                {
+                    s_cmd_error_box(path, true, o.pre, @comp_err);
+                }
+                else
+                {
+                    s_cmd_error_box(path, false, (byte*)0, @comp_err);
+                };
+                st.errors = true;
+                input_failed = true;
+            }
+            elif (comp_status == COMP_NOMEM)
+            {
+                if (o.messages) { s_print_err(path); };
+                bb_free(@comp_err);
+                st.errors = true;
+                bb_free(@buf);
+                return;
+            };
+            bb_free(@comp_err);
         };
 
         if (!apply_encoding(@buf, o))
@@ -1754,7 +1905,7 @@ namespace rgsearch
             if (file_match)
             {
                 if (!st.quiet) { emit_binary_message(st, path, bin_off); };
-                st.found = true;
+                if (!input_failed) { st.found = true; };
             };
             ls_free(@ls);
             bb_free(@buf);
@@ -1763,19 +1914,19 @@ namespace rgsearch
 
         if (st.mode == MODE_COUNT)
         {
-            if (count_lines > 0) { st.found = true; };
-            if (!st.quiet & (count_lines > 0 | o.include_zero)) { emit_count(st, path, count_lines); };
+            if (count_lines > 0 & !input_failed) { st.found = true; };
+            if (!input_failed & !st.quiet & (count_lines > 0 | o.include_zero)) { emit_count(st, path, count_lines); };
         }
         elif (st.mode == MODE_COUNT_MATCHES)
         {
-            if (count_matches > 0) { st.found = true; };
-            if (!st.quiet & (count_matches > 0 | o.include_zero)) { emit_count(st, path, count_matches); };
+            if (count_matches > 0 & !input_failed) { st.found = true; };
+            if (!input_failed & !st.quiet & (count_matches > 0 | o.include_zero)) { emit_count(st, path, count_matches); };
         }
         elif (st.mode == MODE_FILES_WITH)
         {
             if (file_match)
             {
-                st.found = true;
+                if (!input_failed) { st.found = true; };
                 if (!st.quiet) { emit_path_line(st, path); };
             };
         }
@@ -1783,13 +1934,13 @@ namespace rgsearch
         {
             if (!file_match)
             {
-                st.found = true;
-                if (!st.quiet) { emit_path_line(st, path); };
+                if (!input_failed) { st.found = true; };
+                if (!input_failed & !st.quiet) { emit_path_line(st, path); };
             };
         }
         else
         {
-            if (file_match) { st.found = true; };
+            if (file_match & !input_failed) { st.found = true; };
             if (!st.quiet) { emit_store_output(st, path, @ls); };
         };
 

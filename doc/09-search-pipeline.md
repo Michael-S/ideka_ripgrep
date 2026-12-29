@@ -112,9 +112,10 @@ Status: implemented.
   as `<prefix> [... 0 more matches]`; context lines use
   `[Omitted long context line]` and ` [... omitted end of long line]`.
 - Deferred to owning steps: `-r/--replace` and `--json` (step 13; output
-  formats were completed in step 10); encoding/BOM/binary policy edge
-  cases (step 11); `-z`/`--pre` (step 12); parallel search/perf (step 14).
-  `--auto-hybrid-regex` remains unwired as noted in step 08.
+  formats were completed in step 10); encodings/BOM/binary policy edge cases
+  (step 11) and `-z`/`--pre` (step 12) are now implemented; parallel
+  search/perf (step 14). `--auto-hybrid-regex` remains unwired as noted in
+  step 08.
 - Test repair: `tests/unit/pcre_test.idk` had a pre-existing missing
   `PcreIter it;` declaration in `span_count` that made `scripts/test.sh`
   stop before integration; fixed so the full suite can gate this step.
@@ -145,8 +146,8 @@ Status: implemented.
   and stale-status notes in `doc/03-cli-surface-and-config.md`,
   `doc/07-core-regex-engine.md`, `doc/08-pcre2-mode.md`, `doc/10-output-formats.md`,
   `doc/regex-design.md`.
-- Known mismatches/gaps: `-r/--replace`, `--json`, encodings, compression and
-  parallelism are owned by later steps (see above);
+- Known mismatches/gaps: `-r/--replace`, `--json`, and parallelism are owned
+  by later steps (see above);
   `--auto-hybrid-regex` still falls back only to the default engine; invalid
   default-regex pattern diagnostic caret formatting remains step 07's existing
   output (the search differential suite checks rc/error presence for those,

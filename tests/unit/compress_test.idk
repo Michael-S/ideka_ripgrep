@@ -1,0 +1,90 @@
+// Unit tests for step 12: compression codec detection, --pre-glob selection
+// and transform no-op fallback.
+
+#import <standard.idk>;
+#import "src/io/buffer.idk";
+#import "src/codec/compress.idk";
+
+using standard::io::console;
+using rgbuf;
+using rgcomp;
+
+def fail(byte* msg) -> int
+{
+    println("FAIL: ");
+    println(msg);
+    return 1;
+};
+
+def main() -> int
+{
+    ByteBuf raw;
+    ByteBuf err;
+    int e = 0;
+    int rc;
+    byte*[4] globs;
+
+    // Extension -> codec table (case-sensitive, suffix based).
+    if (comp_codec_for("a.gz\0") !== CODEC_GZIP) { return fail("gz"); };
+    if (comp_codec_for("a.tgz\0") !== CODEC_GZIP) { return fail("tgz"); };
+    if (comp_codec_for("a.GZ\0") !== CODEC_NONE) { return fail("uppercase GZ"); };
+    if (comp_codec_for("a.gz.txt\0") !== CODEC_NONE) { return fail("nested ext"); };
+    if (comp_codec_for("a.bz2\0") !== CODEC_BZIP2) { return fail("bz2"); };
+    if (comp_codec_for("a.tbz2\0") !== CODEC_BZIP2) { return fail("tbz2"); };
+    if (comp_codec_for("a.xz\0") !== CODEC_XZ) { return fail("xz"); };
+    if (comp_codec_for("a.txz\0") !== CODEC_XZ) { return fail("txz"); };
+    if (comp_codec_for("a.lzma\0") !== CODEC_LZMA) { return fail("lzma"); };
+    if (comp_codec_for("a.lz4\0") !== CODEC_LZ4) { return fail("lz4"); };
+    if (comp_codec_for("a.br\0") !== CODEC_BROTLI) { return fail("br"); };
+    if (comp_codec_for("a.zst\0") !== CODEC_ZSTD) { return fail("zst"); };
+    if (comp_codec_for("a.zstd\0") !== CODEC_ZSTD) { return fail("zstd"); };
+    if (comp_codec_for("a.Z\0") !== CODEC_Z) { return fail("Z"); };
+    if (comp_codec_for(".gz\0") !== CODEC_GZIP) { return fail("hidden gz"); };
+    if (comp_codec_for("noext\0") !== CODEC_NONE) { return fail("noext"); };
+    if (comp_codec_for("a.gz.\0") !== CODEC_NONE) { return fail("trailing dot"); };
+
+    // --pre-glob semantics: positive globs include only matches, negative
+    // only globs exclude matches, later globs win, basename fallback applies.
+    if (!comp_pre_selected(@globs[0], 0, "a.txt\0")) { return fail("no globs"); };
+    globs[0] = "*.pdf\0";
+    if (!comp_pre_selected(@globs[0], 1, "x/y.pdf\0")) { return fail("pdf basename"); };
+    if (comp_pre_selected(@globs[0], 1, "x/y.PDF\0")) { return fail("case sensitive"); };
+    if (comp_pre_selected(@globs[0], 1, "x/y.txt\0")) { return fail("positive excludes"); };
+    globs[0] = "!b.pdf\0";
+    if (comp_pre_selected(@globs[0], 1, "x/b.pdf\0")) { return fail("negated match"); };
+    if (!comp_pre_selected(@globs[0], 1, "x/a.txt\0")) { return fail("negated default include"); };
+    globs[0] = "*.pdf\0";
+    globs[1] = "!b.pdf\0";
+    if (comp_pre_selected(@globs[0], 2, "x/b.pdf\0")) { return fail("later negation wins"); };
+    if (!comp_pre_selected(@globs[0], 2, "x/c.pdf\0")) { return fail("positive still wins"); };
+    globs[0] = "!b.pdf\0";
+    globs[1] = "*.pdf\0";
+    if (!comp_pre_selected(@globs[0], 2, "x/b.pdf\0")) { return fail("later positive wins"); };
+    if (comp_pre_selected(@globs[0], 2, "x/a.txt\0")) { return fail("any positive excludes others"); };
+    globs[0] = "sub/*.pdf\0";
+    if (!comp_pre_selected(@globs[0], 1, "./sub/x.pdf\0")) { return fail("./ prefix stripped"); };
+    if (!comp_pre_selected(@globs[0], 1, "sub/x.pdf\0")) { return fail("slash anchored"); };
+    if (comp_pre_selected(@globs[0], 1, "other/sub/x.pdf\0")) { return fail("slash anchored mismatch"); };
+    globs[0] = "**/sub/*.pdf\0";
+    if (!comp_pre_selected(@globs[0], 1, "other/sub/x.pdf\0")) { return fail("globstar"); };
+    globs[0] = "/sub/*.pdf\0";
+    if (!comp_pre_selected(@globs[0], 1, "sub/x.pdf\0")) { return fail("leading slash strip"); };
+
+    // No transform applicable: raw bytes are preserved and NOOP returned.
+    bb_init(@raw, 16);
+    bb_append(@raw, "abc\0", 3);
+    bb_init(@err, 16);
+    rc = comp_apply("x.txt\0", (byte*)0, true, @globs[0], 0, @raw, @err, @e);
+    if (rc !== COMP_NOOP) { return fail("noop rc"); };
+    if (raw.len !== 3) { return fail("noop raw len"); };
+    if (raw.buf[0] !== (byte)'a' | raw.buf[2] !== (byte)'c') { return fail("noop raw bytes"); };
+    rc = comp_apply("x.txt\0", "no-such-pre\0", false, @globs[0], 0, @raw, @err, @e);
+    if (rc !== COMP_START_FAILED) { return fail("pre start failure rc"); };
+    if (e !== 2) { return fail("pre start errno"); };
+    if (raw.len !== 3) { return fail("raw preserved on start failure"); };
+    bb_free(@raw);
+    bb_free(@err);
+
+    println("PASS: compress_test");
+    return 0;
+};

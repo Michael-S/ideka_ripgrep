@@ -61,6 +61,59 @@ report clear runtime error consistent with rg or record blocker.
 
 ## Completion record
 
-- Codec approach matrix:
-- Differential results:
-- Missing system libraries/codecs:
+- Files changed: `src/codec/compress.idk` (new; decompressor subprocess table,
+  preprocessor exec, pre-glob selection, poll-based stdout/stderr capture),
+  `src/search/search.idk` (transform call before encoding/binary detection,
+  rg-compatible error boxes and start-failure diagnostic, suppressed
+  count/files-without output and exit 2 on stream failure), `tests/unit/compress_test.idk`,
+  `tests/integration/compress_diff.py`, `tests/integration/test_compress.sh`,
+  `tests/corpus/compress/*` (+ `generate.py`), `scripts/test.sh`,
+  `doc/compression-support.md`.
+- Codec approach matrix: external decompressor subprocesses identical to
+  rg's grep-cli `DecompressionReader` table: `.gz/.tgz` -> `gzip -d -c`,
+  `.bz2/.tbz2` -> `bzip2 -d -c`, `.xz/.txz` -> `xz -d -c`, `.lzma` ->
+  `xz --format=lzma -d -c`, `.lz4` -> `lz4 -d -c`, `.br` -> `brotli -d -c`,
+  `.zst/.zstd` -> `zstd -q -d -c`, `.Z` -> `uncompress -c`. Extension matching
+  is case-sensitive/suffix-based (`.GZ`, `.gz.txt` raw). Missing decompressor
+  binary falls back to raw search silently like rg. Full matrix and rationale
+  in `doc/compression-support.md`. `--pre COMMAND` runs via direct `execvp`
+  with argv `{COMMAND, PATH}`, stdin connected to the file, and overrides `-z`
+  for every file; `--pre-glob` reproduces rg's override-glob matching
+  (basename fallback, `!` negation, later-wins, positive-globs-present
+  default-exclude); stdin is never preprocessed.
+- Differential results: `compress_diff.py` **580/580 checks passed** vs
+  rg 14.1.0 (stdout, stderr, exit code; includes corrupt/truncated/empty
+  archives, concatenated gzip members, binary/UTF-16 payloads, explicit
+  `-E`/`--text`/`--binary`, counts/files modes, extension cases, missing-PATH
+  fallbacks, fake-binary argv-log parity for all eight codecs, and `--pre`
+  globs/failures/start failures/stdin/large-pipe drain). `compress_test` unit
+  test PASS. Full `scripts/test.sh` passes all suites.
+- Missing system libraries/codecs: no FFI libraries used by design. Host CLI
+  binaries present: `gzip`, `bzip2`, `xz`, `zstd`, `uncompress`; **absent:
+  `lz4`, `brotli`** (liblz4/libbrotlidec exist but are intentionally unused so
+  behavior remains identical to rg, which also falls back to raw search when
+  those commands are missing). Codec argv for lz4/brotli/`uncompress` is
+  verified with logging fake binaries in a temporary PATH; fixtures for all
+  codecs are committed.
+- Deviations / known gaps:
+  1. The transform manipulates the step 09 whole-file byte buffer rather than
+     wiring a streaming `ByteSource`/LineReader pipeline; child output is
+     drained concurrently with `poll(2)` so failed/chatty decompressors cannot
+     hang or leak, but decompressed data is held in memory until step 14.
+  2. On a `--pre` child that exits non-zero after emitting matching output,
+     rg omits the `preprocessor command failed: '...'` prefix when the search
+     stopped reading early (`-l`, `-q`, or `-m N` reached); this
+     implementation always prints the prefixed form. Excluded from the
+     differential matrix and recorded in `doc/compression-support.md`.
+  3. Decompressed/preprocessed binary payloads follow the step 09 buffer
+     searcher's binary policy; rg uses its streaming searcher for such input,
+     which differs in some `-v`/context corner cases on binary data. Default
+     binary reporting (message and NUL offset) matches rg; the raw-file
+     behavior for those corner cases also matches rg. The differential matrix
+     skips `-v`/`-C1` on decompressed binary fixtures.
+  4. Search-layer behavior tightened for parity: count / `--count-matches` /
+     `--files-without-match` output is suppressed when the decode child failed
+     (partial output is still printed in normal/`-l` modes), and matches from
+     a failed stream do not count as a `-q` match, so `-q` exits 2 when only
+     partial/failed streams matched while an unrelated successful match still
+     exits 0, matching rg.

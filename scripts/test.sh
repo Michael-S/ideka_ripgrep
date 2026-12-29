@@ -22,6 +22,8 @@ OUTPUT_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/output_test.idk" | tail
 "$OUTPUT_BIN"
 ENCODING_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/encoding_test.idk" | tail -n 1)"
 "$ENCODING_BIN"
+COMPRESS_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/compress_test.idk" | tail -n 1)"
+"$COMPRESS_BIN"
 
 echo "== integration =="
 bash "$ROOT/tests/integration/test_main.sh"
@@ -34,5 +36,6 @@ bash "$ROOT/tests/integration/test_pcre.sh"
 bash "$ROOT/tests/integration/test_search.sh"
 bash "$ROOT/tests/integration/test_output.sh"
 bash "$ROOT/tests/integration/test_encoding.sh"
+bash "$ROOT/tests/integration/test_compress.sh"
 
 echo "All tests passed."

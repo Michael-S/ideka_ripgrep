@@ -92,5 +92,8 @@ Provide the low-level I/O and memory layer for scanning files and streams.
 - Known gaps: buffered reads only by default; `--mmap`/`--no-mmap` are parsed
   but mmap is not used (correctness does not depend on it). Line assembly
   copies into a reusable buffer rather than returning zero-copy slices;
-  optimization belongs to step 14. Decompression and preprocessor hooks are
-  interfaces (`ByteSource`/fd) only; implementations land in step 12.
+  optimization belongs to step 14. Decompression and preprocessor hooks were
+  carried as interfaces (`ByteSource`/fd); step 12 implemented the
+  decompression/preprocessor transform as a whole-buffer stage in
+  `src/codec/compress.idk` rather than through `lr_init_source`, while the
+  hook remains available for future streaming work.
