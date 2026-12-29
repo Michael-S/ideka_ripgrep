@@ -40,6 +40,7 @@ bash "$ROOT/tests/integration/test_output.sh"
 bash "$ROOT/tests/integration/test_encoding.sh"
 bash "$ROOT/tests/integration/test_compress.sh"
 bash "$ROOT/tests/integration/test_replace_json.sh"
+python3 "$ROOT/tests/integration/test_release.py"
 python3 "$ROOT/tests/integration/parallel_diff.py"
 
 echo "== differential manifest (core) =="

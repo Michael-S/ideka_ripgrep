@@ -6,6 +6,7 @@
 #import <standard.idk>, <filesystem.idk>;
 #import "src/output/output.idk";
 #import "src/codec/encoding.idk";
+#import "src/cli/generated_docs.idk";
 
 using standard::io::console;
 using standard::fs;
@@ -378,6 +379,21 @@ namespace rgcli
         c_copy(err, cap, "error parsing flag --engine: unrecognized regex engine '");
         c_cat(err, cap, v);
         c_cat(err, cap, "'");
+        return false;
+    };
+
+    // rg accepts five --generate kinds; unknown choices are a CLI parsing
+    // error (exit 2) with clap's exact choice diagnostic.
+    def validate_generate_arg(byte* v, byte* err, int cap) -> bool
+    {
+        if (c_eq(v, "man\0") | c_eq(v, "complete-bash\0") | c_eq(v, "complete-zsh\0") |
+            c_eq(v, "complete-fish\0") | c_eq(v, "complete-powershell\0"))
+        {
+            return true;
+        };
+        c_copy(err, cap, "error parsing flag --generate: choice '");
+        c_cat(err, cap, v);
+        c_cat(err, cap, "' is unrecognized");
         return false;
     };
 
@@ -1330,12 +1346,20 @@ namespace rgcli
         if (c_eq(name, "files\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.files_mode = true; return true;
+            // rg's --files/--type-list/--generate conflict group: the last
+            // flag occurrence on the command line wins.
+            o.files_mode = true; o.type_list = false; o.generate = (byte*)0; return true;
         };
         if (c_eq(name, "generate\0"))
         {
+            if (!has_val & *ip + 1 >= n)
+            {
+                set_err(err, errcap, "missing value for flag --generate: missing argument for option '--generate'");
+                return false;
+            };
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            o.generate = v; return true;
+            if (!validate_generate_arg(v, err, errcap)) { return false; };
+            o.generate = v; o.files_mode = false; o.type_list = false; return true;
         };
         if (c_eq(name, "no-config\0"))
         {
@@ -1350,7 +1374,7 @@ namespace rgcli
         if (c_eq(name, "type-list\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.type_list = true; return true;
+            o.type_list = true; o.files_mode = false; o.generate = (byte*)0; return true;
         };
         if (c_eq(name, "version\0"))
         {
@@ -2298,7 +2322,39 @@ namespace rgcli
 
     def print_version() -> void
     {
-        println("ideka-rg 0.0.1 (ripgrep 14.1.0 compatible)");
+        println("ideka-rg 1.0.0 (ripgrep 14.1.0 compatible)");
+    };
+
+    // Emits the document requested by --generate=KIND. CLI parsing has
+    // already validated the choice; unknown kinds return 2 defensively.
+    def run_generate(Options* o) -> int
+    {
+        if (c_eq(o.generate, "man\0"))
+        {
+            rggendocs::gd_print_man();
+            return 0;
+        };
+        if (c_eq(o.generate, "complete-bash\0"))
+        {
+            rggendocs::gd_print_bash();
+            return 0;
+        };
+        if (c_eq(o.generate, "complete-zsh\0"))
+        {
+            rggendocs::gd_print_zsh();
+            return 0;
+        };
+        if (c_eq(o.generate, "complete-fish\0"))
+        {
+            rggendocs::gd_print_fish();
+            return 0;
+        };
+        if (c_eq(o.generate, "complete-powershell\0"))
+        {
+            rggendocs::gd_print_powershell();
+            return 0;
+        };
+        return 2;
     };
 
     def print_error(byte* msg) -> void
@@ -2313,115 +2369,11 @@ namespace rgcli
         println("ideka-rg: built-in type list is populated in step 04");
     };
 
+    // The help text is generated from doc/rg-flag-matrix.md by
+    // scripts/gen_cli_docs.py and embedded in src/cli/generated_docs.idk.
     def print_help() -> void
     {
-        println("USAGE: rg [OPTIONS] PATTERN [PATH ...]");
-        println("");
-        println("OPTIONS:");
-        println("    -e PATTERN, --regexp=PATTERN");
-        println("    -f PATTERNFILE, --file=PATTERNFILE");
-        println("    --pre=COMMAND");
-        println("    --pre-glob=GLOB");
-        println("    -z, --search-zip");
-        println("    -s, --case-sensitive");
-        println("    --crlf");
-        println("    --dfa-size-limit=NUM+SUFFIX?");
-        println("    -E ENCODING, --encoding=ENCODING");
-        println("    --engine=ENGINE");
-        println("    -F, --fixed-strings");
-        println("    -i, --ignore-case");
-        println("    -v, --invert-match");
-        println("    -x, --line-regexp");
-        println("    -m NUM, --max-count=NUM");
-        println("    --mmap");
-        println("    -U, --multiline");
-        println("    --multiline-dotall");
-        println("    --no-unicode");
-        println("    --null-data");
-        println("    -P, --pcre2");
-        println("    --regex-size-limit=NUM+SUFFIX?");
-        println("    -S, --smart-case");
-        println("    --stop-on-nonmatch");
-        println("    -a, --text");
-        println("    -j NUM, --threads=NUM");
-        println("    -w, --word-regexp");
-        println("    --auto-hybrid-regex");
-        println("    --no-pcre2-unicode");
-        println("    --binary");
-        println("    -L, --follow");
-        println("    -g GLOB, --glob=GLOB");
-        println("    --glob-case-insensitive");
-        println("    -., --hidden");
-        println("    --iglob=GLOB");
-        println("    --ignore-file=PATH");
-        println("    --ignore-file-case-insensitive");
-        println("    -d NUM, --max-depth=NUM");
-        println("    --max-filesize=NUM+SUFFIX?");
-        println("    --no-ignore");
-        println("    --no-ignore-dot");
-        println("    --no-ignore-exclude");
-        println("    --no-ignore-files");
-        println("    --no-ignore-global");
-        println("    --no-ignore-parent");
-        println("    --no-ignore-vcs");
-        println("    --no-require-git");
-        println("    --one-file-system");
-        println("    -t TYPE, --type=TYPE");
-        println("    -T TYPE, --type-not=TYPE");
-        println("    --type-add=TYPESPEC");
-        println("    --type-clear=TYPE");
-        println("    -u, --unrestricted");
-        println("    -A NUM, --after-context=NUM");
-        println("    -B NUM, --before-context=NUM");
-        println("    --block-buffered");
-        println("    -b, --byte-offset");
-        println("    --color=WHEN");
-        println("    --colors=COLOR_SPEC");
-        println("    --column");
-        println("    -C NUM, --context=NUM");
-        println("    --context-separator=SEPARATOR");
-        println("    --field-context-separator=SEPARATOR");
-        println("    --field-match-separator=SEPARATOR");
-        println("    --heading");
-        println("    -h, --help");
-        println("    --hostname-bin=COMMAND");
-        println("    --hyperlink-format=FORMAT");
-        println("    --include-zero");
-        println("    --line-buffered");
-        println("    -n, --line-number");
-        println("    -N, --no-line-number");
-        println("    -M NUM, --max-columns=NUM");
-        println("    --max-columns-preview");
-        println("    -0, --null");
-        println("    -o, --only-matching");
-        println("    --path-separator=SEPARATOR");
-        println("    --passthru");
-        println("    -p, --pretty");
-        println("    -q, --quiet");
-        println("    -r REPLACEMENT, --replace=REPLACEMENT");
-        println("    --sort=SORTBY");
-        println("    --sortr=SORTBY");
-        println("    --trim");
-        println("    --vimgrep");
-        println("    -H, --with-filename");
-        println("    -I, --no-filename");
-        println("    --sort-files");
-        println("    -c, --count");
-        println("    --count-matches");
-        println("    -l, --files-with-matches");
-        println("    --files-without-match");
-        println("    --json");
-        println("    --debug");
-        println("    --no-ignore-messages");
-        println("    --no-messages");
-        println("    --stats");
-        println("    --trace");
-        println("    --files");
-        println("    --generate=KIND");
-        println("    --no-config");
-        println("    --pcre2-version");
-        println("    --type-list");
-        println("    -V, --version");
+        rggendocs::gd_print_help();
     };
 
 };

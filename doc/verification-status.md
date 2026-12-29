@@ -11,10 +11,10 @@ bash scripts/test.sh
 `scripts/test.sh` runs all unit tests, every per-feature differential script
 (`regex_diff.py`, `pcre_diff.py`, `search_diff.py`, `output_diff.py`,
 `encoding_diff.py`, `compress_diff.py`, `replace_diff.py`, `json_diff.py`,
-`parallel_diff.py`), the manifest harness core suite, and the manifest
-compressed suite. All of these compare exit code, stdout bytes and stderr
-bytes against `/usr/bin/rg` 14.1.0 (with the explicit normalizations listed
-below).
+`parallel_diff.py`), the release/doc integration test (`test_release.py`),
+the manifest harness core suite, and the manifest compressed suite. All of
+these compare exit code, stdout bytes and stderr bytes against `/usr/bin/rg`
+14.1.0 (with the explicit normalizations listed below).
 
 The manifest harness can also be run directly:
 
@@ -49,10 +49,10 @@ debugging. `scripts/bench.sh --gate` remains the separate performance gate
   - Each case gets a fresh temp work dir and isolated `HOME`; the harness
     sets `LC_ALL=C`, `LANG=C`, `TZ=UTC`, `TERM=dumb`, and clears
     `RIPGREP_CONFIG_PATH` unless the case sets it.
-- Size and categories (922 cases):
-  - core 867: `search` 208, `output` 99, `walk` 95, `encoding` 94,
+- Size and categories (940 cases):
+  - core 885: `search` 208, `output` 99, `walk` 99, `encoding` 94,
     `multiline` 91, `regex` 63, `errors` 63, `replace` 36, `json` 36,
-    `long-forms` 33, `stdin` 28, `cwd` 14, `config` 7.
+    `long-forms` 33, `stdin` 28, `generate` 14, `cwd` 14, `config` 7.
   - compressed 40: `-z` over every committed compression fixture,
     corrupt/truncated/concatenated/empty/fake/UTF-16/uppercase extensions,
     `--pre`, `--pre-glob`, `--no-pre`, `-z` vs `--pre` precedence, failing
@@ -62,8 +62,10 @@ debugging. `scripts/bench.sh --gate` remains the separate performance gate
   - perf 7: generated ~9.6 MiB files (literal, `-F`, regex, no-match, count,
     `-j2`) and parallel `--files` tree search.
 - Flag coverage: every documented option in `doc/rg-flag-matrix.md` is
-  exercised, in both short and long spellings where applicable, except the
-  step-16-deferred `--generate` and the negative examples `--no-color` /
+  exercised, in both short and long spellings where applicable, including
+  `--generate=KIND` (all five kinds, space form, extra positional path,
+  invalid/empty/missing choices, last-wins with `--files`/`--type-list`,
+  `--version` precedence), except the negative examples `--no-color` /
   `--no-flag` in the matrix prose. Valid `--no-*` spellings are exercised;
   invalid ones are covered by error cases.
 
@@ -78,12 +80,19 @@ normalization is applied.
   events and every other value remain compared structurally.
 - `stats_time` (15 cases): replace the two `--stats` timing lines with
   `<TIME>`. All counters stay byte-compared.
-- `version` (3 cases): collapse a non-empty version banner to `<VERSION>`.
-  The banner text is implementation-specific (feature list / build name plus
-  "ripgrep 14.1.0 compatible"); `test_cli.sh` checks the binary's banner and
-  `--pcre2-version` is compared byte-for-byte without normalization.
-- `help` (2 cases): collapse a non-empty help output to `<HELP>`. Help layout
-  is owned by step 16; `test_cli.sh` checks required flag names.
+- `version` (4 cases): collapse a non-empty version banner to `<VERSION>`.
+  The banner text is implementation-specific (`ideka-rg 1.0.0 (ripgrep 14.1.0
+  compatible)`); `test_cli.sh` and `test_release.py` check the exact banner
+  and `--pcre2-version` is compared byte-for-byte without normalization.
+- `help` (2 cases): collapse a non-empty help output to `<HELP>`. Help is
+  generated from our flag matrix; `test_cli.sh` and `test_release.py` check
+  the banner and that every matrix flag appears.
+- `generated_doc` (10 cases): collapse non-empty `--generate=KIND` output
+  (man page and bash/zsh/fish/PowerShell completions) to `<GENERATED>`,
+  matching the analogous `help`/`version` treatment for project-owned
+  generated text. Exit status, stderr and non-emptiness are still compared;
+  `test_release.py` validates the actual content against the flag matrix and
+  shell syntax (`bash -n`, `zsh -n`/`fish -n` when installed, `groff -man`).
 - `sort_lines` (6 cases): compare the multiset of output lines for
   inherently unordered parallel runs (unsorted directory listings,
   `--sort none`, parallel tree listings). Strict byte comparisons use
@@ -168,10 +177,13 @@ These are outside the implemented scope or pre-existing documented gaps; they
 are excluded from manifest assertions or covered by the normalizations above
 and are not counted as hidden failures.
 
-- `--generate=KIND` output is deferred to step 16 (current binary exits 2 with
-  a diagnostic); excluded from the manifest.
 - `--debug` / `--trace` emit no diagnostics in ideka-rg (step 10 known gap);
   manifest cases compare stdout/exit and normalize stderr debug lines.
+- `--generate=KIND` is implemented (step 16): the man page and completion
+  scripts are generated from our flag matrix (like `--help`), so their text
+  is project-owned and differs from ripgrep's generated files; valid outputs
+  use the `generated_doc` normalizer and are content-validated by
+  `tests/integration/test_release.py`.
 - `--engine=auto` / `--auto-hybrid-regex` do not fall back to PCRE2 for
   PCRE2-only patterns (step 08/09 known gap). The manifest exercises them with
   default-compatible patterns and validates `--engine=invalid`; PCRE2-only
@@ -183,8 +195,10 @@ and are not counted as hidden failures.
   clap's trailing "similar flags are available" hint list (the binary prints
   `rg: unrecognized flag <flag>` and exits 2 identically); those five cases
   normalize the hint block with `strip_clap_hints`.
-- `--help` and `--version` text is implementation-specific and normalized;
-  exact help formatting remains step 16. `--pcre2-version` is byte-exact.
+- `--help`, `--version`, the man page and shell completions are
+  implementation-specific text generated from our flag matrix and normalized
+  as described above; `test_cli.sh` and `test_release.py` assert their
+  content, and `--pcre2-version` is byte-exact.
 - Pre-existing step 10/12/14 documented gaps remain (for example binary
   streaming/binary `-v`/context corner cases, early-stop `--pre` failure
   prefix, regex-Pike-VM performance ratios, single-threaded `-q`/`--json`/
@@ -199,6 +213,12 @@ and are not counted as hidden failures.
 ## Verification run
 
 - `bash scripts/test.sh`: all unit tests, all per-feature differential suites,
-  manifest core 867/867 and compressed 40/40 passed; exit 0.
-- `python3 scripts/differential.py --suite all`: 922/922 passed
-  (core=867/867, compressed=40/40, slow=8/8, perf=7/7).
+  release/doc integration test, manifest core 885/885 and compressed 40/40
+  passed; exit 0.
+- `python3 scripts/differential.py --suite all`: 940/940 passed
+  (core=885/885, compressed=40/40, slow=8/8, perf=7/7).
+- `python3 scripts/differential.py --binary dist/rg --suite all`: 940/940
+  passed against the staged release binary (step 16).
+- `bash scripts/release.sh --verify`: reproducible two-pass build, clean-env
+  smoke tests, full differential suite, `scripts/test.sh` and
+  `scripts/bench.sh --gate` passed.

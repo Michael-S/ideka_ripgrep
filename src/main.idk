@@ -202,6 +202,11 @@ def main(int argc, byte** argv) -> int
         return 0;
     };
 
+    if (o.files_mode)
+    {
+        return run_files(@o);
+    };
+
     if (o.type_list)
     {
         return run_type_list(@o);
@@ -209,13 +214,7 @@ def main(int argc, byte** argv) -> int
 
     if (o.generate !== (byte*)0)
     {
-        print_error("--generate is implemented in step 16");
-        return 2;
-    };
-
-    if (o.files_mode)
-    {
-        return run_files(@o);
+        return rgcli::run_generate(@o);
     };
 
     if (!validate_patterns(@o))

@@ -43,6 +43,7 @@ NORMALIZERS = (
     "sort_lines",
     "stderr_debug",
     "strip_clap_hints",
+    "generated_doc",
 )
 
 
@@ -104,6 +105,16 @@ def norm_help(data):
     return data
 
 
+def norm_generated_doc(data):
+    # --generate=KIND output is generated from our own flag matrix (man page
+    # and shell completions describe ideka-rg). The harness asserts success,
+    # an empty stderr and non-empty stdout; tests/integration/test_release.sh
+    # validates the generated content and syntax.
+    if data:
+        return b"<GENERATED>\n"
+    return data
+
+
 def norm_sort_lines(data):
     return b"".join(sorted(data.splitlines(keepends=True)))
 
@@ -136,6 +147,7 @@ NORM_FUNCS = {
     "sort_lines": norm_sort_lines,
     "stderr_debug": norm_stderr_debug,
     "strip_clap_hints": norm_strip_clap_hints,
+    "generated_doc": norm_generated_doc,
 }
 
 
