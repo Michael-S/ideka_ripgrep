@@ -92,3 +92,35 @@ Read the actual sources for exact signatures; entry points worth remembering:
   padding is required.
 - `println` on an empty string prints a newline; test output should compare
   exact bytes/lines as the integration script does.
+- **String literals stored past their function frame dangle.** Assigning a
+  literal to a struct field inside a non-`main` function (`o.color = "auto\0"`,
+  `t.defs[i].name = "ada\0"`) can leave a pointer to a transient stack slot:
+  it reads back empty/garbage after the function returns or another call reuses
+  the frame. Passing the same literal to a helper that immediately copies it
+  (`c_copy`, `c_dupe`, `t_dup`) is safe. Defaults in `Options` and the built-in
+  type table are heap-copied for this reason; keep literal pointers valid only
+  for the current call/scope.
+- **Extern symbol names containing `__` are mangled by suffix resolution.**
+  `extern` declarations for `__errno_location` (and any `__foo`/`foo__bar`)
+  silently fail codegen with `Codegen incomplete: ... call target not
+  declared`, because the compiler treats `__` as a namespace separator. Bind
+  `dlsym(void*, byte*)` and call the result through a function pointer
+  (`def{}* pe() -> int* = (byte*)p;`) instead. The walker resolves
+  `__errno_location` once in `init_walker`.
+- **Address-of is `@`, never `&`.** `&` is logical AND; `&tmpv` in a call is a
+  parse error (`Unexpected token: LOGICAL_AND`). Bitwise operators are
+  backtick-prefixed (`` `& ``, `` `| ``, `` `! ``).
+- **`if`/`elif`/`else` punctuation:** no semicolon after a branch's `}` when
+  another `elif`/`else` follows; the final branch in the chain needs `;`.
+  Standalone `if` statements each need `;`. `===` is a parse error; use `==`.
+- **`path_join(a, b, out, cap)` in `filesystem.idk` leaves `i` uninitialized**
+  and misbehaves when `a` is `""`. The walker copies the entry name directly
+  when the output prefix is empty.
+- **f-strings reject some expressions at compile time** (`f-string compile
+  time value`, e.g. mixed `i64`/`u32`/`sizeof`/pointer values). Use
+  `print`/`println` overloads or `write` for exact output.
+- `fmalloc`/`ffree` are the project allocator; keep `sizeof(byte*)` = 8 in mind
+  for pointer arrays on the Linux x86-64 target. `statx` field offsets used by
+  the walker (glibc x86-64): mask @0 (u32), btime sec/nsec @80/@88; `struct
+  stat` (via `lstat`/`stat`): dev @0, ino @8, mode @24 (u32), size @48 (i64),
+  atime @72/@80, mtime @88/@96.

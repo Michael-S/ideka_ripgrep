@@ -58,6 +58,34 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 15 | `15-differential-verification.md` | 03–14 | Systematic differential test harness against rg 14.1.0 and regression corpus |
 | 16 | `16-packaging-and-release.md` | 15 | Release binary, man page, completions, docs, reproducible build |
 
+## Progress
+
+| Step | Status | Notes |
+|------|--------|-------|
+| 01 | implemented | Toolchain bootstrapped and verified self-hosting (`doc/toolchain-notes.md`). |
+| 02 | implemented | Scaffold, build/test scripts, language notes. |
+| 03 | implemented | CLI parser, `Options`, config loading, help/version, exit codes. |
+| 04 | implemented | Recursive walker, glob/type filters, sorting, `--files`, `--type-list`; ignore files remain a no-op hook for step 05. |
+| 05 | planned | Next in plan order; replaces `w_ignore_entry` in `src/walk/walker.idk`. |
+| 06 | planned | |
+| 07 | planned | |
+| 08 | planned | |
+| 09 | planned | |
+| 10 | planned | |
+| 11 | planned | |
+| 12 | planned | |
+| 13 | planned | |
+| 14 | planned | |
+| 15 | planned | |
+| 16 | planned | |
+
+Next unimplemented step: **05 — Ignore Engine** (depends on 04, now
+implemented). Step 04 deliberately leaves `w_ignore_entry()` in
+`src/walk/walker.idk` returning `false`; step 05 replaces that hook and keeps
+the existing traversal order (hidden filter -> ignore hook -> glob/type
+filters -> depth/size -> emit) so no walker rewrite is needed. Steps 06 and 07
+also have their dependencies met and may be started if 05 is deferred.
+
 ## Global definition of done
 
 A step is complete only when:

@@ -1,0 +1,115 @@
+// Unit tests for the glob matcher and file type registry (step 04).
+
+#import <standard.idk>;
+#import "src/walk/glob.idk";
+#import "src/walk/types.idk";
+#import "src/walk/types_table.idk";
+
+using standard::io::console;
+using rgcli;
+using rgtypes;
+using rgglob;
+
+def fail(byte* msg) -> int
+{
+    println("FAIL: ");
+    println(msg);
+    return 1;
+};
+
+def main() -> int
+{
+    // Glob matching basics
+    if (!glob_match("*.md", "a.md", false)) { return fail("*.md vs a.md"); };
+    if (glob_match("*.md", "sub/a.md", false)) { return fail("*.md vs sub/a.md"); };
+    if (!glob_match("sub/*.md", "sub/a.md", false)) { return fail("sub/*.md"); };
+    if (glob_match("sub/*.md", "sub/deep/a.md", false)) { return fail("star crosses slash"); };
+    if (!glob_match("**/e.txt", "sub/deep/e.txt", false)) { return fail("globstar prefix"); };
+    if (!glob_match("**/e.txt", "e.txt", false)) { return fail("globstar zero dirs"); };
+    if (!glob_match("sub/**", "sub/deep/e.txt", false)) { return fail("globstar suffix"); };
+    if (!glob_match("sub/**/*.txt", "sub/deep/e.txt", false)) { return fail("globstar middle"); };
+    if (!glob_match("?.md", "b.md", false)) { return fail("question mark"); };
+    if (glob_match("?.md", "ab.md", false)) { return fail("question mark too long"); };
+    if (!glob_match("[ab].md", "b.md", false)) { return fail("char class"); };
+    if (glob_match("[!a].md", "a.md", false)) { return fail("char class negation"); };
+    if (!glob_match("[!a].md", "b.md", false)) { return fail("char class negation b"); };
+    if (!glob_match("*.{md,txt}", "x.txt", false)) { return fail("brace alt txt"); };
+    if (!glob_match("*.{md,txt}", "x.md", false)) { return fail("brace alt md"); };
+    if (glob_match("*.{md,txt}", "x.rs", false)) { return fail("brace alt miss"); };
+    if (!glob_match("*.md", "A.MD", true)) { return fail("case insensitive"); };
+    if (glob_match("*.md", "A.MD", false)) { return fail("case sensitive"); };
+
+    // Entry matching rules: basename vs path, leading slash, trailing slash
+    if (!glob_matches_entry("/sub/*.md", "sub/a.md", "a.md", false, false)) { return fail("anchored entry"); };
+    if (!glob_matches_entry("*.md", "sub/a.md", "a.md", false, false)) { return fail("basename entry"); };
+    if (!glob_matches_entry("sub/", "sub", "sub", true, false)) { return fail("dir-only match"); };
+    if (glob_matches_entry("sub/", "sub", "sub", false, false)) { return fail("dir-only rejects file"); };
+    if (!glob_matches_entry("with\\ space.txt", "with space.txt", "with space.txt", false, false)) { return fail("escaped space"); };
+
+    // Type registry
+    TypeTable t;
+    types_load(@t);
+    if (t.n !== 203) { return fail("type count not 203"); };
+    int mdi = t_find(@t, "md");
+    if (mdi < 0) { return fail("md type missing"); };
+    if (!t_def_matches(@t, mdi, "README.md")) { return fail("md glob match"); };
+    if (t_def_matches(@t, mdi, "main.c")) { return fail("md glob non-match"); };
+    int ci = t_find(@t, "c");
+    if (ci < 0) { return fail("c type missing"); };
+    if (!t_def_matches(@t, ci, "foo.c")) { return fail("c class glob"); };
+    if (!t_def_matches(@t, ci, "foo.h")) { return fail("c class glob h"); };
+    if (t_def_matches(@t, ci, "foo.cpp")) { return fail("c glob non-match"); };
+
+    // --type-add / --type-clear through the CLI parser
+    Options o;
+    byte[256] err;
+    byte*[8] a1;
+    a1[0] = "prog";
+    a1[1] = "--type-add";
+    a1[2] = "mytype:*.myext";
+    a1[3] = "--type-clear";
+    a1[4] = "md";
+    a1[5] = "--files";
+    if (!parse_cli(@o, 6, @a1[0], @err[0], 256)) { return fail("parse type flags"); };
+    if (!types_apply(@t, @o, @err[0], 256)) { return fail("apply type flags"); };
+    if (t_find(@t, "md") >= 0) { return fail("type-clear did not remove md"); };
+    int mi = t_find(@t, "mytype");
+    if (mi < 0) { return fail("type-add did not add mytype"); };
+    if (!t_def_matches(@t, mi, "x.myext")) { return fail("custom type match"); };
+
+    // include: copies another type's globs at add time
+    Options o2;
+    byte*[6] a2;
+    a2[0] = "prog";
+    a2[1] = "--type-add";
+    a2[2] = "copy:include:txt";
+    a2[3] = "--files";
+    if (!parse_cli(@o2, 4, @a2[0], @err[0], 256)) { return fail("parse include"); };
+    if (!types_apply(@t, @o2, @err[0], 256)) { return fail("apply include"); };
+    int cp = t_find(@t, "copy");
+    if (cp < 0) { return fail("include did not add type"); };
+    if (!t_def_matches(@t, cp, "notes.txt")) { return fail("include globs copied"); };
+
+    // unknown selected type is rejected by validation
+    Options o3;
+    byte*[6] a3;
+    a3[0] = "prog";
+    a3[1] = "-t";
+    a3[2] = "nosuchtype";
+    a3[3] = "--files";
+    if (!parse_cli(@o3, 4, @a3[0], @err[0], 256)) { return fail("parse bad type"); };
+    if (types_validate(@t, @o3, @err[0], 256)) { return fail("unknown type accepted"); };
+
+    // malformed --type-add definition
+    Options o4;
+    byte*[6] a4;
+    a4[0] = "prog";
+    a4[1] = "--type-add";
+    a4[2] = "baddef";
+    a4[3] = "--files";
+    if (!parse_cli(@o4, 4, @a4[0], @err[0], 256)) { return fail("parse bad add"); };
+    if (types_apply(@t, @o4, @err[0], 256)) { return fail("malformed type-add accepted"); };
+
+    println("PASS: walk_test");
+    return 0;
+};

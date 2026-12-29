@@ -2,9 +2,11 @@
 
 #import <standard.idk>;
 #import "src/cli/cli.idk";
+#import "src/walk/walker.idk";
 
 using standard::io::console;
 using rgcli;
+using rgwalk;
 
 def main(int argc, byte** argv) -> int
 {
@@ -37,14 +39,18 @@ def main(int argc, byte** argv) -> int
 
     if (o.type_list)
     {
-        print_type_list();
-        return 0;
+        return run_type_list(@o);
     };
 
     if (o.generate !== (byte*)0)
     {
         print_error("--generate is implemented in step 16");
         return 2;
+    };
+
+    if (o.files_mode)
+    {
+        return run_files(@o);
     };
 
     print_error("search pipeline is not implemented yet (step 09)");

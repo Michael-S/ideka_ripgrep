@@ -20,8 +20,10 @@ namespace rgcli
     #def RG_MAX_POSITIONALS 1024;
     #def RG_MAX_PATHS 1024;
     #def RG_MAX_GLOBS 256;
+    #def RG_MAX_ORDER_GLOBS 512;
     #def RG_MAX_IGNORE_FILES 128;
     #def RG_MAX_TYPE_ARGS 256;
+    #def RG_MAX_TYPE_OPS 512;
     #def RG_MAX_COLORS 128;
     #def RG_NAME_MAX 256;
     #def RG_MAX_CONFIG_TOKENS 512;
@@ -40,6 +42,9 @@ namespace rgcli
         int n_globs;
         byte*[RG_MAX_GLOBS] iglobs;
         int n_iglobs;
+        byte*[RG_MAX_ORDER_GLOBS] glob_order;
+        byte[RG_MAX_ORDER_GLOBS] glob_order_ci;
+        int n_glob_order;
         byte*[RG_MAX_IGNORE_FILES] ignore_files;
         int n_ignore_files;
         byte*[RG_MAX_TYPE_ARGS] types;
@@ -50,6 +55,9 @@ namespace rgcli
         int n_type_adds;
         byte*[RG_MAX_TYPE_ARGS] type_clears;
         int n_type_clears;
+        byte*[RG_MAX_TYPE_OPS] type_ops;
+        byte[RG_MAX_TYPE_OPS] type_op_kind;
+        int n_type_ops;
         byte*[RG_MAX_COLORS] colors;
         int n_colors;
         byte*[RG_MAX_GLOBS] pre_globs;
@@ -127,6 +135,7 @@ namespace rgcli
         bool vimgrep;
         bool with_filename;
         bool word_regexp;
+        bool paths_defaulted;
         byte* color;
         byte* config_buf;
         byte* context_separator;
@@ -194,6 +203,17 @@ namespace rgcli
             i++;
         };
         dst[n + i] = (byte)0;
+    };
+
+    // Heap copy of a string literal so values stored in Options outlive the
+    // function frame that created the literal.
+    def c_dupe(byte* src) -> byte*
+    {
+        int n = c_len(src);
+        byte* p = (byte*)fmalloc((size_t)(n + 1));
+        int i;
+        while (i <= n) { p[i] = src[i]; i++; };
+        return p;
     };
 
     def set_err(byte* err, int cap, byte* msg) -> void
@@ -329,17 +349,23 @@ namespace rgcli
 
     def add_glob(Options* o, byte* v) -> bool
     {
-        if (o.n_globs >= RG_MAX_GLOBS) { return false; };
+        if (o.n_globs >= RG_MAX_GLOBS | o.n_glob_order >= RG_MAX_ORDER_GLOBS) { return false; };
         o.globs[o.n_globs] = v;
         o.n_globs = o.n_globs + 1;
+        o.glob_order[o.n_glob_order] = v;
+        o.glob_order_ci[o.n_glob_order] = (byte)0;
+        o.n_glob_order = o.n_glob_order + 1;
         return true;
     };
 
     def add_iglob(Options* o, byte* v) -> bool
     {
-        if (o.n_iglobs >= RG_MAX_GLOBS) { return false; };
+        if (o.n_iglobs >= RG_MAX_GLOBS | o.n_glob_order >= RG_MAX_ORDER_GLOBS) { return false; };
         o.iglobs[o.n_iglobs] = v;
         o.n_iglobs = o.n_iglobs + 1;
+        o.glob_order[o.n_glob_order] = v;
+        o.glob_order_ci[o.n_glob_order] = (byte)1;
+        o.n_glob_order = o.n_glob_order + 1;
         return true;
     };
 
@@ -369,17 +395,23 @@ namespace rgcli
 
     def add_type_add(Options* o, byte* v) -> bool
     {
-        if (o.n_type_adds >= RG_MAX_TYPE_ARGS) { return false; };
+        if (o.n_type_adds >= RG_MAX_TYPE_ARGS | o.n_type_ops >= RG_MAX_TYPE_OPS) { return false; };
         o.type_adds[o.n_type_adds] = v;
         o.n_type_adds = o.n_type_adds + 1;
+        o.type_ops[o.n_type_ops] = v;
+        o.type_op_kind[o.n_type_ops] = (byte)2;
+        o.n_type_ops = o.n_type_ops + 1;
         return true;
     };
 
     def add_type_clear(Options* o, byte* v) -> bool
     {
-        if (o.n_type_clears >= RG_MAX_TYPE_ARGS) { return false; };
+        if (o.n_type_clears >= RG_MAX_TYPE_ARGS | o.n_type_ops >= RG_MAX_TYPE_OPS) { return false; };
         o.type_clears[o.n_type_clears] = v;
         o.n_type_clears = o.n_type_clears + 1;
+        o.type_ops[o.n_type_ops] = v;
+        o.type_op_kind[o.n_type_ops] = (byte)1;
+        o.n_type_ops = o.n_type_ops + 1;
         return true;
     };
 
@@ -407,11 +439,14 @@ namespace rgcli
         o.n_paths = 0;
         o.n_globs = 0;
         o.n_iglobs = 0;
+        o.n_glob_order = 0;
+        o.paths_defaulted = false;
         o.n_ignore_files = 0;
         o.n_types = 0;
         o.n_types_not = 0;
         o.n_type_adds = 0;
         o.n_type_clears = 0;
+        o.n_type_ops = 0;
         o.n_colors = 0;
         o.n_pre_globs = 0;
         o.after_context = 0;
@@ -487,18 +522,18 @@ namespace rgcli
         o.vimgrep = false;
         o.with_filename = false;
         o.word_regexp = false;
-        o.color = "auto\0";
+        o.color = c_dupe("auto\0");
         o.config_buf = (byte*)0;
-        o.context_separator = "--\0";
+        o.context_separator = c_dupe("--\0");
         o.dfa_size_limit = (byte*)0;
         o.encoding = (byte*)0;
         o.engine = (byte*)0;
-        o.field_context_separator = "-\0";
-        o.field_match_separator = ":\0";
+        o.field_context_separator = c_dupe("-\0");
+        o.field_match_separator = c_dupe(":\0");
         o.generate = (byte*)0;
         o.hostname_bin = (byte*)0;
         o.hyperlink_format = (byte*)0;
-        o.path_separator = "/\0";
+        o.path_separator = c_dupe("/\0");
         o.pre = (byte*)0;
         o.regex_size_limit = (byte*)0;
         o.replace = (byte*)0;
@@ -939,12 +974,12 @@ namespace rgcli
         if (c_eq(name, "sort\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            o.sort = v; return true;
+            o.sort = v; o.sortr = (byte*)0; o.sort_files = false; return true;
         };
         if (c_eq(name, "sortr\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            o.sortr = v; return true;
+            o.sortr = v; o.sort = (byte*)0; o.sort_files = false; return true;
         };
         if (c_eq(name, "trim\0"))
         {
@@ -964,7 +999,7 @@ namespace rgcli
         if (c_eq(name, "sort-files\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.sort_files = true; return true;
+            o.sort_files = true; o.sort = (byte*)0; o.sortr = (byte*)0; return true;
         };
         if (c_eq(name, "count\0"))
         {
@@ -1069,7 +1104,7 @@ namespace rgcli
         if (c_eq(name, "no-context-separator\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.context_separator = "--\0"; return true;
+            o.context_separator = c_dupe("--\0"); return true;
         };
         if (c_eq(name, "maxdepth\0"))
         {
@@ -1885,7 +1920,8 @@ namespace rgcli
             };
             if (o.n_paths == 0)
             {
-                if (!add_path(o, ".\0")) { set_err(err, errcap, "too many paths"); return false; };
+                if (!add_path(o, c_dupe(".\0"))) { set_err(err, errcap, "too many paths"); return false; };
+                o.paths_defaulted = true;
             };
         }
         else
@@ -1897,7 +1933,8 @@ namespace rgcli
             };
             if (o.files_mode & o.n_paths == 0)
             {
-                if (!add_path(o, ".\0")) { set_err(err, errcap, "too many paths"); return false; };
+                if (!add_path(o, c_dupe(".\0"))) { set_err(err, errcap, "too many paths"); return false; };
+                o.paths_defaulted = true;
             };
         };
         return true;

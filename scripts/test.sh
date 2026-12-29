@@ -8,9 +8,12 @@ UNIT_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/smoke_test.idk" | tail -n
 "$UNIT_BIN"
 CLI_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/cli_parser_test.idk" | tail -n 1)"
 "$CLI_BIN"
+WALK_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/walk_test.idk" | tail -n 1)"
+"$WALK_BIN"
 
 echo "== integration =="
 bash "$ROOT/tests/integration/test_main.sh"
 bash "$ROOT/tests/integration/test_cli.sh"
+bash "$ROOT/tests/integration/test_walk.sh"
 
 echo "All tests passed."

@@ -1,0 +1,281 @@
+// Glob matching for grep-style path filters.
+//
+// Supported syntax (matching ripgrep/globset override globs):
+//   *      zero or more characters, never '/'
+//   ?      one character, never '/'
+//   **     zero or more characters including '/'; "**/" matches zero or
+//          more leading path components
+//   [abc]  character class with ranges and leading ! / ^ negation
+//   {a,b}  alternation
+//   \x     literal escape
+//
+// Matching is byte-oriented. ASCII case folding is used when ci is true.
+
+#ifndef IDEKA_RG_GLOB
+#def IDEKA_RG_GLOB 1;
+
+namespace rgglob
+{
+    def g_lower(byte c) -> byte
+    {
+        if (c >= (byte)'A' & c <= (byte)'Z') { return (byte)(c + (byte)32); };
+        return c;
+    };
+
+    def g_char_eq(byte a, byte b, bool ci) -> bool
+    {
+        if (ci) { return g_lower(a) == g_lower(b); };
+        return a == b;
+    };
+
+    def gmatch(byte* p, int pi, int pe, byte* s, int si, int se, bool ci) -> bool
+    {
+        int k, q, j, depth, alt_start, alt_end, comb_len;
+        int stars, limit;
+        bool neg, first, matched;
+        byte c, lo, hi, x;
+        byte[1024] comb;
+
+        while (pi < pe)
+        {
+            if (p[pi] == (byte)'*')
+            {
+                k = pi;
+                while (k < pe & p[k] == (byte)'*') { k++; };
+                stars = k - pi;
+                if (stars >= 2)
+                {
+                    if (k < pe & p[k] == (byte)'/')
+                    {
+                        if (gmatch(p, k + 1, pe, s, si, se, ci)) { return true; };
+                        q = si;
+                        while (q < se)
+                        {
+                            if (s[q] == (byte)'/')
+                            {
+                                if (gmatch(p, k + 1, pe, s, q + 1, se, ci)) { return true; };
+                            };
+                            q++;
+                        };
+                        return false;
+                    }
+                    else
+                    {
+                        if (gmatch(p, k, pe, s, si, se, ci)) { return true; };
+                        q = si;
+                        while (q < se)
+                        {
+                            if (gmatch(p, k, pe, s, q + 1, se, ci)) { return true; };
+                            q++;
+                        };
+                        return false;
+                    };
+                }
+                else
+                {
+                    if (gmatch(p, k, pe, s, si, se, ci)) { return true; };
+                    q = si;
+                    while (q < se & s[q] !== (byte)'/')
+                    {
+                        q++;
+                        if (gmatch(p, k, pe, s, q, se, ci)) { return true; };
+                    };
+                    return false;
+                };
+            };
+
+            if (p[pi] == (byte)'?')
+            {
+                if (si >= se) { return false; };
+                if (s[si] == (byte)'/') { return false; };
+                pi++;
+                si++;
+                continue;
+            };
+
+            if (p[pi] == (byte)'[')
+            {
+                if (si >= se) { return false; };
+                if (s[si] == (byte)'/') { return false; };
+                c = s[si];
+                j = pi + 1;
+                neg = false;
+                if (j < pe & (p[j] == (byte)'!' | p[j] == (byte)'^'))
+                {
+                    neg = true;
+                    j++;
+                };
+                matched = false;
+                first = true;
+                while (j < pe)
+                {
+                    if (p[j] == (byte)']' & !first) { break; };
+                    first = false;
+                    lo = p[j];
+                    if (lo == (byte)'\\' & j + 1 < pe)
+                    {
+                        j++;
+                        lo = p[j];
+                    };
+                    if (j + 2 < pe & p[j + 1] == (byte)'-' & p[j + 2] !== (byte)']')
+                    {
+                        hi = p[j + 2];
+                        if (hi == (byte)'\\' & j + 3 < pe) { hi = p[j + 3]; j++; };
+                        if (ci)
+                        {
+                            x = g_lower(c);
+                            if (x >= g_lower(lo) & x <= g_lower(hi)) { matched = true; };
+                        }
+                        else
+                        {
+                            if (c >= lo & c <= hi) { matched = true; };
+                        };
+                        j = j + 3;
+                        continue;
+                    };
+                    if (g_char_eq(c, lo, ci)) { matched = true; };
+                    j++;
+                };
+                if (j >= pe) { return false; };
+                if (matched == neg) { return false; };
+                pi = j + 1;
+                si++;
+                continue;
+            };
+
+            if (p[pi] == (byte)'{')
+            {
+                // Find the closing brace at this nesting level.
+                depth = 0;
+                j = pi;
+                while (j < pe)
+                {
+                    if (p[j] == (byte)'{') { depth++; }
+                    elif (p[j] == (byte)'}')
+                    {
+                        depth--;
+                        if (depth == 0) { break; };
+                    };
+                    j++;
+                };
+                if (j >= pe) { return false; };
+                // Try each comma separated alternative concatenated with the rest.
+                alt_start = pi + 1;
+                while (alt_start <= j)
+                {
+                    alt_end = alt_start;
+                    depth = 0;
+                    while (alt_end < j)
+                    {
+                        if (p[alt_end] == (byte)'{') { depth++; }
+                        elif (p[alt_end] == (byte)'}')
+                        {
+                            if (depth == 0) { break; };
+                            depth--;
+                        }
+                        elif (p[alt_end] == (byte)',' & depth == 0) { break; };
+                        alt_end++;
+                    };
+                    comb_len = (alt_end - alt_start) + (pe - (j + 1));
+                    if (comb_len < 1024)
+                    {
+                        k = 0;
+                        while (alt_start + k < alt_end) { comb[k] = p[alt_start + k]; k++; };
+                        q = 0;
+                        while (j + 1 + q < pe) { comb[k + q] = p[j + 1 + q]; q++; };
+                        comb[k + q] = (byte)0;
+                        if (gmatch(@comb[0], 0, comb_len, s, si, se, ci)) { return true; };
+                    };
+                    if (alt_end >= j) { break; };
+                    alt_start = alt_end + 1;
+                };
+                return false;
+            };
+
+            if (p[pi] == (byte)'\\' & pi + 1 < pe)
+            {
+                if (si >= se) { return false; };
+                if (!g_char_eq(s[si], p[pi + 1], ci)) { return false; };
+                pi = pi + 2;
+                si++;
+                continue;
+            };
+
+            if (si >= se) { return false; };
+            if (!g_char_eq(s[si], p[pi], ci)) { return false; };
+            pi++;
+            si++;
+        };
+        return si >= se;
+    };
+
+    def g_len(byte* s) -> int
+    {
+        int n;
+        while (s[n] !== (byte)0) { n++; };
+        return n;
+    };
+
+    // Matches a whole C string against a whole pattern.
+    def glob_match(byte* pattern, byte* text, bool ci) -> bool
+    {
+        return gmatch(pattern, 0, g_len(pattern), text, 0, g_len(text), ci);
+    };
+
+    // True when the pattern contains a path separator (i.e. it is anchored to
+    // a path rather than matched against a basename).
+    def glob_has_slash(byte* pattern) -> bool
+    {
+        int i = 0;
+        while (pattern[i] !== (byte)0)
+        {
+            if (pattern[i] == (byte)'/') { return true; };
+            i++;
+        };
+        return false;
+    };
+
+    def glob_ends_with_slash(byte* pattern) -> bool
+    {
+        int n = g_len(pattern);
+        if (n == 0) { return false; };
+        return pattern[n - 1] == (byte)'/';
+    };
+
+    // Matches a glob pattern against a candidate. If the pattern has no '/',
+    // only the basename is considered. A leading '/' makes the pattern
+    // anchored to the candidate root (stripped before matching). A trailing
+    // '/' makes the pattern match directories only.
+    def glob_matches_entry(byte* pattern, byte* relpath, byte* basename, bool is_dir, bool ci) -> bool
+    {
+        int plen = g_len(pattern);
+        int start = 0;
+        int end = plen;
+        bool dir_only = false;
+        byte[4096] patbuf;
+        int i;
+
+        if (plen == 0) { return false; };
+        if (pattern[plen - 1] == (byte)'/')
+        {
+            dir_only = true;
+            end = plen - 1;
+        };
+        if (dir_only & !is_dir) { return false; };
+        // Strip leading '/' (anchored) and leading "./" sequences from candidate.
+        while (start < end & pattern[start] == (byte)'/') { start++; };
+        if (start >= end) { return false; };
+        // copy remaining pattern
+        if (end - start >= 4096) { return false; };
+        i = 0;
+        while (start + i < end) { patbuf[i] = pattern[start + i]; i++; };
+        patbuf[i] = (byte)0;
+        if (glob_has_slash(@patbuf[0]))
+        {
+            return glob_match(@patbuf[0], relpath, ci);
+        };
+        return glob_match(@patbuf[0], basename, ci);
+    };
+};
+
+#endif;
