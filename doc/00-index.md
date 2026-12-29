@@ -1,0 +1,76 @@
+# IDEKA RipGrep Reimplementation Plan — Master Index
+
+## Objective
+
+Reimplement ripgrep (`rg`, reference version 14.1.0) in the IDEKA language with
+full feature parity for Linux x86-64, using the local IDEKA implementation at
+`/home/mswierczek/Documents/projects/ideka_flux/ideka` (source version 3.0.5).
+
+The result must be a standalone `rg`-compatible CLI: recursive directory search,
+regular expressions, gitignore semantics, compressed files, encodings, JSON
+output, PCRE2 mode, and ripgrep-class performance.
+
+## Fixed project context
+
+- Working repository: `/home/mswierczek/Documents/projects/ideka_ripgrep`
+- IDEKA source checkout: `/home/mswierczek/Documents/projects/ideka_flux/ideka`
+- IDEKA documentation root: `<IDEKA checkout>/docs`
+- Language specification: `<IDEKA checkout>/docs/Specs/language_specification.md`
+- Standard library sources: `<IDEKA checkout>/src/stdlib`
+- Differential oracle: system `rg` 14.1.0 at `/usr/bin/rg`
+- Target platform for this plan: Linux x86-64 only
+- Build outputs live under `<working repo>/build/` unless a step says otherwise
+
+## Reading rules for an executing agent
+
+1. Start at this index. Read the step file you are assigned, plus any files it
+   names under "Required reading".
+2. Do not rely on remembered IDEKA syntax. The local language specification and
+   examples are authoritative. API details live in the local stdlib sources.
+3. Every step ends with explicit acceptance checks. Do not mark a step complete
+   until those checks pass and their output is recorded in the step's
+   "Completion record" section.
+4. Never silently reduce scope. If a required behavior is blocked, write the
+   blocker and the exact failing command in the completion record.
+5. Prefer small, compile-tested increments. IDEKA has no runtime exceptions;
+   check return codes and bounds explicitly.
+6. Add tests for every new behavior. Differential tests against `/usr/bin/rg`
+   are the primary correctness oracle wherever behavior is intended to match.
+
+## Step list and dependency order
+
+| Step | File | Depends on | Summary |
+|------|------|-----------|---------|
+| 01 | `01-bootstrap-compiler.md` | — | Diagnose stale compiler, obtain a v3.0.5-capable seed, bootstrap, verify self-hosting and hello-world |
+| 02 | `02-language-onboarding-and-scaffold.md` | 01 | Learn the language from local docs, create project layout, build/run/test loop |
+| 03 | `03-cli-surface-and-config.md` | 02 | Argument parser, flag surface, config/env handling, exit codes, help/version |
+| 04 | `04-filesystem-traversal.md` | 02 | Recursive walker, ordering, hidden files, symlinks, depth, glob/type filters |
+| 05 | `05-ignore-engine.md` | 04 | .gitignore/.ignore/global ignore/overrides and precedence semantics |
+| 06 | `06-buffers-streaming-and-binary.md` | 02 | File reading, line iteration, binary detection, NUL handling, memory strategy |
+| 07 | `07-core-regex-engine.md` | 02 | Rust-regex-compatible engine: syntax, classes, Unicode, captures, leftmost-first |
+| 08 | `08-pcre2-mode.md` | 07 | PCRE2-compatible mode via libpcre2 FFI with fallback constraints |
+| 09 | `09-search-pipeline.md` | 03,04,05,06,07 | Matching pipeline and all search modes/flags |
+| 10 | `10-output-formats.md` | 09 | Standard/colored/heading/context/count/vimgrep output and TTY rules |
+| 11 | `11-encodings-and-binary.md` | 06,09 | BOM/UTF-16/transcoding and binary-file policy |
+| 12 | `12-compressed-and-preprocessors.md` | 06,09 | -z/--pre and gzip/zstd/bzip2/xz/lz4/brotli support |
+| 13 | `13-replace-and-json.md` | 09,10 | Replacement engine and --json event stream |
+| 14 | `14-performance-and-parallelism.md` | 09,10 | Parallel walking/searchers, literal fast paths, SIMD-quality scanning, benchmarks |
+| 15 | `15-differential-verification.md` | 03–14 | Systematic differential test harness against rg 14.1.0 and regression corpus |
+| 16 | `16-packaging-and-release.md` | 15 | Release binary, man page, completions, docs, reproducible build |
+
+## Global definition of done
+
+A step is complete only when:
+
+- Its step-specific acceptance commands have been run and their output recorded.
+- New code compiles with the bootstrapped compiler.
+- New tests exist and pass locally.
+- The completion record states files changed, tests run, and any known gaps.
+
+## Global non-goals
+
+- Windows and macOS support are out of scope until Linux x86-64 reaches parity.
+- Matching ripgrep's exact internal code structure is not required; observable
+  CLI behavior, exit codes, output bytes, and performance class are.
+- Do not vendor or call the Rust ripgrep binary as the implementation. The
+  system `rg` is only a test oracle.
