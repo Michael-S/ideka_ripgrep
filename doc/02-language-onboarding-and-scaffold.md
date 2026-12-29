@@ -93,7 +93,14 @@ project skeleton. Later steps assume these conventions.
 
 ## Completion record
 
-- Build command:
-- Test command:
-- Key language/API constraints found:
-- Files created:
+- Build command: `scripts/build.sh [source.idk]` (defaults to `src/main.idk`;
+  exports `IDEKA_SRCDIR`, runs the v3.0.5 `idkc`, prints the output binary path)
+- Test command: `scripts/test.sh` (runs unit smoke test then integration test)
+- Key language/API constraints found: see `doc/language-notes.md`; verified
+  `fmalloc`/`ffree`, libc `extern` FFI, function pointers via `@name`,
+  `THREAD_POOL` concurrency, `byte` buffers with explicit lengths, and the
+  compiler's silent `Codegen incomplete` failure mode
+- Files created: `src/main.idk`, `scripts/build.sh`, `scripts/test.sh`,
+  `tests/unit/smoke_test.idk`, `tests/integration/test_main.sh`,
+  `doc/language-notes.md`, and placeholder `.gitkeep` files in the planned
+  `src/*` and `tests/corpus` directories

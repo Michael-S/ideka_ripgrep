@@ -1,0 +1,22 @@
+// ideka-rg entrypoint
+
+#import <standard.idk>;
+
+using standard::io::console;
+
+def main(int argc, byte** argv) -> int
+{
+    println("ideka-rg 0.0.1");
+
+    if (argc > 1)
+    {
+        int i;
+        for (i = 1; i < argc; i++)
+        {
+            print("arg: ");
+            println(argv[i]);
+        };
+    };
+
+    return 0;
+};
