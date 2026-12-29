@@ -116,6 +116,11 @@ Read the actual sources for exact signatures; entry points worth remembering:
 - **`path_join(a, b, out, cap)` in `filesystem.idk` leaves `i` uninitialized**
   and misbehaves when `a` is `""`. The walker copies the entry name directly
   when the output prefix is empty.
+- **`local` is a reserved keyword** and cannot be used as a struct field or
+  variable name; the parser reports `Unexpected local, expected IDENTIFIER`.
+- **Assignment through an `@` address expression fails in codegen**
+  (e.g. `@e.field[0] = (byte)0;`) with `assignment target`; index/field lvalue
+  syntax (`e.field[0] = ...`) works without `@`.
 - **f-strings reject some expressions at compile time** (`f-string compile
   time value`, e.g. mixed `i64`/`u32`/`sizeof`/pointer values). Use
   `print`/`println` overloads or `write` for exact output.

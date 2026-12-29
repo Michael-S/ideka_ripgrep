@@ -1,0 +1,114 @@
+// Unit tests for the gitignore rule parser and matcher (step 05).
+
+#import <standard.idk>;
+#import "src/walk/ignore.idk";
+
+using standard::io::console;
+using rgcli;
+using rgignore;
+
+def fail(byte* msg) -> int
+{
+    println("FAIL: ");
+    println(msg);
+    return 1;
+};
+
+def parse_one(byte* line, RuleSet* s, Engine* e) -> void
+{
+    s.base = "";
+    s.outside = false;
+    s.rules = (Rule*)0;
+    s.n = 0;
+    s.cap = 0;
+    ig_parse_line(s, line, 0, ig_len(line));
+    if (s.n > 0 & s.rules[0].pat !== (byte*)0)
+    {
+        // matching is driven by the rule itself; no engine state needed
+    };
+};
+
+def main() -> int
+{
+    RuleSet s;
+    Engine e;
+    ig_engine_init(@e);
+    e.ci = false;
+
+    parse_one("# comment", @s, @e);
+    if (s.n !== 0) { return fail("comment not ignored"); };
+
+    parse_one("", @s, @e);
+    if (s.n !== 0) { return fail("empty line not ignored"); };
+
+    parse_one("!important.log", @s, @e);
+    if (s.n !== 1) { return fail("negation rule count"); };
+    if (!s.rules[0].neg) { return fail("negation flag"); };
+    if (!ig_eq(s.rules[0].pat, "important.log\0")) { return fail("negation pattern"); };
+    if (s.rules[0].has_slash) { return fail("negation slash flag"); };
+
+    parse_one("/rootonly.txt", @s, @e);
+    if (!s.rules[0].has_slash) { return fail("anchored has_slash"); };
+    if (!ig_rule_matches(@s.rules[0], "rootonly.txt", "rootonly.txt", false, false)) { return fail("anchored match root"); };
+    if (ig_rule_matches(@s.rules[0], "sub/rootonly.txt", "rootonly.txt", false, false)) { return fail("anchored match nested"); };
+
+    parse_one("dir/", @s, @e);
+    if (!s.rules[0].dir_only) { return fail("dir-only flag"); };
+    if (!ig_rule_matches(@s.rules[0], "dir", "dir", true, false)) { return fail("dir-only matches dir"); };
+    if (ig_rule_matches(@s.rules[0], "dir", "dir", false, false)) { return fail("dir-only matches file"); };
+
+    parse_one("esc\\ space", @s, @e);
+    if (!ig_rule_matches(@s.rules[0], "esc space", "esc space", false, false)) { return fail("escaped space"); };
+
+    parse_one("\\#hash", @s, @e);
+    if (!ig_rule_matches(@s.rules[0], "#hash", "#hash", false, false)) { return fail("escaped hash"); };
+
+    parse_one("\\!bang", @s, @e);
+    if (!ig_rule_matches(@s.rules[0], "!bang", "!bang", false, false)) { return fail("escaped bang"); };
+
+    parse_one("trail   ", @s, @e);
+    if (!ig_eq(s.rules[0].pat, "trail\0")) { return fail("trailing spaces stripped"); };
+    if (!ig_rule_matches(@s.rules[0], "trail", "trail", false, false)) { return fail("trail match"); };
+
+    parse_one("trail\\ ", @s, @e);
+    if (!ig_rule_matches(@s.rules[0], "trail ", "trail ", false, false)) { return fail("escaped trailing space"); };
+
+    parse_one("[a-c].txt", @s, @e);
+    if (!ig_rule_matches(@s.rules[0], "b.txt", "b.txt", false, false)) { return fail("class range match"); };
+    if (ig_rule_matches(@s.rules[0], "d.txt", "d.txt", false, false)) { return fail("class range miss"); };
+
+    parse_one("**/z.txt", @s, @e);
+    if (!ig_rule_matches(@s.rules[0], "sub/deep/z.txt", "z.txt", false, false)) { return fail("globstar nested"); };
+    if (!ig_rule_matches(@s.rules[0], "z.txt", "z.txt", false, false)) { return fail("globstar zero dirs"); };
+
+    parse_one("foo/**/bar", @s, @e);
+    if (!ig_rule_matches(@s.rules[0], "foo/bar", "bar", false, false)) { return fail("inner globstar zero"); };
+    if (!ig_rule_matches(@s.rules[0], "foo/x/y/bar", "bar", false, false)) { return fail("inner globstar deep"); };
+
+    parse_one("q?z", @s, @e);
+    if (!ig_rule_matches(@s.rules[0], "q1z", "q1z", false, false)) { return fail("question match"); };
+    if (ig_rule_matches(@s.rules[0], "q12z", "q12z", false, false)) { return fail("question multi"); };
+
+    // Last matching line within one file wins.
+    RuleSet* r = ig_new_set(@e, false, "", false);
+    byte[128] buf;
+    ig_copy(@buf[0], 128, "*.log\n!keep.log\n");
+    ig_parse_buf(r, @buf[0], (i64)ig_len(@buf[0]));
+    if (ig_eval_sets(@e, e.loc, e.n_local, "keep.log", "keep.log", false) !== 2) { return fail("negation wins in file"); };
+    if (ig_eval_sets(@e, e.loc, e.n_local, "x.log", "x.log", false) !== 1) { return fail("ignore wins in file"); };
+    if (ig_eval_sets(@e, e.loc, e.n_local, "b.md", "b.md", false) !== 0) { return fail("no match in file"); };
+
+    // Deeper/higher precedence rule set decides first.
+    r = ig_new_set(@e, false, "", false);
+    ig_copy(@buf[0], 128, "a.txt\n");
+    ig_parse_buf(r, @buf[0], (i64)ig_len(@buf[0]));
+    r = ig_new_set(@e, false, "sub", false);
+    ig_copy(@buf[0], 128, "!a.txt\n");
+    ig_parse_buf(r, @buf[0], (i64)ig_len(@buf[0]));
+    if (ig_eval_sets(@e, e.loc, e.n_local, "sub/a.txt", "a.txt", false) !== 2) { return fail("higher set whitelist"); };
+    if (ig_eval_sets(@e, e.loc, e.n_local, "a.txt", "a.txt", false) !== 1) { return fail("base set ignore"); };
+
+    ig_free_all(@e);
+    println("ignore parser tests passed");
+    return 0;
+};

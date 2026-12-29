@@ -1,0 +1,15 @@
+# comment line
+a.txt
+!keep.txt
+ignored_dir/
+*.log
+!important.log
+/rootonly.txt
+foo/bar
+**/z.txt
+trail   
+esc\ space
+\#hash
+\!bang
+dir/*
+!dir/keep.txt

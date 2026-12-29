@@ -63,6 +63,24 @@ Implement ripgrep-compatible ignore-file semantics.
 
 ## Completion record
 
-- Rule parser tests:
-- Differential fixture result:
-- Known gaps:
+- Rule parser tests: `tests/unit/ignore_parser_test.idk` passes (comments,
+  empty lines, `!` negation, leading `/` anchoring, trailing `/` directory
+  rules, trailing-space stripping and escaped trailing space, escaped `#`/`!`,
+  character classes, `**` prefix/middle, `?`, last-match-wins within a file,
+  and higher-precedence rule-set selection).
+- Differential fixture result: `tests/integration/test_ignore.sh` — 36/36
+  differential cases pass against `/usr/bin/rg` 14.1.0, covering the committed
+  fixture tree under `tests/corpus/ignore/` and runtime temp trees for git
+  repositories, non-repository dirs, parent ignore files, nested repositories,
+  `--ignore-file` precedence, info/exclude, global ignore, and
+  `--ignore-file-case-insensitive`. Full `scripts/test.sh` passes.
+- Files: `src/walk/ignore.idk` (new parser/matcher/engine),
+  `src/walk/walker.idk` (hook integration and per-directory ignore scopes),
+  `tests/unit/ignore_parser_test.idk`,
+  `tests/integration/test_ignore.sh`, `tests/corpus/ignore/`, `scripts/test.sh`.
+- Known gaps: `--custom-ignore-filename` is not present in rg 14.1.0 and is not
+  implemented. Global ignore reads `$XDG_CONFIG_HOME/git/ignore` or
+  `$HOME/.config/git/ignore`; git's `core.excludesFile` config option is not
+  parsed. `.git/info/exclude` is loaded for the nearest repository above the
+  search root, but not for a nested repository entered during traversal.
+  Symlinked ignore files are read through `stat` as regular files.

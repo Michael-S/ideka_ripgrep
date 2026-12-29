@@ -8,7 +8,8 @@
 //   - -t/--type, -T/--type-not, --type-add, --type-clear
 //   - --sort / --sortr / --sort-files
 //   - --null output, --no-messages, error reporting and exit codes
-// Ignore files (.gitignore etc.) are a no-op hook here; step 05 replaces it.
+// Ignore files (.gitignore, .ignore, .rgignore, --ignore-file, global) are
+// handled by src/walk/ignore.idk (step 05).
 
 #ifndef IDEKA_RG_WALK
 #def IDEKA_RG_WALK 1;
@@ -17,6 +18,7 @@
 #import <filesystem.idk>;
 #import "src/cli/cli.idk";
 #import "src/walk/glob.idk";
+#import "src/walk/ignore.idk";
 #import "src/walk/types.idk";
 #import "src/walk/types_table.idk";
 
@@ -70,6 +72,7 @@ namespace rgwalk
         int res_n;
         int res_cap;
         int seq;
+        rgignore::Engine ign;
     };
 
     struct NameList
@@ -299,12 +302,12 @@ namespace rgwalk
         return false;
     };
 
-    // Step 05 replaces this hook with the ignore engine (.gitignore, .ignore,
-    // --ignore-file, global ignore). It is called only for entries that were
-    // not whitelisted by a -g/--iglob glob.
-    def w_ignore_entry(Walker* w, byte* path, bool is_dir) -> bool
+    // Ignore engine hook (.gitignore, .ignore, .rgignore, --ignore-file,
+    // global ignore). Called only for entries that were not whitelisted by a
+    // -g/--iglob glob.
+    def w_ignore_entry(Walker* w, byte* path, byte* name, bool is_dir) -> bool
     {
-        return false;
+        return rgignore::ig_ignored(@w.ign, path, name, is_dir);
     };
 
     // ------------------------------------------------------------------
@@ -538,14 +541,16 @@ namespace rgwalk
         return -1;
     };
 
-    def process_dir(Walker* w, byte* dirpath, byte* prefix, int depth) -> void
+    def process_dir(Walker* w, byte* dirpath, byte* prefix, byte* relprefix, int depth) -> void
     {
+        int ig_pushed = rgignore::ig_push_dir(@w.ign, dirpath, relprefix);
         DirIter it(dirpath);
         if (!it.valid())
         {
             int e = w_errno(w);
             w_error_path(w, dirpath, e);
             w.exit_code = 2;
+            rgignore::ig_pop(@w.ign, ig_pushed);
             return;
         };
         NameList nl;
@@ -613,7 +618,7 @@ namespace rgwalk
             int ov = w_eval_override(w, @child[0], name, is_dir);
             if (ov == 2) { continue; };
             bool wl = ov == 1;
-            if (!wl & w_ignore_entry(w, @child[0], is_dir)) { continue; };
+            if (!wl & w_ignore_entry(w, @child[0], name, is_dir)) { continue; };
 
             if (is_dir)
             {
@@ -635,7 +640,19 @@ namespace rgwalk
                 w.anc_ino[w.anc_n] = st_ino(meta);
                 w.anc_path[w.anc_n] = @child[0];
                 w.anc_n = w.anc_n + 1;
-                process_dir(w, @child[0], @child[0], depth + 1);
+                byte[W_MAX_PATH] childrel;
+                if (relprefix[0] == (byte)0)
+                {
+                    w_copy(@childrel[0], W_MAX_PATH, name);
+                }
+                else
+                {
+                    if (path_join(relprefix, name, @childrel[0], W_MAX_PATH) < 0)
+                    {
+                        w_copy(@childrel[0], W_MAX_PATH, name);
+                    };
+                };
+                process_dir(w, @child[0], @child[0], @childrel[0], depth + 1);
                 w.anc_n = w.anc_n - 1;
             }
             else
@@ -650,6 +667,7 @@ namespace rgwalk
             };
         };
         nl_free(@nl);
+        rgignore::ig_pop(@w.ign, ig_pushed);
     };
 
     def process_root(Walker* w, byte* root, bool defaulted) -> void
@@ -684,8 +702,10 @@ namespace rgwalk
             w.anc_ino[w.anc_n] = st_ino(@st[0]);
             w.anc_path[w.anc_n] = root;
             w.anc_n = w.anc_n + 1;
-            process_dir(w, root, @prefix[0], 0);
+            rgignore::ig_begin_root(@w.ign, w.o, root, defaulted);
+            process_dir(w, root, @prefix[0], "\0", 0);
             w.anc_n = w.anc_n - 1;
+            rgignore::ig_end_root(@w.ign);
         }
         elif (ftype == (u32)0x8000)
         {
@@ -735,6 +755,7 @@ namespace rgwalk
             if (gp[0] !== (byte)'!' & gp[0] !== (byte)0) { w.has_whitelist = true; };
         };
         w.errno_fn = dlsym((void*)0, "__errno_location\0");
+        rgignore::ig_engine_init(@w.ign);
     };
 
     def w_sort_err(byte* flag, byte* val, byte* err, int cap) -> void
