@@ -20,6 +20,8 @@ PCRE_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/pcre_test.idk" | tail -n 
 "$PCRE_BIN"
 OUTPUT_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/output_test.idk" | tail -n 1)"
 "$OUTPUT_BIN"
+ENCODING_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/encoding_test.idk" | tail -n 1)"
+"$ENCODING_BIN"
 
 echo "== integration =="
 bash "$ROOT/tests/integration/test_main.sh"
@@ -31,5 +33,6 @@ bash "$ROOT/tests/integration/test_regex.sh"
 bash "$ROOT/tests/integration/test_pcre.sh"
 bash "$ROOT/tests/integration/test_search.sh"
 bash "$ROOT/tests/integration/test_output.sh"
+bash "$ROOT/tests/integration/test_encoding.sh"
 
 echo "All tests passed."

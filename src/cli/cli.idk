@@ -5,10 +5,12 @@
 
 #import <standard.idk>, <filesystem.idk>;
 #import "src/output/output.idk";
+#import "src/codec/encoding.idk";
 
 using standard::io::console;
 using standard::fs;
 using rgout;
+using rgcodec;
 
 extern
 {
@@ -244,6 +246,16 @@ namespace rgcli
         msg[c_len(@msg[0])] = c;
         msg[c_len(@msg[0]) + 1] = (byte)0;
         c_copy(err, cap, @msg[0]);
+    };
+
+    def validate_encoding_arg(byte* v, byte* flag, byte* err, int cap) -> bool
+    {
+        if (enc_lookup(v) >= 0) { return true; };
+        c_copy(err, cap, "error parsing flag ");
+        c_cat(err, cap, flag);
+        c_cat(err, cap, ": grep config error: unknown encoding: ");
+        c_cat(err, cap, v);
+        return false;
     };
 
     def validate_color_choice(byte* v, byte* err, int cap) -> bool
@@ -671,6 +683,7 @@ namespace rgcli
         if (c_eq(name, "encoding\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!validate_encoding_arg(v, "--encoding\0", err, errcap)) { return false; };
             o.encoding = v; return true;
         };
         if (c_eq(name, "engine\0"))
@@ -1593,6 +1606,7 @@ namespace rgcli
                     *ip = *ip + 1;
                     v = toks[*ip];
                 };
+                if (!validate_encoding_arg(v, "-E\0", err, errcap)) { return false; };
                 o.encoding = v; return true;
             };
             if (c == (byte)'F')

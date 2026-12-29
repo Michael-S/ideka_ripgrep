@@ -118,7 +118,17 @@ Read the actual sources for exact signatures; entry points worth remembering:
   when the output prefix is empty.
 - **`local` and `data` are reserved keywords** and cannot be used as struct
   fields or variable names; the parser reports `Unexpected local/data,
-  expected IDENTIFIER`.
+  expected IDENTIFIER`. `label` is also rejected as a parameter/identifier
+  name (`Unexpected label, expected )`).
+- **`'\f'` character escapes compile as literal `'f'`**, not form feed
+  (0x0C); use `(byte)12` when testing for form feed or avoid it. This bit the
+  encoding-label whitespace trimmer by eating trailing `f` characters from
+  `unicodefeff`.
+- **Do not return string-literal pointers from helper functions** used across
+  frames (e.g. an `enc_name(id) -> byte*` table lookup): copy the literal into
+  a caller-supplied buffer during the call instead. Returned literal pointers
+  pointed at neighbouring strings and silently selected the wrong iconv
+  encoding.
 - **Logical operators:** use `&` / `|` (not `&&` / `||`, which are parse
   errors); `!` is logical negation. Bitwise operators are backtick-prefixed.
 - **Assignment through an `@` address expression fails in codegen**

@@ -72,19 +72,19 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 08 | implemented | `src/pattern/pcre.idk` lazy `dlopen`/`dlsym` binding to system libpcre2-8 10.42; grep-pcre2 wrappers, smart case, `-i/-S/-w/-x/-F`, `-U`/dotall, `--crlf`, Unicode/`--pcre2-unicode`, JIT, named-group lookup, PCRE2 error offsets/exit 2, missing-library fallback, `--pcre2-version`; design/completion record in `doc/08-pcre2-mode.md`; differential corpus 4398/4398 vs `rg -P`. |
 | 09 | implemented | `src/search/search.idk`: walker-collected file search with both engines, basic/`-l`/`-c`/`--count-matches`/`--files-without-match`/`-q`, `-v`, `-o`, `-A/-B/-C` context, `--passthru`, `-m`, `-M` preview, `-U` multiline, `--stop-on-nonmatch`, CRLF/`--null-data`, binary policy, stdin/`-`, sorting, error/exit codes; differential `search_diff.py` 367/367 vs rg 14.1.0. Formatter seam replaced by step 10's writer in `src/output/output.idk`. `-r`/`--json` deferred to 13; encodings/binary to 11; compression to 12; parallelism/perf to 14. |
 | 10 | implemented | `src/output/output.idk` writer/color parser plus `src/search/search.idk` formatter: TTY defaults, headings/line numbers/colors, `--color`/`--colors`, separators, `--path-separator`, `--null`/`--null-data`, `--trim`, `-b`/`--column`, `--vimgrep`, `--stats`, `--files` colors; SIGPIPE-safe broken-pipe exit 1. Differential `output_diff.py` 232/232 vs rg 14.1.0 (incl. pseudo-TTY and broken pipe); unit `output_test.idk`. `--json` remains hook for 13; `--debug`/`--trace` not emitted. |
-| 11 | planned | |
+| 11 | implemented | `src/codec/encoding.idk`: full WHATWG/encoding_rs label set, BOM auto-detection (UTF-8/UTF-16LE/BE; UTF-32 rejected like rg), `-E/--encoding`, `--no-encoding`, `-E none`, lossy decoders (UTF-8/UTF-16/x-user-defined/windows-1252 in-tree, rest via glibc iconv), BOM-override rules, binary detection after decoding; differential `encoding_diff.py` 501/501 vs rg 14.1.0; unit `encoding_test`. |
 | 12 | planned | |
 | 13 | planned | |
 | 14 | planned | |
 | 15 | planned | |
 | 16 | planned | |
 
-Next unimplemented step: **11 — Encodings and Binary** (depends on 06, 09, both
-implemented). Step 10 replaced step 09's plain formatter seam with the writer
-abstraction in `src/output/output.idk` and added colors, headings, TTY
-defaults, `--vimgrep`, `--trim`, `--stats`, and `-0` field details. Steps
-12–16 remain in dependency order (12 needs 06, 09; 13 needs 09, 10; 14 needs
-09, 10; 15 needs 03–14; 16 needs 15).
+Next unimplemented step: **12 — Compressed and Preprocessors** (depends on 06,
+09, both implemented). Step 10 added colors, headings, TTY defaults,
+`--vimgrep`, `--trim`, `--stats`, and `-0` field details; step 11 added the
+encoding/BOM/binary pipeline in `src/codec/encoding.idk`. Steps 12–16 remain
+in dependency order (12 needs 06, 09; 13 needs 09, 10; 14 needs 09, 10; 15
+needs 03–14; 16 needs 15).
 
 ## Global definition of done
 

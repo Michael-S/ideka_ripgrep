@@ -18,6 +18,7 @@
 #import "src/cli/cli.idk";
 #import "src/walk/walker.idk";
 #import "src/io/buffer.idk";
+#import "src/codec/encoding.idk";
 #import "src/output/output.idk";
 #import "src/pattern/regex.idk";
 #import "src/pattern/pcre.idk";
@@ -26,6 +27,7 @@ using standard::io::console;
 using rgcli;
 using rgwalk;
 using rgbuf;
+using rgcodec;
 using rgout;
 using rgpat;
 using rgpcre;
@@ -621,6 +623,69 @@ namespace rgsearch
             };
         };
         return false;
+    };
+
+    // Applies ripgrep's encoding policy to the raw file bytes in place:
+    // a UTF-16 BOM selects that decoder (overriding an explicit -E label),
+    // a UTF-8 BOM is stripped, an explicit WHATWG label is transcoded to
+    // UTF-8, and "none" disables BOM sniffing and transcoding entirely.
+    // With auto and no BOM the raw bytes are kept unchanged, matching rg.
+    def apply_encoding(ByteBuf* buf, Options* o) -> bool
+    {
+        int enc_id;
+        int src_off = 0;
+        ByteBuf out;
+        int i;
+        if (o.encoding !== (byte*)0)
+        {
+            enc_id = enc_lookup(o.encoding);
+            if (enc_id < 0) { enc_id = ENC_AUTO; };
+        }
+        else { enc_id = ENC_AUTO; };
+        if (enc_id == ENC_NONE) { return true; };
+        if (buf.len >= 2 & buf.buf[0] == (byte)255 & buf.buf[1] == (byte)254)
+        {
+            enc_id = ENC_UTF16LE;
+            src_off = 2;
+        }
+        elif (buf.len >= 2 & buf.buf[0] == (byte)254 & buf.buf[1] == (byte)255)
+        {
+            enc_id = ENC_UTF16BE;
+            src_off = 2;
+        }
+        elif (buf.len >= 3 & buf.buf[0] == (byte)239 & buf.buf[1] == (byte)187 &
+              buf.buf[2] == (byte)191)
+        {
+            src_off = 3;
+        };
+        if (enc_id == ENC_AUTO)
+        {
+            if (src_off > 0)
+            {
+                for (i = 0; i + src_off < buf.len; i++) { buf.buf[i] = buf.buf[i + src_off]; };
+                buf.len = buf.len - src_off;
+            };
+            return true;
+        };
+        if (!bb_init(@out, buf.len + 64)) { return false; };
+        if (!enc_decode(enc_id, buf.buf + src_off, buf.len - src_off, @out))
+        {
+            bb_free(@out);
+            return false;
+        };
+        // A second leading U+FEFF produced by the decoder (for example a
+        // double UTF-8/UTF-16 BOM) is also stripped, as rg does.
+        if (out.len >= 3 & out.buf[0] == (byte)239 & out.buf[1] == (byte)187 &
+            out.buf[2] == (byte)191)
+        {
+            for (i = 0; i + 3 < out.len; i++) { out.buf[i] = out.buf[i + 3]; };
+            out.len = out.len - 3;
+        };
+        bb_free(buf);
+        buf.buf = out.buf;
+        buf.len = out.len;
+        buf.cap = out.cap;
+        return true;
     };
 
     def build_lines_from_reader(LineStore* ls, byte* src, int len, Options* o) -> void
@@ -1560,6 +1625,14 @@ namespace rgsearch
                 bb_free(@buf);
                 return;
             };
+        };
+
+        if (!apply_encoding(@buf, o))
+        {
+            if (o.messages) { s_print_err(path); };
+            st.errors = true;
+            bb_free(@buf);
+            return;
         };
 
         st.stat_files_searched = st.stat_files_searched + 1;

@@ -1,0 +1,144 @@
+// Unit tests for encoding label lookup and decoders (step 11).
+
+#import <standard.idk>;
+#import "src/codec/encoding.idk";
+
+using standard::io::console;
+using rgbuf;
+using rgcodec;
+
+def fail(byte* msg) -> int
+{
+    println("FAIL: ");
+    println(msg);
+    return 1;
+};
+
+def out_is(ByteBuf* b, byte* expected, int n) -> bool
+{
+    int i;
+    if (b.len !== n) { return false; };
+    for (i = 0; i < n; i++)
+    {
+        if (b.buf[i] !== expected[i]) { return false; };
+    };
+    return true;
+};
+
+def main() -> int
+{
+    ByteBuf out;
+    bool ok;
+
+    // Label lookup: WHATWG aliases, auto, none and rejection.
+    if (enc_lookup("UTF-8\0") !== 2) { return fail("lookup utf-8"); };
+    if (enc_lookup("UTF8\0") !== 2) { return fail("lookup utf8"); };
+    if (enc_lookup("utf-16le\0") !== 3) { return fail("lookup utf-16le"); };
+    if (enc_lookup("ucs-2\0") !== 3) { return fail("lookup ucs-2"); };
+    if (enc_lookup("utf-16be\0") !== 4) { return fail("lookup utf-16be"); };
+    if (enc_lookup("latin1\0") !== 26) { return fail("lookup latin1"); };
+    if (enc_lookup("iso-8859-1\0") !== 26) { return fail("lookup iso-8859-1"); };
+    if (enc_lookup("sjis\0") !== 39) { return fail("lookup sjis"); };
+    if (enc_lookup("auto\0") !== 0) { return fail("lookup auto"); };
+    if (enc_lookup("NONE\0") !== 1) { return fail("lookup none"); };
+    if (enc_lookup("  utf-8 \0") !== 2) { return fail("lookup trim"); };
+    if (enc_lookup("bogus\0") >= 0) { return fail("lookup bogus"); };
+    if (enc_lookup("latin-1\0") >= 0) { return fail("lookup latin-1"); };
+    if (enc_lookup("utf-32le\0") >= 0) { return fail("lookup utf-32le"); };
+    if (enc_lookup("replacement\0") >= 0) { return fail("lookup replacement"); };
+
+    // UTF-8 lossy decode: invalid bytes become U+FFFD.
+    byte[16] bad8;
+    bad8[0] = (byte)104; bad8[1] = (byte)105; bad8[2] = (byte)255;
+    bad8[3] = (byte)33;
+    bb_init(@out, 32);
+    ok = enc_decode(2, @bad8[0], 4, @out);
+    if (!ok) { return fail("utf8 decode"); };
+    byte[7] exp8;
+    exp8[0] = (byte)104; exp8[1] = (byte)105;
+    exp8[2] = (byte)239; exp8[3] = (byte)191; exp8[4] = (byte)189;
+    exp8[5] = (byte)33;
+    if (!out_is(@out, @exp8[0], 6)) { return fail("utf8 lossy output"); };
+    bb_free(@out);
+
+    // UTF-16LE with BOM character inside (decoder strips leading U+FEFF)
+    // and a surrogate pair U+1F600 (F0 9F 98 80).
+    byte[10] u16;
+    u16[0] = (byte)255; u16[1] = (byte)254;
+    u16[2] = (byte)65; u16[3] = (byte)0;
+    u16[4] = (byte)61; u16[5] = (byte)216;
+    u16[6] = (byte)0; u16[7] = (byte)222;
+    u16[8] = (byte)0; u16[9] = (byte)217;
+    bb_init(@out, 32);
+    ok = enc_decode(3, @u16[0], 10, @out);
+    if (!ok) { return fail("utf16 decode"); };
+    byte[8] exp16;
+    exp16[0] = (byte)65;
+    exp16[1] = (byte)240; exp16[2] = (byte)159; exp16[3] = (byte)152; exp16[4] = (byte)128;
+    exp16[5] = (byte)239; exp16[6] = (byte)191; exp16[7] = (byte)189;
+    if (!out_is(@out, @exp16[0], 8)) { return fail("utf16 output"); };
+    bb_free(@out);
+
+    // Odd trailing UTF-16 byte becomes U+FFFD.
+    byte[5] odd;
+    odd[0] = (byte)255; odd[1] = (byte)254;
+    odd[2] = (byte)104; odd[3] = (byte)0;
+    odd[4] = (byte)65;
+    bb_init(@out, 32);
+    ok = enc_decode(3, @odd[0], 5, @out);
+    if (!ok) { return fail("utf16 odd decode"); };
+    byte[4] expodd;
+    expodd[0] = (byte)104;
+    expodd[1] = (byte)239; expodd[2] = (byte)191; expodd[3] = (byte)189;
+    if (!out_is(@out, @expodd[0], 4)) { return fail("utf16 odd output"); };
+    bb_free(@out);
+
+    // x-user-defined: 0x80 -> U+F780 (EF 9E 80).
+    byte[2] xu;
+    xu[0] = (byte)65; xu[1] = (byte)128;
+    bb_init(@out, 32);
+    ok = enc_decode(5, @xu[0], 2, @out);
+    if (!ok) { return fail("xuser decode"); };
+    byte[4] expx;
+    expx[0] = (byte)65;
+    expx[1] = (byte)239; expx[2] = (byte)158; expx[3] = (byte)128;
+    if (!out_is(@out, @expx[0], 4)) { return fail("xuser output"); };
+    bb_free(@out);
+
+    // windows-1252 via iconv: 0x80 -> euro (E2 82 AC).
+    byte[1] cp;
+    cp[0] = (byte)128;
+    bb_init(@out, 32);
+    ok = enc_decode(26, @cp[0], 1, @out);
+    if (!ok) { return fail("cp1252 decode"); };
+    byte[3] expc;
+    expc[0] = (byte)226; expc[1] = (byte)130; expc[2] = (byte)172;
+    if (!out_is(@out, @expc[0], 3)) { return fail("cp1252 output"); };
+    bb_free(@out);
+
+    // Shift_JIS via iconv: 82 B1 -> U+304D (E3 81 8D).
+    byte[2] sj;
+    sj[0] = (byte)130; sj[1] = (byte)177;
+    bb_init(@out, 32);
+    ok = enc_decode(39, @sj[0], 2, @out);
+    if (!ok) { return fail("sjis decode"); };
+    byte[3] exps;
+    exps[0] = (byte)227; exps[1] = (byte)129; exps[2] = (byte)147;
+    if (!out_is(@out, @exps[0], 3)) { return fail("sjis output"); };
+    bb_free(@out);
+
+    // windows-1252 keeps the C1 control at 0x8D (WHATWG index).
+    byte[2] badcp;
+    badcp[0] = (byte)81; badcp[1] = (byte)141;
+    bb_init(@out, 32);
+    ok = enc_decode(26, @badcp[0], 2, @out);
+    if (!ok) { return fail("cp1252 c1 decode"); };
+    byte[3] expbad;
+    expbad[0] = (byte)81;
+    expbad[1] = (byte)194; expbad[2] = (byte)141;
+    if (!out_is(@out, @expbad[0], 3)) { return fail("cp1252 c1 output"); };
+    bb_free(@out);
+
+    println("PASS: encoding_test");
+    return 0;
+};

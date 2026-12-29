@@ -1,0 +1,634 @@
+// Character encoding label table and decoders (step 11).
+//
+// Label lookup follows the WHATWG encoding label list used by
+// encoding_rs (ripgrep 14.1.0).  The replacement labels are rejected,
+// matching ripgrep.  UTF-8, UTF-16LE/BE and x-user-defined are decoded
+// here; the remaining WHATWG encodings are transcoded to UTF-8 through
+// glibc iconv (always available on the Linux x86-64 target).
+
+#ifndef IDEKA_RG_ENCODING
+#def IDEKA_RG_ENCODING 1;
+
+#import <standard.idk>;
+#import "src/io/buffer.idk";
+
+using rgbuf;
+
+extern
+{
+    def !!
+        iconv_open(byte*, byte*) -> void*,
+        iconv(void*, byte**, size_t*, byte**, size_t*) -> size_t,
+        iconv_close(void*) -> int,
+        dlsym(void*, byte*) -> void*;
+};
+
+namespace rgcodec
+{
+    #def ENC_AUTO 0;
+    #def ENC_NONE 1;
+    #def ENC_UTF8 2;
+    #def ENC_UTF16LE 3;
+    #def ENC_UTF16BE 4;
+    #def ENC_XUSER 5;
+    #def ENC_FIRST_ICONV 6;
+
+    def c_eq_label(byte* a, byte* b) -> bool
+    {
+        int i = 0;
+        while (a[i] !== (byte)0 & a[i] == b[i]) { i++; };
+        return a[i] == b[i];
+    };
+
+    def c_copy_buf(byte* dst, int cap, byte* src) -> void
+    {
+        int i = 0;
+        while (src[i] !== (byte)0 & i < cap - 1)
+        {
+            dst[i] = src[i];
+            i++;
+        };
+        dst[i] = (byte)0;
+    };
+
+    // ASCII case-insensitive label lookup.  Returns -1 when unknown,
+    // ENC_AUTO for "auto" and ENC_NONE for "none".
+    def enc_lookup(byte* lbl) -> int
+    {
+        byte[66] low;
+        int i = 0;
+        int o = 0;
+        int st = 0;
+        int en = 0;
+        if (lbl == (byte*)0) { return ENC_AUTO; };
+        // trim leading/trailing ASCII whitespace
+        while (lbl[i] !== (byte)0 & (lbl[i] == (byte)' ' | lbl[i] == (byte)'\t' | lbl[i] == (byte)'\n' | lbl[i] == (byte)'\r' | lbl[i] == (byte)12)) { i++; };
+        st = i;
+        while (lbl[i] !== (byte)0) { i++; };
+        en = i;
+        while (en > st & (lbl[en - 1] == (byte)' ' | lbl[en - 1] == (byte)'\t' | lbl[en - 1] == (byte)'\n' | lbl[en - 1] == (byte)'\r' | lbl[en - 1] == (byte)12)) { en--; };
+        while (st < en & o < 64)
+        {
+            byte c = lbl[st];
+            if (c >= (byte)'A' & c <= (byte)'Z') { c = (byte)(c + 32); };
+            low[o] = c;
+            o++;
+            st++;
+        };
+        low[o] = (byte)0;
+        if (low[0] == (byte)'a' & low[1] == (byte)'u' & low[2] == (byte)'t' & low[3] == (byte)'o' & low[4] == (byte)0) { return ENC_AUTO; };
+        if (low[0] == (byte)'n' & low[1] == (byte)'o' & low[2] == (byte)'n' & low[3] == (byte)'e' & low[4] == (byte)0) { return ENC_NONE; };
+        if (c_eq_label(@low[0], "unicodefeff\0")) { return 3; };
+        if (c_eq_label(@low[0], "866\0")) { return 6; };
+        if (c_eq_label(@low[0], "ansi_x3.4-1968\0")) { return 26; };
+        if (c_eq_label(@low[0], "arabic\0")) { return 11; };
+        if (c_eq_label(@low[0], "ascii\0")) { return 26; };
+        if (c_eq_label(@low[0], "asmo-708\0")) { return 11; };
+        if (c_eq_label(@low[0], "big5\0")) { return 36; };
+        if (c_eq_label(@low[0], "big5-hkscs\0")) { return 36; };
+        if (c_eq_label(@low[0], "chinese\0")) { return 34; };
+        if (c_eq_label(@low[0], "cn-big5\0")) { return 36; };
+        if (c_eq_label(@low[0], "cp1250\0")) { return 24; };
+        if (c_eq_label(@low[0], "cp1251\0")) { return 25; };
+        if (c_eq_label(@low[0], "cp1252\0")) { return 26; };
+        if (c_eq_label(@low[0], "cp1253\0")) { return 27; };
+        if (c_eq_label(@low[0], "cp1254\0")) { return 28; };
+        if (c_eq_label(@low[0], "cp1255\0")) { return 29; };
+        if (c_eq_label(@low[0], "cp1256\0")) { return 30; };
+        if (c_eq_label(@low[0], "cp1257\0")) { return 31; };
+        if (c_eq_label(@low[0], "cp1258\0")) { return 32; };
+        if (c_eq_label(@low[0], "cp819\0")) { return 26; };
+        if (c_eq_label(@low[0], "cp866\0")) { return 6; };
+        if (c_eq_label(@low[0], "csbig5\0")) { return 36; };
+        if (c_eq_label(@low[0], "cseuckr\0")) { return 40; };
+        if (c_eq_label(@low[0], "cseucpkdfmtjapanese\0")) { return 37; };
+        if (c_eq_label(@low[0], "csgb2312\0")) { return 34; };
+        if (c_eq_label(@low[0], "csibm866\0")) { return 6; };
+        if (c_eq_label(@low[0], "csiso2022jp\0")) { return 38; };
+        if (c_eq_label(@low[0], "csiso58gb231280\0")) { return 34; };
+        if (c_eq_label(@low[0], "csiso88596e\0")) { return 11; };
+        if (c_eq_label(@low[0], "csiso88596i\0")) { return 11; };
+        if (c_eq_label(@low[0], "csiso88598e\0")) { return 13; };
+        if (c_eq_label(@low[0], "csiso88598i\0")) { return 14; };
+        if (c_eq_label(@low[0], "csisolatin1\0")) { return 26; };
+        if (c_eq_label(@low[0], "csisolatin2\0")) { return 7; };
+        if (c_eq_label(@low[0], "csisolatin3\0")) { return 8; };
+        if (c_eq_label(@low[0], "csisolatin4\0")) { return 9; };
+        if (c_eq_label(@low[0], "csisolatin5\0")) { return 28; };
+        if (c_eq_label(@low[0], "csisolatin6\0")) { return 15; };
+        if (c_eq_label(@low[0], "csisolatin9\0")) { return 18; };
+        if (c_eq_label(@low[0], "csisolatinarabic\0")) { return 11; };
+        if (c_eq_label(@low[0], "csisolatincyrillic\0")) { return 10; };
+        if (c_eq_label(@low[0], "csisolatingreek\0")) { return 12; };
+        if (c_eq_label(@low[0], "csisolatinhebrew\0")) { return 13; };
+        if (c_eq_label(@low[0], "cskoi8r\0")) { return 20; };
+        if (c_eq_label(@low[0], "csksc56011987\0")) { return 40; };
+        if (c_eq_label(@low[0], "csmacintosh\0")) { return 22; };
+        if (c_eq_label(@low[0], "csshiftjis\0")) { return 39; };
+        if (c_eq_label(@low[0], "csunicode\0")) { return 3; };
+        if (c_eq_label(@low[0], "cyrillic\0")) { return 10; };
+        if (c_eq_label(@low[0], "dos-874\0")) { return 23; };
+        if (c_eq_label(@low[0], "ecma-114\0")) { return 11; };
+        if (c_eq_label(@low[0], "ecma-118\0")) { return 12; };
+        if (c_eq_label(@low[0], "elot_928\0")) { return 12; };
+        if (c_eq_label(@low[0], "euc-jp\0")) { return 37; };
+        if (c_eq_label(@low[0], "euc-kr\0")) { return 40; };
+        if (c_eq_label(@low[0], "gb18030\0")) { return 35; };
+        if (c_eq_label(@low[0], "gb2312\0")) { return 34; };
+        if (c_eq_label(@low[0], "gb_2312\0")) { return 34; };
+        if (c_eq_label(@low[0], "gb_2312-80\0")) { return 34; };
+        if (c_eq_label(@low[0], "gbk\0")) { return 34; };
+        if (c_eq_label(@low[0], "greek\0")) { return 12; };
+        if (c_eq_label(@low[0], "greek8\0")) { return 12; };
+        if (c_eq_label(@low[0], "hebrew\0")) { return 13; };
+        if (c_eq_label(@low[0], "ibm819\0")) { return 26; };
+        if (c_eq_label(@low[0], "ibm866\0")) { return 6; };
+        if (c_eq_label(@low[0], "iso-10646-ucs-2\0")) { return 3; };
+        if (c_eq_label(@low[0], "iso-2022-jp\0")) { return 38; };
+        if (c_eq_label(@low[0], "iso-8859-1\0")) { return 26; };
+        if (c_eq_label(@low[0], "iso-8859-10\0")) { return 15; };
+        if (c_eq_label(@low[0], "iso-8859-11\0")) { return 23; };
+        if (c_eq_label(@low[0], "iso-8859-13\0")) { return 16; };
+        if (c_eq_label(@low[0], "iso-8859-14\0")) { return 17; };
+        if (c_eq_label(@low[0], "iso-8859-15\0")) { return 18; };
+        if (c_eq_label(@low[0], "iso-8859-16\0")) { return 19; };
+        if (c_eq_label(@low[0], "iso-8859-2\0")) { return 7; };
+        if (c_eq_label(@low[0], "iso-8859-3\0")) { return 8; };
+        if (c_eq_label(@low[0], "iso-8859-4\0")) { return 9; };
+        if (c_eq_label(@low[0], "iso-8859-5\0")) { return 10; };
+        if (c_eq_label(@low[0], "iso-8859-6\0")) { return 11; };
+        if (c_eq_label(@low[0], "iso-8859-6-e\0")) { return 11; };
+        if (c_eq_label(@low[0], "iso-8859-6-i\0")) { return 11; };
+        if (c_eq_label(@low[0], "iso-8859-7\0")) { return 12; };
+        if (c_eq_label(@low[0], "iso-8859-8\0")) { return 13; };
+        if (c_eq_label(@low[0], "iso-8859-8-e\0")) { return 13; };
+        if (c_eq_label(@low[0], "iso-8859-8-i\0")) { return 14; };
+        if (c_eq_label(@low[0], "iso-8859-9\0")) { return 28; };
+        if (c_eq_label(@low[0], "iso-ir-100\0")) { return 26; };
+        if (c_eq_label(@low[0], "iso-ir-101\0")) { return 7; };
+        if (c_eq_label(@low[0], "iso-ir-109\0")) { return 8; };
+        if (c_eq_label(@low[0], "iso-ir-110\0")) { return 9; };
+        if (c_eq_label(@low[0], "iso-ir-126\0")) { return 12; };
+        if (c_eq_label(@low[0], "iso-ir-127\0")) { return 11; };
+        if (c_eq_label(@low[0], "iso-ir-138\0")) { return 13; };
+        if (c_eq_label(@low[0], "iso-ir-144\0")) { return 10; };
+        if (c_eq_label(@low[0], "iso-ir-148\0")) { return 28; };
+        if (c_eq_label(@low[0], "iso-ir-149\0")) { return 40; };
+        if (c_eq_label(@low[0], "iso-ir-157\0")) { return 15; };
+        if (c_eq_label(@low[0], "iso-ir-58\0")) { return 34; };
+        if (c_eq_label(@low[0], "iso8859-1\0")) { return 26; };
+        if (c_eq_label(@low[0], "iso8859-10\0")) { return 15; };
+        if (c_eq_label(@low[0], "iso8859-11\0")) { return 23; };
+        if (c_eq_label(@low[0], "iso8859-13\0")) { return 16; };
+        if (c_eq_label(@low[0], "iso8859-14\0")) { return 17; };
+        if (c_eq_label(@low[0], "iso8859-15\0")) { return 18; };
+        if (c_eq_label(@low[0], "iso8859-2\0")) { return 7; };
+        if (c_eq_label(@low[0], "iso8859-3\0")) { return 8; };
+        if (c_eq_label(@low[0], "iso8859-4\0")) { return 9; };
+        if (c_eq_label(@low[0], "iso8859-5\0")) { return 10; };
+        if (c_eq_label(@low[0], "iso8859-6\0")) { return 11; };
+        if (c_eq_label(@low[0], "iso8859-7\0")) { return 12; };
+        if (c_eq_label(@low[0], "iso8859-8\0")) { return 13; };
+        if (c_eq_label(@low[0], "iso8859-9\0")) { return 28; };
+        if (c_eq_label(@low[0], "iso88591\0")) { return 26; };
+        if (c_eq_label(@low[0], "iso885910\0")) { return 15; };
+        if (c_eq_label(@low[0], "iso885911\0")) { return 23; };
+        if (c_eq_label(@low[0], "iso885913\0")) { return 16; };
+        if (c_eq_label(@low[0], "iso885914\0")) { return 17; };
+        if (c_eq_label(@low[0], "iso885915\0")) { return 18; };
+        if (c_eq_label(@low[0], "iso88592\0")) { return 7; };
+        if (c_eq_label(@low[0], "iso88593\0")) { return 8; };
+        if (c_eq_label(@low[0], "iso88594\0")) { return 9; };
+        if (c_eq_label(@low[0], "iso88595\0")) { return 10; };
+        if (c_eq_label(@low[0], "iso88596\0")) { return 11; };
+        if (c_eq_label(@low[0], "iso88597\0")) { return 12; };
+        if (c_eq_label(@low[0], "iso88598\0")) { return 13; };
+        if (c_eq_label(@low[0], "iso88599\0")) { return 28; };
+        if (c_eq_label(@low[0], "iso_8859-1\0")) { return 26; };
+        if (c_eq_label(@low[0], "iso_8859-15\0")) { return 18; };
+        if (c_eq_label(@low[0], "iso_8859-1:1987\0")) { return 26; };
+        if (c_eq_label(@low[0], "iso_8859-2\0")) { return 7; };
+        if (c_eq_label(@low[0], "iso_8859-2:1987\0")) { return 7; };
+        if (c_eq_label(@low[0], "iso_8859-3\0")) { return 8; };
+        if (c_eq_label(@low[0], "iso_8859-3:1988\0")) { return 8; };
+        if (c_eq_label(@low[0], "iso_8859-4\0")) { return 9; };
+        if (c_eq_label(@low[0], "iso_8859-4:1988\0")) { return 9; };
+        if (c_eq_label(@low[0], "iso_8859-5\0")) { return 10; };
+        if (c_eq_label(@low[0], "iso_8859-5:1988\0")) { return 10; };
+        if (c_eq_label(@low[0], "iso_8859-6\0")) { return 11; };
+        if (c_eq_label(@low[0], "iso_8859-6:1987\0")) { return 11; };
+        if (c_eq_label(@low[0], "iso_8859-7\0")) { return 12; };
+        if (c_eq_label(@low[0], "iso_8859-7:1987\0")) { return 12; };
+        if (c_eq_label(@low[0], "iso_8859-8\0")) { return 13; };
+        if (c_eq_label(@low[0], "iso_8859-8:1988\0")) { return 13; };
+        if (c_eq_label(@low[0], "iso_8859-9\0")) { return 28; };
+        if (c_eq_label(@low[0], "iso_8859-9:1989\0")) { return 28; };
+        if (c_eq_label(@low[0], "koi\0")) { return 20; };
+        if (c_eq_label(@low[0], "koi8\0")) { return 20; };
+        if (c_eq_label(@low[0], "koi8-r\0")) { return 20; };
+        if (c_eq_label(@low[0], "koi8-ru\0")) { return 21; };
+        if (c_eq_label(@low[0], "koi8-u\0")) { return 21; };
+        if (c_eq_label(@low[0], "koi8_r\0")) { return 20; };
+        if (c_eq_label(@low[0], "korean\0")) { return 40; };
+        if (c_eq_label(@low[0], "ks_c_5601-1987\0")) { return 40; };
+        if (c_eq_label(@low[0], "ks_c_5601-1989\0")) { return 40; };
+        if (c_eq_label(@low[0], "ksc5601\0")) { return 40; };
+        if (c_eq_label(@low[0], "ksc_5601\0")) { return 40; };
+        if (c_eq_label(@low[0], "l1\0")) { return 26; };
+        if (c_eq_label(@low[0], "l2\0")) { return 7; };
+        if (c_eq_label(@low[0], "l3\0")) { return 8; };
+        if (c_eq_label(@low[0], "l4\0")) { return 9; };
+        if (c_eq_label(@low[0], "l5\0")) { return 28; };
+        if (c_eq_label(@low[0], "l6\0")) { return 15; };
+        if (c_eq_label(@low[0], "l9\0")) { return 18; };
+        if (c_eq_label(@low[0], "latin1\0")) { return 26; };
+        if (c_eq_label(@low[0], "latin2\0")) { return 7; };
+        if (c_eq_label(@low[0], "latin3\0")) { return 8; };
+        if (c_eq_label(@low[0], "latin4\0")) { return 9; };
+        if (c_eq_label(@low[0], "latin5\0")) { return 28; };
+        if (c_eq_label(@low[0], "latin6\0")) { return 15; };
+        if (c_eq_label(@low[0], "logical\0")) { return 14; };
+        if (c_eq_label(@low[0], "mac\0")) { return 22; };
+        if (c_eq_label(@low[0], "macintosh\0")) { return 22; };
+        if (c_eq_label(@low[0], "ms932\0")) { return 39; };
+        if (c_eq_label(@low[0], "ms_kanji\0")) { return 39; };
+        if (c_eq_label(@low[0], "shift-jis\0")) { return 39; };
+        if (c_eq_label(@low[0], "shift_jis\0")) { return 39; };
+        if (c_eq_label(@low[0], "sjis\0")) { return 39; };
+        if (c_eq_label(@low[0], "sun_eu_greek\0")) { return 12; };
+        if (c_eq_label(@low[0], "tis-620\0")) { return 23; };
+        if (c_eq_label(@low[0], "ucs-2\0")) { return 3; };
+        if (c_eq_label(@low[0], "unicode\0")) { return 3; };
+        if (c_eq_label(@low[0], "unicode-1-1-utf-8\0")) { return 2; };
+        if (c_eq_label(@low[0], "unicode11utf8\0")) { return 2; };
+        if (c_eq_label(@low[0], "unicode20utf8\0")) { return 2; };
+        if (c_eq_label(@low[0], "unicodefffe\0")) { return 4; };
+        if (c_eq_label(@low[0], "us-ascii\0")) { return 26; };
+        if (c_eq_label(@low[0], "utf-16\0")) { return 3; };
+        if (c_eq_label(@low[0], "utf-16be\0")) { return 4; };
+        if (c_eq_label(@low[0], "utf-16le\0")) { return 3; };
+        if (c_eq_label(@low[0], "utf-8\0")) { return 2; };
+        if (c_eq_label(@low[0], "utf8\0")) { return 2; };
+        if (c_eq_label(@low[0], "visual\0")) { return 13; };
+        if (c_eq_label(@low[0], "windows-1250\0")) { return 24; };
+        if (c_eq_label(@low[0], "windows-1251\0")) { return 25; };
+        if (c_eq_label(@low[0], "windows-1252\0")) { return 26; };
+        if (c_eq_label(@low[0], "windows-1253\0")) { return 27; };
+        if (c_eq_label(@low[0], "windows-1254\0")) { return 28; };
+        if (c_eq_label(@low[0], "windows-1255\0")) { return 29; };
+        if (c_eq_label(@low[0], "windows-1256\0")) { return 30; };
+        if (c_eq_label(@low[0], "windows-1257\0")) { return 31; };
+        if (c_eq_label(@low[0], "windows-1258\0")) { return 32; };
+        if (c_eq_label(@low[0], "windows-31j\0")) { return 39; };
+        if (c_eq_label(@low[0], "windows-874\0")) { return 23; };
+        if (c_eq_label(@low[0], "windows-949\0")) { return 40; };
+        if (c_eq_label(@low[0], "x-cp1250\0")) { return 24; };
+        if (c_eq_label(@low[0], "x-cp1251\0")) { return 25; };
+        if (c_eq_label(@low[0], "x-cp1252\0")) { return 26; };
+        if (c_eq_label(@low[0], "x-cp1253\0")) { return 27; };
+        if (c_eq_label(@low[0], "x-cp1254\0")) { return 28; };
+        if (c_eq_label(@low[0], "x-cp1255\0")) { return 29; };
+        if (c_eq_label(@low[0], "x-cp1256\0")) { return 30; };
+        if (c_eq_label(@low[0], "x-cp1257\0")) { return 31; };
+        if (c_eq_label(@low[0], "x-cp1258\0")) { return 32; };
+        if (c_eq_label(@low[0], "x-euc-jp\0")) { return 37; };
+        if (c_eq_label(@low[0], "x-gbk\0")) { return 34; };
+        if (c_eq_label(@low[0], "x-mac-cyrillic\0")) { return 33; };
+        if (c_eq_label(@low[0], "x-mac-roman\0")) { return 22; };
+        if (c_eq_label(@low[0], "x-mac-ukrainian\0")) { return 33; };
+        if (c_eq_label(@low[0], "x-sjis\0")) { return 39; };
+        if (c_eq_label(@low[0], "x-unicode20utf8\0")) { return 2; };
+        if (c_eq_label(@low[0], "x-user-defined\0")) { return 5; };
+        if (c_eq_label(@low[0], "x-x-big5\0")) { return 36; };
+        return -1;
+    };
+
+    // Copies the iconv name for an id into the caller buffer.  Never return a
+    // string literal pointer: literals from non-main frames dangle.
+    def enc_iconv_name(int id, byte* out, int cap) -> bool
+    {
+        if (id == 6) { c_copy_buf(out, cap, "CP866\0"); return true; };
+        if (id == 7) { c_copy_buf(out, cap, "ISO-8859-2\0"); return true; };
+        if (id == 8) { c_copy_buf(out, cap, "ISO-8859-3\0"); return true; };
+        if (id == 9) { c_copy_buf(out, cap, "ISO-8859-4\0"); return true; };
+        if (id == 10) { c_copy_buf(out, cap, "ISO-8859-5\0"); return true; };
+        if (id == 11) { c_copy_buf(out, cap, "ISO-8859-6\0"); return true; };
+        if (id == 12) { c_copy_buf(out, cap, "ISO-8859-7\0"); return true; };
+        if (id == 13) { c_copy_buf(out, cap, "ISO-8859-8\0"); return true; };
+        if (id == 14) { c_copy_buf(out, cap, "ISO-8859-8\0"); return true; };
+        if (id == 15) { c_copy_buf(out, cap, "ISO-8859-10\0"); return true; };
+        if (id == 16) { c_copy_buf(out, cap, "ISO-8859-13\0"); return true; };
+        if (id == 17) { c_copy_buf(out, cap, "ISO-8859-14\0"); return true; };
+        if (id == 18) { c_copy_buf(out, cap, "ISO-8859-15\0"); return true; };
+        if (id == 19) { c_copy_buf(out, cap, "ISO-8859-16\0"); return true; };
+        if (id == 20) { c_copy_buf(out, cap, "KOI8-R\0"); return true; };
+        if (id == 21) { c_copy_buf(out, cap, "KOI8-U\0"); return true; };
+        if (id == 22) { c_copy_buf(out, cap, "MACINTOSH\0"); return true; };
+        if (id == 23) { c_copy_buf(out, cap, "CP874\0"); return true; };
+        if (id == 24) { c_copy_buf(out, cap, "CP1250\0"); return true; };
+        if (id == 25) { c_copy_buf(out, cap, "CP1251\0"); return true; };
+        if (id == 26) { c_copy_buf(out, cap, "CP1252\0"); return true; };
+        if (id == 27) { c_copy_buf(out, cap, "CP1253\0"); return true; };
+        if (id == 28) { c_copy_buf(out, cap, "CP1254\0"); return true; };
+        if (id == 29) { c_copy_buf(out, cap, "CP1255\0"); return true; };
+        if (id == 30) { c_copy_buf(out, cap, "CP1256\0"); return true; };
+        if (id == 31) { c_copy_buf(out, cap, "CP1257\0"); return true; };
+        if (id == 32) { c_copy_buf(out, cap, "CP1258\0"); return true; };
+        if (id == 33) { c_copy_buf(out, cap, "MAC-CYRILLIC\0"); return true; };
+        if (id == 34) { c_copy_buf(out, cap, "GBK\0"); return true; };
+        if (id == 35) { c_copy_buf(out, cap, "GB18030\0"); return true; };
+        if (id == 36) { c_copy_buf(out, cap, "BIG5\0"); return true; };
+        if (id == 37) { c_copy_buf(out, cap, "EUC-JP\0"); return true; };
+        if (id == 38) { c_copy_buf(out, cap, "ISO-2022-JP\0"); return true; };
+        if (id == 39) { c_copy_buf(out, cap, "SHIFT_JIS\0"); return true; };
+        if (id == 40) { c_copy_buf(out, cap, "EUC-KR\0"); return true; };
+        return false;
+    };
+
+    def enc_put_cp(ByteBuf* out, int cp) -> bool
+    {
+        byte[4] t;
+        int n = 0;
+        if (cp < 0) { cp = 65533; };
+        if (cp < 128)
+        {
+            t[0] = (byte)cp;
+            n = 1;
+        }
+        elif (cp < 2048)
+        {
+            t[0] = (byte)(192 + (cp >> 6));
+            t[1] = (byte)(128 + (cp `& 63));
+            n = 2;
+        }
+        elif (cp < 65536)
+        {
+            t[0] = (byte)(224 + (cp >> 12));
+            t[1] = (byte)(128 + ((cp >> 6) `& 63));
+            t[2] = (byte)(128 + (cp `& 63));
+            n = 3;
+        }
+        else
+        {
+            t[0] = (byte)(240 + (cp >> 18));
+            t[1] = (byte)(128 + ((cp >> 12) `& 63));
+            t[2] = (byte)(128 + ((cp >> 6) `& 63));
+            t[3] = (byte)(128 + (cp `& 63));
+            n = 4;
+        };
+        return bb_append(out, @t[0], n);
+    };
+
+    // Lossy UTF-8 decoder following the WHATWG maximal-subpart replacement
+    // rules (each malformed subpart becomes U+FFFD).
+    def enc_decode_utf8(byte* src, int len, ByteBuf* out) -> bool
+    {
+        int i = 0;
+        while (i < len)
+        {
+            byte b = src[i];
+            int need;
+            int cp;
+            int consumed;
+            int k;
+            bool bad = false;
+            if (b < (byte)128)
+            {
+                if (!bb_append_byte(out, b)) { return false; };
+                i++;
+                continue;
+            };
+            if (b >= (byte)194 & b <= (byte)223)
+            {
+                need = 2; cp = (int)b - 192;
+            }
+            elif (b >= (byte)224 & b <= (byte)239)
+            {
+                need = 3; cp = (int)b - 224;
+            }
+            elif (b >= (byte)240 & b <= (byte)244)
+            {
+                need = 4; cp = (int)b - 240;
+            }
+            else
+            {
+                if (!enc_put_cp(out, 65533)) { return false; };
+                i++;
+                continue;
+            };
+            consumed = 1;
+            k = 1;
+            while (k < need)
+            {
+                if (i + k >= len) { bad = true; break; };
+                byte c = src[i + k];
+                int lo = 128;
+                int hi = 191;
+                if (k == 1 & b == (byte)224) { lo = 160; };
+                if (k == 1 & b == (byte)237) { hi = 159; };
+                if (k == 1 & b == (byte)240) { lo = 144; };
+                if (k == 1 & b == (byte)244) { hi = 143; };
+                if ((int)c < lo | (int)c > hi)
+                {
+                    bad = true;
+                    break;
+                };
+                cp = (cp << 6) `| ((int)c `& 63);
+                consumed++;
+                k++;
+            };
+            if (bad)
+            {
+                if (!enc_put_cp(out, 65533)) { return false; };
+                i = i + consumed;
+                continue;
+            };
+            if (!enc_put_cp(out, cp)) { return false; };
+            i = i + need;
+        };
+        return true;
+    };
+
+    def enc_decode_utf16(byte* src, int len, bool be, ByteBuf* out) -> bool
+    {
+        int i = 0;
+        bool first = true;
+        while (i + 1 < len)
+        {
+            int u;
+            int cp;
+            if (be) { u = ((int)src[i] << 8) `| (int)src[i + 1]; }
+            else { u = (int)src[i] `| ((int)src[i + 1] << 8); };
+            i = i + 2;
+            if (first & u == 65279)
+            {
+                first = false;
+                continue;
+            };
+            first = false;
+            if (u >= 55296 & u <= 56319)
+            {
+                if (i + 1 < len)
+                {
+                    int v;
+                    if (be) { v = ((int)src[i] << 8) `| (int)src[i + 1]; }
+                    else { v = (int)src[i] `| ((int)src[i + 1] << 8); };
+                    if (v >= 56320 & v <= 57343)
+                    {
+                        cp = 65536 + ((u - 55296) << 10) + (v - 56320);
+                        i = i + 2;
+                        if (!enc_put_cp(out, cp)) { return false; };
+                        continue;
+                    };
+                };
+                cp = 65533;
+            }
+            elif (u >= 56320 & u <= 57343) { cp = 65533; }
+            else { cp = u; };
+            if (!enc_put_cp(out, cp)) { return false; };
+        };
+        if (i < len)
+        {
+            if (!enc_put_cp(out, 65533)) { return false; };
+        };
+        return true;
+    };
+
+    def enc_decode_xuser(byte* src, int len, ByteBuf* out) -> bool
+    {
+        int i = 0;
+        while (i < len)
+        {
+            byte b = src[i];
+            if (b < (byte)128) { if (!bb_append_byte(out, b)) { return false; }; }
+            else { if (!enc_put_cp(out, 63360 + (int)(b - 128))) { return false; }; };
+            i++;
+        };
+        return true;
+    };
+
+    def enc_errno() -> int
+    {
+        void* p = dlsym((void*)0, "__errno_location\0");
+        if (p == (void*)0) { return 0; };
+        def{}* ef() -> int* = (byte*)p;
+        int* q = ef();
+        if (q == (int*)0) { return 0; };
+        return *q;
+    };
+
+    // Transcode via glibc iconv.  Invalid or truncated sequences are replaced
+    // with U+FFFD (matching encoding_rs' lossy behavior).
+    def enc_decode_iconv(byte* src, int len, byte* encname, ByteBuf* out) -> bool
+    {
+        byte* inptr;
+        byte* outptr;
+        size_t inleft;
+        size_t outleft;
+        void* cd;
+        int guard = 0;
+        if (!bb_reserve(out, out.len + len * 6 + 64)) { return false; };
+        cd = iconv_open("UTF-8\0", encname);
+        if ((i64)cd == -1) { return false; };
+        inptr = src;
+        inleft = (size_t)len;
+        while (inleft > (size_t)0 & guard < 100000000)
+        {
+            size_t rc;
+            guard++;
+            outptr = out.buf + out.len;
+            outleft = (size_t)(out.cap - out.len);
+            rc = iconv(cd, @inptr, @inleft, @outptr, @outleft);
+            out.len = out.cap - (int)outleft;
+            if ((i64)rc >= 0) { break; };
+            int en = enc_errno();
+            if (en == 7)
+            {
+                int need = out.cap * 2 + 64;
+                if (need > 1073741824) { need = 1073741824; };
+                if (!bb_reserve(out, need)) { iconv_close(cd); return false; };
+                continue;
+            };
+            if (!bb_reserve(out, out.len + 8)) { iconv_close(cd); return false; };
+            out.buf[out.len] = (byte)239;
+            out.buf[out.len + 1] = (byte)191;
+            out.buf[out.len + 2] = (byte)189;
+            out.len = out.len + 3;
+            if (en == 22 | inleft == (size_t)0)
+            {
+                inleft = (size_t)0;
+                break;
+            };
+            inptr = inptr + 1;
+            inleft = inleft - 1;
+            iconv(cd, (byte**)0, (size_t*)0, (byte**)0, (size_t*)0);
+        };
+        iconv_close(cd);
+        return true;
+    };
+
+    // windows-1252 (and the WHATWG latin1/iso-8859-1 aliases) decoder.  The
+    // 0x80-0x9F range follows the WHATWG index, which keeps the C1 controls
+    // at 0x81, 0x8D, 0x8F, 0x90 and 0x9D instead of rejecting them.
+    def enc_decode_win1252(byte* src, int len, ByteBuf* out) -> bool
+    {
+        int i = 0;
+        while (i < len)
+        {
+            int b = (int)src[i];
+            int cp = b;
+            if (b == 128) { cp = 8364; };
+            if (b == 129) { cp = 129; };
+            if (b == 130) { cp = 8218; };
+            if (b == 131) { cp = 402; };
+            if (b == 132) { cp = 8222; };
+            if (b == 133) { cp = 8230; };
+            if (b == 134) { cp = 8224; };
+            if (b == 135) { cp = 8225; };
+            if (b == 136) { cp = 710; };
+            if (b == 137) { cp = 8240; };
+            if (b == 138) { cp = 352; };
+            if (b == 139) { cp = 8249; };
+            if (b == 140) { cp = 338; };
+            if (b == 141) { cp = 141; };
+            if (b == 142) { cp = 381; };
+            if (b == 143) { cp = 143; };
+            if (b == 144) { cp = 144; };
+            if (b == 145) { cp = 8216; };
+            if (b == 146) { cp = 8217; };
+            if (b == 147) { cp = 8220; };
+            if (b == 148) { cp = 8221; };
+            if (b == 149) { cp = 8226; };
+            if (b == 150) { cp = 8211; };
+            if (b == 151) { cp = 8212; };
+            if (b == 152) { cp = 732; };
+            if (b == 153) { cp = 8482; };
+            if (b == 154) { cp = 353; };
+            if (b == 155) { cp = 8250; };
+            if (b == 156) { cp = 339; };
+            if (b == 157) { cp = 157; };
+            if (b == 158) { cp = 382; };
+            if (b == 159) { cp = 376; };
+            if (!enc_put_cp(out, cp)) { return false; };
+            i++;
+        };
+        return true;
+    };
+    def enc_decode(int enc_id, byte* src, int len, ByteBuf* out) -> bool
+    {
+        if (enc_id == ENC_UTF8) { return enc_decode_utf8(src, len, out); };
+        if (enc_id == ENC_UTF16LE) { return enc_decode_utf16(src, len, false, out); };
+        if (enc_id == ENC_UTF16BE) { return enc_decode_utf16(src, len, true, out); };
+        if (enc_id == ENC_XUSER) { return enc_decode_xuser(src, len, out); };
+        if (enc_id == 26) { return enc_decode_win1252(src, len, out); };
+        if (enc_id >= ENC_FIRST_ICONV)
+        {
+            byte[32] nm;
+            if (!enc_iconv_name(enc_id, @nm[0], 32)) { return false; };
+            return enc_decode_iconv(src, len, @nm[0], out);
+        };
+        return false;
+    };
+};
+
+#endif;
