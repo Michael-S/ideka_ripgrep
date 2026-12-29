@@ -6,8 +6,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 echo "== unit =="
 UNIT_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/smoke_test.idk" | tail -n 1)"
 "$UNIT_BIN"
+CLI_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/cli_parser_test.idk" | tail -n 1)"
+"$CLI_BIN"
 
 echo "== integration =="
 bash "$ROOT/tests/integration/test_main.sh"
+bash "$ROOT/tests/integration/test_cli.sh"
 
 echo "All tests passed."

@@ -67,6 +67,23 @@ some feature handlers are stubbed. Parsing must be compatible in these areas:
 
 ## Completion record
 
-- Flag matrix path and count:
-- Parser tests run:
-- Known unimplemented flags and their owning steps:
+- Flag matrix path and count: `doc/rg-flag-matrix.md` — 104 documented option
+  headers from `/usr/bin/rg --help`, each with argument shape, notes,
+  precedence rules, and owning step; 149 total long-flag spellings including
+  generic `--no-*` negations are handled by the parser.
+- Parser tests run: `tests/unit/cli_parser_test.idk` (short clustering, `--`
+  terminator, repeated `-e`, `-f` pattern loading, negations/last-wins,
+  config-file precedence, `--no-config`, unknown flags including `--no-color`)
+  and `tests/integration/test_cli.sh` (version/help/bad flag/missing pattern/
+  config error behavior). `scripts/test.sh` passes.
+- Implementation: `src/cli/cli.idk` defines the typed `Options` struct for the
+  full flag surface plus `parse_cli`, config loading (one arg per line,
+  `#` comments, CLI overrides config), pattern-file loading, help/version/
+  error output, and exit-2 errors. `src/main.idk` wires `--help`, `--version`,
+  `--pcre2-version`, `--type-list`, and `--generate`.
+- Known unimplemented flags and their owning steps: all flags are accepted and
+  stored in `Options`; actual behavior lands in owning steps (search in 09,
+  files/type-list in 04, PCRE2 version output in 08, `--generate` output in
+  16). Currently `--type-list` and `--pcre2-version` print placeholders, and
+  invoking a normal search exits 2 with "search pipeline is not implemented yet
+  (step 09)".

@@ -1,0 +1,121 @@
+// CLI parser tests for step 03.
+
+#import <standard.idk>;
+#import "src/cli/cli.idk";
+
+using standard::io::console;
+using standard::fs;
+using rgcli;
+
+def fail(byte* msg) -> int
+{
+    println("FAIL: ");
+    println(msg);
+    return 1;
+};
+
+def eq(byte* a, byte* b) -> bool
+{
+    return c_eq(a, b);
+};
+
+def main() -> int
+{
+    Options o;
+    byte[512] err;
+
+    // 1. short flag clustering + line numbers
+    byte*[8] a1;
+    a1[0] = "prog";
+    a1[1] = "-in";
+    a1[2] = "needle";
+    if (!parse_cli(@o, 3, @a1[0], @err[0], 512)) { return fail("parse -in"); };
+    if (o.case_mode !== 2) { return fail("case_mode not 2 for -i"); };
+    if (!o.line_number) { return fail("line_number not set for -n"); };
+    if (o.n_patterns !== 1 | !eq(o.patterns[0], "needle")) { return fail("pattern parse"); };
+
+    // 2. -- terminator
+    byte*[8] a2;
+    a2[0] = "prog";
+    a2[1] = "--";
+    a2[2] = "-needle";
+    if (!parse_cli(@o, 3, @a2[0], @err[0], 512)) { return fail("parse --"); };
+    if (o.n_patterns !== 1 | !eq(o.patterns[0], "-needle")) { return fail("-- pattern"); };
+    if (o.n_paths !== 1 | !eq(o.paths[0], ".")) { return fail("default path"); };
+
+    // 3. repeated -e and positional paths
+    byte*[8] a3;
+    a3[0] = "prog";
+    a3[1] = "-e";
+    a3[2] = "foo";
+    a3[3] = "-e";
+    a3[4] = "bar";
+    a3[5] = "file.txt";
+    if (!parse_cli(@o, 6, @a3[0], @err[0], 512)) { return fail("parse repeated -e"); };
+    if (o.n_patterns !== 2) { return fail("n_patterns not 2"); };
+    if (!eq(o.patterns[0], "foo") | !eq(o.patterns[1], "bar")) { return fail("pattern values"); };
+    if (o.n_paths !== 1 | !eq(o.paths[0], "file.txt")) { return fail("positional path"); };
+
+    // 4. file-sourced patterns
+    byte*[8] a4;
+    a4[0] = "prog";
+    a4[1] = "-f";
+    a4[2] = "tests/corpus/patternfile.txt";
+    a4[3] = "x";
+    if (!parse_cli(@o, 4, @a4[0], @err[0], 512)) { return fail("parse -f"); };
+    if (o.n_patterns !== 2) { return fail("-f n_patterns not 2"); };
+    if (!eq(o.patterns[0], "alpha") | !eq(o.patterns[1], "beta")) { return fail("-f pattern values"); };
+    if (o.n_paths !== 1 | !eq(o.paths[0], "x")) { return fail("-f path"); };
+
+    // 5. negations and last-wins
+    byte*[12] a5;
+    a5[0] = "prog";
+    a5[1] = "-F";
+    a5[2] = "--no-fixed-strings";
+    a5[3] = "--no-ignore";
+    a5[4] = "-m";
+    a5[5] = "9";
+    a5[6] = "--max-count=3";
+    a5[7] = "-iS";
+    a5[8] = "pat";
+    if (!parse_cli(@o, 9, @a5[0], @err[0], 512)) { return fail("parse negations"); };
+    if (o.fixed_strings) { return fail("--no-fixed-strings did not clear"); };
+    if (o.ignore) { return fail("--no-ignore did not clear"); };
+    if (o.max_count !== 3) { return fail("last-wins max-count"); };
+    if (o.case_mode !== 3) { return fail("smart-case last wins"); };
+
+    // 6. config file applied before CLI, CLI overrides
+    env_set("RIPGREP_CONFIG_PATH\0", "tests/corpus/cli_test.config\0");
+    byte*[8] a6;
+    a6[0] = "prog";
+    a6[1] = "--max-count=2";
+    a6[2] = "pat";
+    if (!parse_cli(@o, 3, @a6[0], @err[0], 512)) { return fail("parse config"); };
+    if (o.max_count !== 2) { return fail("CLI max-count did not override config"); };
+    if (o.case_mode !== 2) { return fail("config ignore-case not applied"); };
+
+    // 7. --no-config ignores config file
+    byte*[8] a7;
+    a7[0] = "prog";
+    a7[1] = "--no-config";
+    a7[2] = "pat";
+    if (!parse_cli(@o, 3, @a7[0], @err[0], 512)) { return fail("parse --no-config"); };
+    if (o.case_mode !== 0) { return fail("--no-config still read config"); };
+    env_unset("RIPGREP_CONFIG_PATH\0");
+
+    // 8. unknown flags fail; --no-color must fail like rg
+    byte*[8] a8;
+    a8[0] = "prog";
+    a8[1] = "--no-color";
+    a8[2] = "pat";
+    if (parse_cli(@o, 3, @a8[0], @err[0], 512)) { return fail("--no-color accepted"); };
+
+    byte*[8] a9;
+    a9[0] = "prog";
+    a9[1] = "--definitely-bad";
+    a9[2] = "pat";
+    if (parse_cli(@o, 3, @a9[0], @err[0], 512)) { return fail("unknown flag accepted"); };
+
+    println("PASS: cli_parser_test");
+    return 0;
+};

@@ -1,22 +1,52 @@
 // ideka-rg entrypoint
 
 #import <standard.idk>;
+#import "src/cli/cli.idk";
 
 using standard::io::console;
+using rgcli;
 
 def main(int argc, byte** argv) -> int
 {
-    println("ideka-rg 0.0.1");
+    Options o;
+    byte[512] err;
 
-    if (argc > 1)
+    if (!parse_cli(@o, argc, argv, @err[0], 512))
     {
-        int i;
-        for (i = 1; i < argc; i++)
-        {
-            print("arg: ");
-            println(argv[i]);
-        };
+        print_error(@err[0]);
+        return 2;
     };
 
-    return 0;
+    if (o.version_requested)
+    {
+        print_version();
+        return 0;
+    };
+
+    if (o.help_requested)
+    {
+        print_help();
+        return 0;
+    };
+
+    if (o.pcre2_version)
+    {
+        print_pcre2_version();
+        return 0;
+    };
+
+    if (o.type_list)
+    {
+        print_type_list();
+        return 0;
+    };
+
+    if (o.generate !== (byte*)0)
+    {
+        print_error("--generate is implemented in step 16");
+        return 2;
+    };
+
+    print_error("search pipeline is not implemented yet (step 09)");
+    return 2;
 };

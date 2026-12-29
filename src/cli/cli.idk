@@ -1,0 +1,2040 @@
+// ideka-rg CLI: options, argument parsing, config loading, help/version.
+
+#ifndef IDEKA_RG_CLI
+#def IDEKA_RG_CLI 1;
+
+#import <standard.idk>, <filesystem.idk>;
+
+using standard::io::console;
+using standard::fs;
+
+extern
+{
+    def !!
+        write(int, void*, size_t) -> long;
+};
+
+namespace rgcli
+{
+    #def RG_MAX_PATTERNS 256;
+    #def RG_MAX_POSITIONALS 1024;
+    #def RG_MAX_PATHS 1024;
+    #def RG_MAX_GLOBS 256;
+    #def RG_MAX_IGNORE_FILES 128;
+    #def RG_MAX_TYPE_ARGS 256;
+    #def RG_MAX_COLORS 128;
+    #def RG_NAME_MAX 256;
+    #def RG_MAX_CONFIG_TOKENS 512;
+
+    struct Options
+    {
+        byte*[RG_MAX_PATTERNS] patterns;
+        int n_patterns;
+        byte*[RG_MAX_PATTERNS] pattern_files;
+        int n_pattern_files;
+        byte*[RG_MAX_POSITIONALS] positionals;
+        int n_positionals;
+        byte*[RG_MAX_PATHS] paths;
+        int n_paths;
+        byte*[RG_MAX_GLOBS] globs;
+        int n_globs;
+        byte*[RG_MAX_GLOBS] iglobs;
+        int n_iglobs;
+        byte*[RG_MAX_IGNORE_FILES] ignore_files;
+        int n_ignore_files;
+        byte*[RG_MAX_TYPE_ARGS] types;
+        int n_types;
+        byte*[RG_MAX_TYPE_ARGS] types_not;
+        int n_types_not;
+        byte*[RG_MAX_TYPE_ARGS] type_adds;
+        int n_type_adds;
+        byte*[RG_MAX_TYPE_ARGS] type_clears;
+        int n_type_clears;
+        byte*[RG_MAX_COLORS] colors;
+        int n_colors;
+        byte*[RG_MAX_GLOBS] pre_globs;
+        int n_pre_globs;
+        int after_context;
+        int before_context;
+        int case_mode;
+        int context;
+        int max_columns;
+        int max_count;
+        int max_depth;
+        int threads;
+        int unrestricted;
+        i64 max_filesize;
+        bool auto_hybrid_regex;
+        bool binary;
+        bool block_buffered;
+        bool byte_offset;
+        bool column;
+        bool count;
+        bool count_matches;
+        bool crlf;
+        bool debug;
+        bool files_mode;
+        bool files_with_matches;
+        bool files_without_match;
+        bool fixed_strings;
+        bool follow;
+        bool glob_case_insensitive;
+        bool heading;
+        bool help_requested;
+        bool hidden;
+        bool ignore;
+        bool ignore_dot;
+        bool ignore_exclude;
+        bool ignore_file_case_insensitive;
+        bool ignore_files_enabled;
+        bool ignore_global;
+        bool ignore_messages;
+        bool ignore_parent;
+        bool ignore_vcs;
+        bool include_zero;
+        bool invert_match;
+        bool json;
+        bool line_buffered;
+        bool line_number;
+        bool line_regexp;
+        bool max_columns_preview;
+        bool messages;
+        bool mmap;
+        bool multiline;
+        bool multiline_dotall;
+        bool no_config;
+        bool null;
+        bool null_data;
+        bool one_file_system;
+        bool only_matching;
+        bool passthru;
+        bool pcre2;
+        bool pcre2_unicode;
+        bool pcre2_version;
+        bool pretty;
+        bool quiet;
+        bool require_git;
+        bool search_zip;
+        bool sort_files;
+        bool stats;
+        bool stop_on_nonmatch;
+        bool text;
+        bool trace;
+        bool trim;
+        bool type_list;
+        bool unicode;
+        bool version_requested;
+        bool vimgrep;
+        bool with_filename;
+        bool word_regexp;
+        byte* color;
+        byte* config_buf;
+        byte* context_separator;
+        byte* dfa_size_limit;
+        byte* encoding;
+        byte* engine;
+        byte* field_context_separator;
+        byte* field_match_separator;
+        byte* generate;
+        byte* hostname_bin;
+        byte* hyperlink_format;
+        byte* path_separator;
+        byte* pre;
+        byte* regex_size_limit;
+        byte* replace;
+        byte* sort;
+        byte* sortr;
+    };
+
+    def c_len(byte* s) -> int
+    {
+        int n;
+        while (s[n] !== (byte)0) { n++; };
+        return n;
+    };
+
+    def c_eq(byte* a, byte* b) -> bool
+    {
+        int i;
+        while (a[i] !== (byte)0 & a[i] == b[i]) { i++; };
+        return a[i] == b[i];
+    };
+
+    def c_starts(byte* s, byte* prefix) -> bool
+    {
+        int i;
+        while (prefix[i] !== (byte)0)
+        {
+            if (s[i] !== prefix[i]) { return false; };
+            i++;
+        };
+        return true;
+    };
+
+    def c_copy(byte* dst, int cap, byte* src) -> int
+    {
+        int i;
+        if (cap <= 0) { return 0; };
+        while (src[i] !== (byte)0 & i < cap - 1)
+        {
+            dst[i] = src[i];
+            i++;
+        };
+        dst[i] = (byte)0;
+        return i;
+    };
+
+    def c_cat(byte* dst, int cap, byte* src) -> void
+    {
+        int n = c_len(dst);
+        int i;
+        while (src[i] !== (byte)0 & (n + i) < cap - 1)
+        {
+            dst[n + i] = src[i];
+            i++;
+        };
+        dst[n + i] = (byte)0;
+    };
+
+    def set_err(byte* err, int cap, byte* msg) -> void
+    {
+        c_copy(err, cap, msg);
+    };
+
+    def set_err_flag(byte* err, int cap, byte* name) -> void
+    {
+        byte[RG_NAME_MAX] msg;
+        c_copy(@msg[0], RG_NAME_MAX, "unrecognized flag --");
+        c_cat(@msg[0], RG_NAME_MAX, name);
+        c_copy(err, cap, @msg[0]);
+    };
+
+    def set_err_char(byte* err, int cap, byte c) -> void
+    {
+        byte[RG_NAME_MAX] msg;
+        c_copy(@msg[0], RG_NAME_MAX, "unrecognized flag -");
+        msg[c_len(@msg[0])] = c;
+        msg[c_len(@msg[0]) + 1] = (byte)0;
+        c_copy(err, cap, @msg[0]);
+    };
+
+    def parse_int(byte* s, int* out) -> bool
+    {
+        int i = 0;
+        int v = 0;
+        bool neg = false;
+        if (s[0] == (byte)0) { return false; };
+        if (s[0] == (byte)'-')
+        {
+            neg = true;
+            i = 1;
+            if (s[i] == (byte)0) { return false; };
+        };
+        while (s[i] !== (byte)0)
+        {
+            if (s[i] < (byte)'0' | s[i] > (byte)'9') { return false; };
+            v = v * 10 + (int)(s[i] - (byte)'0');
+            i++;
+        };
+        if (neg) { *out = -v; } else { *out = v; };
+        return true;
+    };
+
+    def parse_size(byte* s, i64* out) -> bool
+    {
+        int i = 0;
+        i64 v = 0;
+        i64 mult = 1;
+        if (s[0] == (byte)0) { return false; };
+        while (s[i] >= (byte)'0' & s[i] <= (byte)'9')
+        {
+            v = v * 10 + (i64)(s[i] - (byte)'0');
+            i++;
+        };
+        if (i == 0) { return false; };
+        if (s[i] == (byte)'K' | s[i] == (byte)'k') { mult = 1024; i++; }
+        elif (s[i] == (byte)'M' | s[i] == (byte)'m') { mult = 1024 * 1024; i++; }
+        elif (s[i] == (byte)'G' | s[i] == (byte)'g') { mult = 1024 * 1024 * 1024; i++; };
+        if (s[i] == (byte)'B' | s[i] == (byte)'b') { i++; };
+        if (s[i] !== (byte)0) { return false; };
+        *out = v * mult;
+        return true;
+    };
+
+    def need_val(byte* val, bool has_val, byte** toks, int n, int* ip, byte** out, byte* err, int errcap) -> bool
+    {
+        if (has_val) { *out = val; return true; };
+        if (*ip + 1 >= n)
+        {
+            set_err(err, errcap, "flag requires a value");
+            return false;
+        };
+        *ip = *ip + 1;
+        *out = toks[*ip];
+        return true;
+    };
+
+    def split_long(byte* s, byte* name, int cap, byte** outval, bool* has_val) -> void
+    {
+        int i;
+        while (s[i] !== (byte)0 & s[i] !== (byte)'=' & i < cap - 1)
+        {
+            name[i] = s[i];
+            i++;
+        };
+        name[i] = (byte)0;
+        if (s[i] == (byte)'=')
+        {
+            *outval = s + i + 1;
+            *has_val = true;
+        }
+        else
+        {
+            *outval = (byte*)0;
+            *has_val = false;
+        };
+    };
+
+    def add_pattern(Options* o, byte* v) -> bool
+    {
+        if (o.n_patterns >= RG_MAX_PATTERNS) { return false; };
+        o.patterns[o.n_patterns] = v;
+        o.n_patterns = o.n_patterns + 1;
+        return true;
+    };
+
+    def add_pattern_file(Options* o, byte* v) -> bool
+    {
+        if (o.n_pattern_files >= RG_MAX_PATTERNS) { return false; };
+        o.pattern_files[o.n_pattern_files] = v;
+        o.n_pattern_files = o.n_pattern_files + 1;
+        return true;
+    };
+
+    def add_positional(Options* o, byte* v) -> bool
+    {
+        if (o.n_positionals >= RG_MAX_POSITIONALS) { return false; };
+        o.positionals[o.n_positionals] = v;
+        o.n_positionals = o.n_positionals + 1;
+        return true;
+    };
+
+    def add_path(Options* o, byte* v) -> bool
+    {
+        if (o.n_paths >= RG_MAX_PATHS) { return false; };
+        o.paths[o.n_paths] = v;
+        o.n_paths = o.n_paths + 1;
+        return true;
+    };
+
+    def add_glob(Options* o, byte* v) -> bool
+    {
+        if (o.n_globs >= RG_MAX_GLOBS) { return false; };
+        o.globs[o.n_globs] = v;
+        o.n_globs = o.n_globs + 1;
+        return true;
+    };
+
+    def add_iglob(Options* o, byte* v) -> bool
+    {
+        if (o.n_iglobs >= RG_MAX_GLOBS) { return false; };
+        o.iglobs[o.n_iglobs] = v;
+        o.n_iglobs = o.n_iglobs + 1;
+        return true;
+    };
+
+    def add_ignore_file(Options* o, byte* v) -> bool
+    {
+        if (o.n_ignore_files >= RG_MAX_IGNORE_FILES) { return false; };
+        o.ignore_files[o.n_ignore_files] = v;
+        o.n_ignore_files = o.n_ignore_files + 1;
+        return true;
+    };
+
+    def add_type(Options* o, byte* v) -> bool
+    {
+        if (o.n_types >= RG_MAX_TYPE_ARGS) { return false; };
+        o.types[o.n_types] = v;
+        o.n_types = o.n_types + 1;
+        return true;
+    };
+
+    def add_types_not(Options* o, byte* v) -> bool
+    {
+        if (o.n_types_not >= RG_MAX_TYPE_ARGS) { return false; };
+        o.types_not[o.n_types_not] = v;
+        o.n_types_not = o.n_types_not + 1;
+        return true;
+    };
+
+    def add_type_add(Options* o, byte* v) -> bool
+    {
+        if (o.n_type_adds >= RG_MAX_TYPE_ARGS) { return false; };
+        o.type_adds[o.n_type_adds] = v;
+        o.n_type_adds = o.n_type_adds + 1;
+        return true;
+    };
+
+    def add_type_clear(Options* o, byte* v) -> bool
+    {
+        if (o.n_type_clears >= RG_MAX_TYPE_ARGS) { return false; };
+        o.type_clears[o.n_type_clears] = v;
+        o.n_type_clears = o.n_type_clears + 1;
+        return true;
+    };
+
+    def add_color(Options* o, byte* v) -> bool
+    {
+        if (o.n_colors >= RG_MAX_COLORS) { return false; };
+        o.colors[o.n_colors] = v;
+        o.n_colors = o.n_colors + 1;
+        return true;
+    };
+
+    def add_pre_glob(Options* o, byte* v) -> bool
+    {
+        if (o.n_pre_globs >= RG_MAX_GLOBS) { return false; };
+        o.pre_globs[o.n_pre_globs] = v;
+        o.n_pre_globs = o.n_pre_globs + 1;
+        return true;
+    };
+
+    def options_init(Options* o) -> void
+    {
+        o.n_patterns = 0;
+        o.n_pattern_files = 0;
+        o.n_positionals = 0;
+        o.n_paths = 0;
+        o.n_globs = 0;
+        o.n_iglobs = 0;
+        o.n_ignore_files = 0;
+        o.n_types = 0;
+        o.n_types_not = 0;
+        o.n_type_adds = 0;
+        o.n_type_clears = 0;
+        o.n_colors = 0;
+        o.n_pre_globs = 0;
+        o.after_context = 0;
+        o.before_context = 0;
+        o.case_mode = 0;
+        o.context = 0;
+        o.max_columns = -1;
+        o.max_count = -1;
+        o.max_depth = -1;
+        o.threads = 0;
+        o.unrestricted = 0;
+        o.max_filesize = (i64)-1;
+        o.auto_hybrid_regex = false;
+        o.binary = false;
+        o.block_buffered = false;
+        o.byte_offset = false;
+        o.column = false;
+        o.count = false;
+        o.count_matches = false;
+        o.crlf = false;
+        o.debug = false;
+        o.files_mode = false;
+        o.files_with_matches = false;
+        o.files_without_match = false;
+        o.fixed_strings = false;
+        o.follow = false;
+        o.glob_case_insensitive = false;
+        o.heading = false;
+        o.help_requested = false;
+        o.hidden = false;
+        o.ignore = true;
+        o.ignore_dot = true;
+        o.ignore_exclude = true;
+        o.ignore_file_case_insensitive = false;
+        o.ignore_files_enabled = true;
+        o.ignore_global = true;
+        o.ignore_messages = true;
+        o.ignore_parent = true;
+        o.ignore_vcs = true;
+        o.include_zero = false;
+        o.invert_match = false;
+        o.json = false;
+        o.line_buffered = false;
+        o.line_number = false;
+        o.line_regexp = false;
+        o.max_columns_preview = false;
+        o.messages = true;
+        o.mmap = false;
+        o.multiline = false;
+        o.multiline_dotall = false;
+        o.no_config = false;
+        o.null = false;
+        o.null_data = false;
+        o.one_file_system = false;
+        o.only_matching = false;
+        o.passthru = false;
+        o.pcre2 = false;
+        o.pcre2_unicode = true;
+        o.pcre2_version = false;
+        o.pretty = false;
+        o.quiet = false;
+        o.require_git = true;
+        o.search_zip = false;
+        o.sort_files = false;
+        o.stats = false;
+        o.stop_on_nonmatch = false;
+        o.text = false;
+        o.trace = false;
+        o.trim = false;
+        o.type_list = false;
+        o.unicode = true;
+        o.version_requested = false;
+        o.vimgrep = false;
+        o.with_filename = false;
+        o.word_regexp = false;
+        o.color = "auto\0";
+        o.config_buf = (byte*)0;
+        o.context_separator = "--\0";
+        o.dfa_size_limit = (byte*)0;
+        o.encoding = (byte*)0;
+        o.engine = (byte*)0;
+        o.field_context_separator = "-\0";
+        o.field_match_separator = ":\0";
+        o.generate = (byte*)0;
+        o.hostname_bin = (byte*)0;
+        o.hyperlink_format = (byte*)0;
+        o.path_separator = "/\0";
+        o.pre = (byte*)0;
+        o.regex_size_limit = (byte*)0;
+        o.replace = (byte*)0;
+        o.sort = (byte*)0;
+        o.sortr = (byte*)0;
+        o.config_buf = (byte*)0;
+    };
+
+    def apply_long(Options* o, byte* name, byte* val, bool has_val, byte** toks, int n, int* ip, byte* err, int errcap) -> bool
+    {
+        byte* v;
+        int iv;
+        i64 sv;
+        if (c_eq(name, "regexp\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_pattern(o, v)) { set_err(err, errcap, "too many patterns"); return false; };
+            return true;
+        };
+        if (c_eq(name, "file\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_pattern_file(o, v)) { set_err(err, errcap, "too many pattern files"); return false; };
+            return true;
+        };
+        if (c_eq(name, "pre\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.pre = v; return true;
+        };
+        if (c_eq(name, "pre-glob\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_pre_glob(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "search-zip\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.search_zip = true; return true;
+        };
+        if (c_eq(name, "case-sensitive\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.case_mode = 1; return true;
+        };
+        if (c_eq(name, "crlf\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.crlf = true; return true;
+        };
+        if (c_eq(name, "dfa-size-limit\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.dfa_size_limit = v; return true;
+        };
+        if (c_eq(name, "encoding\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.encoding = v; return true;
+        };
+        if (c_eq(name, "engine\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.engine = v; return true;
+        };
+        if (c_eq(name, "fixed-strings\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.fixed_strings = true; return true;
+        };
+        if (c_eq(name, "ignore-case\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.case_mode = 2; return true;
+        };
+        if (c_eq(name, "invert-match\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.invert_match = true; return true;
+        };
+        if (c_eq(name, "line-regexp\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.line_regexp = true; return true;
+        };
+        if (c_eq(name, "max-count\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            o.max_count = iv; return true;
+        };
+        if (c_eq(name, "mmap\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.mmap = true; return true;
+        };
+        if (c_eq(name, "multiline\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.multiline = true; return true;
+        };
+        if (c_eq(name, "multiline-dotall\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.multiline_dotall = true; return true;
+        };
+        if (c_eq(name, "unicode\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.unicode = true; return true;
+        };
+        if (c_eq(name, "null-data\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.null_data = true; return true;
+        };
+        if (c_eq(name, "pcre2\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.pcre2 = true; return true;
+        };
+        if (c_eq(name, "regex-size-limit\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.regex_size_limit = v; return true;
+        };
+        if (c_eq(name, "smart-case\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.case_mode = 3; return true;
+        };
+        if (c_eq(name, "stop-on-nonmatch\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.stop_on_nonmatch = true; return true;
+        };
+        if (c_eq(name, "text\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.text = true; return true;
+        };
+        if (c_eq(name, "threads\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            o.threads = iv; return true;
+        };
+        if (c_eq(name, "word-regexp\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.word_regexp = true; return true;
+        };
+        if (c_eq(name, "auto-hybrid-regex\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.auto_hybrid_regex = true; return true;
+        };
+        if (c_eq(name, "pcre2-unicode\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.pcre2_unicode = true; return true;
+        };
+        if (c_eq(name, "binary\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.binary = true; return true;
+        };
+        if (c_eq(name, "follow\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.follow = true; return true;
+        };
+        if (c_eq(name, "glob\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_glob(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "glob-case-insensitive\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.glob_case_insensitive = true; return true;
+        };
+        if (c_eq(name, "hidden\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.hidden = true; return true;
+        };
+        if (c_eq(name, "iglob\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_iglob(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "ignore\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore = true; return true;
+        };
+        if (c_eq(name, "ignore-file\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_ignore_file(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "ignore-file-case-insensitive\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore_file_case_insensitive = true; return true;
+        };
+        if (c_eq(name, "max-depth\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            o.max_depth = iv; return true;
+        };
+        if (c_eq(name, "max-filesize\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_size(v, @sv)) { set_err(err, errcap, "invalid size"); return false; };
+            o.max_filesize = sv; return true;
+        };
+        if (c_eq(name, "ignore-dot\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore_dot = true; return true;
+        };
+        if (c_eq(name, "ignore-exclude\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore_exclude = true; return true;
+        };
+        if (c_eq(name, "ignore-files\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore_files_enabled = true; return true;
+        };
+        if (c_eq(name, "ignore-global\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore_global = true; return true;
+        };
+        if (c_eq(name, "ignore-parent\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore_parent = true; return true;
+        };
+        if (c_eq(name, "ignore-vcs\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore_vcs = true; return true;
+        };
+        if (c_eq(name, "require-git\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.require_git = true; return true;
+        };
+        if (c_eq(name, "one-file-system\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.one_file_system = true; return true;
+        };
+        if (c_eq(name, "type\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_type(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "type-not\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_types_not(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "type-add\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_type_add(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "type-clear\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_type_clear(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "unrestricted\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.unrestricted = o.unrestricted + 1; return true;
+        };
+        if (c_eq(name, "after-context\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            o.after_context = iv; return true;
+        };
+        if (c_eq(name, "before-context\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            o.before_context = iv; return true;
+        };
+        if (c_eq(name, "block-buffered\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.block_buffered = true; return true;
+        };
+        if (c_eq(name, "byte-offset\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.byte_offset = true; return true;
+        };
+        if (c_eq(name, "color\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.color = v; return true;
+        };
+        if (c_eq(name, "colors\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!add_color(o, v)) { set_err(err, errcap, "too many values"); return false; };
+            return true;
+        };
+        if (c_eq(name, "column\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.column = true; return true;
+        };
+        if (c_eq(name, "context\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            o.context = iv; return true;
+        };
+        if (c_eq(name, "context-separator\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.context_separator = v; return true;
+        };
+        if (c_eq(name, "field-context-separator\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.field_context_separator = v; return true;
+        };
+        if (c_eq(name, "field-match-separator\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.field_match_separator = v; return true;
+        };
+        if (c_eq(name, "heading\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.heading = true; return true;
+        };
+        if (c_eq(name, "help\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.help_requested = true; return true;
+        };
+        if (c_eq(name, "hostname-bin\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.hostname_bin = v; return true;
+        };
+        if (c_eq(name, "hyperlink-format\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.hyperlink_format = v; return true;
+        };
+        if (c_eq(name, "include-zero\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.include_zero = true; return true;
+        };
+        if (c_eq(name, "line-buffered\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.line_buffered = true; return true;
+        };
+        if (c_eq(name, "line-number\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.line_number = true; return true;
+        };
+        if (c_eq(name, "max-columns\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            o.max_columns = iv; return true;
+        };
+        if (c_eq(name, "max-columns-preview\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.max_columns_preview = true; return true;
+        };
+        if (c_eq(name, "null\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.null = true; return true;
+        };
+        if (c_eq(name, "only-matching\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.only_matching = true; return true;
+        };
+        if (c_eq(name, "path-separator\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.path_separator = v; return true;
+        };
+        if (c_eq(name, "passthru\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.passthru = true; return true;
+        };
+        if (c_eq(name, "passthrough\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.passthru = true; return true;
+        };
+        if (c_eq(name, "pretty\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.pretty = true; return true;
+        };
+        if (c_eq(name, "quiet\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.quiet = true; return true;
+        };
+        if (c_eq(name, "replace\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.replace = v; return true;
+        };
+        if (c_eq(name, "sort\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.sort = v; return true;
+        };
+        if (c_eq(name, "sortr\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.sortr = v; return true;
+        };
+        if (c_eq(name, "trim\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.trim = true; return true;
+        };
+        if (c_eq(name, "vimgrep\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.vimgrep = true; return true;
+        };
+        if (c_eq(name, "with-filename\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.with_filename = true; return true;
+        };
+        if (c_eq(name, "sort-files\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.sort_files = true; return true;
+        };
+        if (c_eq(name, "count\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.count = true; return true;
+        };
+        if (c_eq(name, "count-matches\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.count_matches = true; return true;
+        };
+        if (c_eq(name, "files-with-matches\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.files_with_matches = true; return true;
+        };
+        if (c_eq(name, "files-without-match\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.files_without_match = true; return true;
+        };
+        if (c_eq(name, "json\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.json = true; return true;
+        };
+        if (c_eq(name, "debug\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.debug = true; return true;
+        };
+        if (c_eq(name, "ignore-messages\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.ignore_messages = true; return true;
+        };
+        if (c_eq(name, "messages\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.messages = true; return true;
+        };
+        if (c_eq(name, "stats\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.stats = true; return true;
+        };
+        if (c_eq(name, "trace\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.trace = true; return true;
+        };
+        if (c_eq(name, "files\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.files_mode = true; return true;
+        };
+        if (c_eq(name, "generate\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            o.generate = v; return true;
+        };
+        if (c_eq(name, "no-config\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.no_config = true; return true;
+        };
+        if (c_eq(name, "pcre2-version\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.pcre2_version = true; return true;
+        };
+        if (c_eq(name, "type-list\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.type_list = true; return true;
+        };
+        if (c_eq(name, "version\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.version_requested = true; return true;
+        };
+        if (c_eq(name, "no-encoding\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.encoding = (byte*)0; return true;
+        };
+        if (c_eq(name, "no-pre\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.pre = (byte*)0; return true;
+        };
+        if (c_eq(name, "no-filename\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.with_filename = false; return true;
+        };
+        if (c_eq(name, "no-line-number\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.line_number = false; return true;
+        };
+        if (c_eq(name, "no-context-separator\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.context_separator = "--\0"; return true;
+        };
+        if (c_eq(name, "maxdepth\0"))
+        {
+            if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            o.max_depth = iv; return true;
+        };
+        if (c_eq(name, "print0\0"))
+        {
+            if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+            o.null = true; return true;
+        };
+        if (c_starts(name, "no-\0"))
+        {
+            byte* pos = name + 3;
+            if (c_eq(pos, "search-zip\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.search_zip = false; return true;
+            };
+            if (c_eq(pos, "case-sensitive\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.case_mode = 0; return true;
+            };
+            if (c_eq(pos, "crlf\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.crlf = false; return true;
+            };
+            if (c_eq(pos, "fixed-strings\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.fixed_strings = false; return true;
+            };
+            if (c_eq(pos, "ignore-case\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.case_mode = 0; return true;
+            };
+            if (c_eq(pos, "invert-match\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.invert_match = false; return true;
+            };
+            if (c_eq(pos, "line-regexp\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.line_regexp = false; return true;
+            };
+            if (c_eq(pos, "mmap\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.mmap = false; return true;
+            };
+            if (c_eq(pos, "multiline\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.multiline = false; return true;
+            };
+            if (c_eq(pos, "multiline-dotall\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.multiline_dotall = false; return true;
+            };
+            if (c_eq(pos, "unicode\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.unicode = false; return true;
+            };
+            if (c_eq(pos, "null-data\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.null_data = false; return true;
+            };
+            if (c_eq(pos, "pcre2\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.pcre2 = false; return true;
+            };
+            if (c_eq(pos, "smart-case\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.case_mode = 0; return true;
+            };
+            if (c_eq(pos, "stop-on-nonmatch\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.stop_on_nonmatch = false; return true;
+            };
+            if (c_eq(pos, "text\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.text = false; return true;
+            };
+            if (c_eq(pos, "word-regexp\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.word_regexp = false; return true;
+            };
+            if (c_eq(pos, "auto-hybrid-regex\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.auto_hybrid_regex = false; return true;
+            };
+            if (c_eq(pos, "pcre2-unicode\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.pcre2_unicode = false; return true;
+            };
+            if (c_eq(pos, "binary\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.binary = false; return true;
+            };
+            if (c_eq(pos, "follow\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.follow = false; return true;
+            };
+            if (c_eq(pos, "glob-case-insensitive\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.glob_case_insensitive = false; return true;
+            };
+            if (c_eq(pos, "hidden\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.hidden = false; return true;
+            };
+            if (c_eq(pos, "ignore\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore = false; return true;
+            };
+            if (c_eq(pos, "ignore-file-case-insensitive\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore_file_case_insensitive = false; return true;
+            };
+            if (c_eq(pos, "ignore-dot\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore_dot = false; return true;
+            };
+            if (c_eq(pos, "ignore-exclude\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore_exclude = false; return true;
+            };
+            if (c_eq(pos, "ignore-files\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore_files_enabled = false; return true;
+            };
+            if (c_eq(pos, "ignore-global\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore_global = false; return true;
+            };
+            if (c_eq(pos, "ignore-parent\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore_parent = false; return true;
+            };
+            if (c_eq(pos, "ignore-vcs\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore_vcs = false; return true;
+            };
+            if (c_eq(pos, "require-git\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.require_git = false; return true;
+            };
+            if (c_eq(pos, "one-file-system\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.one_file_system = false; return true;
+            };
+            if (c_eq(pos, "block-buffered\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.block_buffered = false; return true;
+            };
+            if (c_eq(pos, "byte-offset\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.byte_offset = false; return true;
+            };
+            if (c_eq(pos, "column\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.column = false; return true;
+            };
+            if (c_eq(pos, "heading\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.heading = false; return true;
+            };
+            if (c_eq(pos, "help\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.help_requested = false; return true;
+            };
+            if (c_eq(pos, "include-zero\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.include_zero = false; return true;
+            };
+            if (c_eq(pos, "line-buffered\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.line_buffered = false; return true;
+            };
+            if (c_eq(pos, "line-number\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.line_number = false; return true;
+            };
+            if (c_eq(pos, "max-columns-preview\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.max_columns_preview = false; return true;
+            };
+            if (c_eq(pos, "null\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.null = false; return true;
+            };
+            if (c_eq(pos, "only-matching\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.only_matching = false; return true;
+            };
+            if (c_eq(pos, "passthru\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.passthru = false; return true;
+            };
+            if (c_eq(pos, "pretty\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.pretty = false; return true;
+            };
+            if (c_eq(pos, "quiet\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.quiet = false; return true;
+            };
+            if (c_eq(pos, "trim\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.trim = false; return true;
+            };
+            if (c_eq(pos, "vimgrep\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.vimgrep = false; return true;
+            };
+            if (c_eq(pos, "with-filename\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.with_filename = false; return true;
+            };
+            if (c_eq(pos, "sort-files\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.sort_files = false; return true;
+            };
+            if (c_eq(pos, "count\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.count = false; return true;
+            };
+            if (c_eq(pos, "count-matches\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.count_matches = false; return true;
+            };
+            if (c_eq(pos, "files-with-matches\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.files_with_matches = false; return true;
+            };
+            if (c_eq(pos, "files-without-match\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.files_without_match = false; return true;
+            };
+            if (c_eq(pos, "json\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.json = false; return true;
+            };
+            if (c_eq(pos, "debug\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.debug = false; return true;
+            };
+            if (c_eq(pos, "ignore-messages\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.ignore_messages = false; return true;
+            };
+            if (c_eq(pos, "messages\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.messages = false; return true;
+            };
+            if (c_eq(pos, "stats\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.stats = false; return true;
+            };
+            if (c_eq(pos, "trace\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.trace = false; return true;
+            };
+            if (c_eq(pos, "files\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.files_mode = false; return true;
+            };
+            if (c_eq(pos, "pcre2-version\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.pcre2_version = false; return true;
+            };
+            if (c_eq(pos, "type-list\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.type_list = false; return true;
+            };
+            if (c_eq(pos, "version\0"))
+            {
+                if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
+                o.version_requested = false; return true;
+            };
+            set_err_flag(err, errcap, name);
+            return false;
+        };
+        set_err_flag(err, errcap, name);
+        return false;
+    };
+
+    def apply_short(Options* o, byte* chars, byte** toks, int n, int* ip, byte* err, int errcap) -> bool
+    {
+        int j = 0;
+        byte* v;
+        int iv;
+        i64 sv;
+        while (chars[j] !== (byte)0)
+        {
+            byte c = chars[j];
+            if (c == (byte)'e')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!add_pattern(o, v)) { set_err(err, errcap, "too many patterns"); return false; };
+                return true;
+            };
+            if (c == (byte)'f')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!add_pattern_file(o, v)) { set_err(err, errcap, "too many pattern files"); return false; };
+                return true;
+            };
+            if (c == (byte)'z')
+            {
+                o.search_zip = true; j++; continue;
+            };
+            if (c == (byte)'s')
+            {
+                o.case_mode = 1; j++; continue;
+            };
+            if (c == (byte)'E')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                o.encoding = v; return true;
+            };
+            if (c == (byte)'F')
+            {
+                o.fixed_strings = true; j++; continue;
+            };
+            if (c == (byte)'i')
+            {
+                o.case_mode = 2; j++; continue;
+            };
+            if (c == (byte)'v')
+            {
+                o.invert_match = true; j++; continue;
+            };
+            if (c == (byte)'x')
+            {
+                o.line_regexp = true; j++; continue;
+            };
+            if (c == (byte)'m')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                o.max_count = iv; return true;
+            };
+            if (c == (byte)'U')
+            {
+                o.multiline = true; j++; continue;
+            };
+            if (c == (byte)'P')
+            {
+                o.pcre2 = true; j++; continue;
+            };
+            if (c == (byte)'S')
+            {
+                o.case_mode = 3; j++; continue;
+            };
+            if (c == (byte)'a')
+            {
+                o.text = true; j++; continue;
+            };
+            if (c == (byte)'j')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                o.threads = iv; return true;
+            };
+            if (c == (byte)'w')
+            {
+                o.word_regexp = true; j++; continue;
+            };
+            if (c == (byte)'L')
+            {
+                o.follow = true; j++; continue;
+            };
+            if (c == (byte)'g')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!add_glob(o, v)) { set_err(err, errcap, "too many values"); return false; };
+                return true;
+            };
+            if (c == (byte)'.')
+            {
+                o.hidden = true; j++; continue;
+            };
+            if (c == (byte)'d')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                o.max_depth = iv; return true;
+            };
+            if (c == (byte)'t')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!add_type(o, v)) { set_err(err, errcap, "too many values"); return false; };
+                return true;
+            };
+            if (c == (byte)'T')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!add_types_not(o, v)) { set_err(err, errcap, "too many values"); return false; };
+                return true;
+            };
+            if (c == (byte)'u')
+            {
+                o.unrestricted = o.unrestricted + 1; j++; continue;
+            };
+            if (c == (byte)'A')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                o.after_context = iv; return true;
+            };
+            if (c == (byte)'B')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                o.before_context = iv; return true;
+            };
+            if (c == (byte)'b')
+            {
+                o.byte_offset = true; j++; continue;
+            };
+            if (c == (byte)'C')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                o.context = iv; return true;
+            };
+            if (c == (byte)'h')
+            {
+                o.help_requested = true; j++; continue;
+            };
+            if (c == (byte)'n')
+            {
+                o.line_number = true; j++; continue;
+            };
+            if (c == (byte)'M')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                o.max_columns = iv; return true;
+            };
+            if (c == (byte)'0')
+            {
+                o.null = true; j++; continue;
+            };
+            if (c == (byte)'o')
+            {
+                o.only_matching = true; j++; continue;
+            };
+            if (c == (byte)'p')
+            {
+                o.pretty = true; j++; continue;
+            };
+            if (c == (byte)'q')
+            {
+                o.quiet = true; j++; continue;
+            };
+            if (c == (byte)'r')
+            {
+                if (chars[j + 1] !== (byte)0) { v = chars + j + 1; }
+                else
+                {
+                    if (*ip + 1 >= n) { set_err(err, errcap, "flag requires a value"); return false; };
+                    *ip = *ip + 1;
+                    v = toks[*ip];
+                };
+                o.replace = v; return true;
+            };
+            if (c == (byte)'H')
+            {
+                o.with_filename = true; j++; continue;
+            };
+            if (c == (byte)'c')
+            {
+                o.count = true; j++; continue;
+            };
+            if (c == (byte)'l')
+            {
+                o.files_with_matches = true; j++; continue;
+            };
+            if (c == (byte)'V')
+            {
+                o.version_requested = true; j++; continue;
+            };
+            if (c == (byte)'I')
+            {
+                o.with_filename = false; j++; continue;
+            };
+            if (c == (byte)'N')
+            {
+                o.line_number = false; j++; continue;
+            };
+            set_err_char(err, errcap, c);
+            return false;
+        };
+        return true;
+    };
+
+    def parse_array(Options* o, byte** toks, int n, byte* err, int errcap) -> bool
+    {
+        bool only_pos = false;
+        int i = 0;
+        while (i < n)
+        {
+            byte* t = toks[i];
+            if (!only_pos & t[0] == (byte)'-' & t[1] == (byte)0)
+            {
+                only_pos = true;
+                i++;
+                continue;
+            };
+            if (!only_pos & t[0] == (byte)'-' & t[1] == (byte)'-' & t[2] == (byte)0)
+            {
+                only_pos = true;
+                i++;
+                continue;
+            };
+            if (!only_pos & t[0] == (byte)'-' & t[1] == (byte)'-')
+            {
+                byte[RG_NAME_MAX] name;
+                byte* val;
+                bool has_val;
+                split_long(t + 2, @name[0], RG_NAME_MAX, @val, @has_val);
+                if (!apply_long(o, @name[0], val, has_val, toks, n, @i, err, errcap)) { return false; };
+                i++;
+                continue;
+            };
+            if (!only_pos & t[0] == (byte)'-' & t[1] !== (byte)0)
+            {
+                if (!apply_short(o, t + 1, toks, n, @i, err, errcap)) { return false; };
+                i++;
+                continue;
+            };
+            if (!add_positional(o, t)) { set_err(err, errcap, "too many positional arguments"); return false; };
+            i++;
+        };
+        return true;
+    };
+
+    def load_config(Options* o, byte* err, int errcap) -> bool
+    {
+        byte* path = env_get("RIPGREP_CONFIG_PATH\0");
+        if (path == (byte*)0) { return true; };
+        if (c_len(path) == 0) { ffree(path); return true; };
+        i64 len;
+        byte* buf = fs_read_all(path, @len);
+        ffree(path);
+        if (buf == (byte*)0) { return true; };
+        o.config_buf = buf;
+        byte*[RG_MAX_CONFIG_TOKENS] toks;
+        int nt = 0;
+        i64 start = 0;
+        i64 i = 0;
+        while (i < len)
+        {
+            if (buf[i] == (byte)'\n')
+            {
+                i64 end = i;
+                if (end > start & buf[end - 1] == (byte)'\r') { end--; };
+                buf[end] = (byte)0;
+                if (end > start & buf[start] !== (byte)'#')
+                {
+                    if (nt >= RG_MAX_CONFIG_TOKENS) { set_err(err, errcap, "too many config arguments"); return false; };
+                    toks[nt] = buf + start;
+                    nt++;
+                };
+                start = i + 1;
+            };
+            i++;
+        };
+        if (start < len)
+        {
+            i64 end = len;
+            if (end > start & buf[end - 1] == (byte)'\r') { end--; };
+            buf[end] = (byte)0;
+            if (end > start & buf[start] !== (byte)'#')
+            {
+                if (nt >= RG_MAX_CONFIG_TOKENS) { set_err(err, errcap, "too many config arguments"); return false; };
+                toks[nt] = buf + start;
+                nt++;
+            };
+        };
+        if (nt > 0)
+        {
+            return parse_array(o, @toks[0], nt, err, errcap);
+        };
+        return true;
+    };
+
+    def load_pattern_file(Options* o, byte* path, byte* err, int errcap) -> bool
+    {
+        i64 len;
+        byte* buf = fs_read_all(path, @len);
+        if (buf == (byte*)0)
+        {
+            set_err(err, errcap, "could not read pattern file");
+            return false;
+        };
+        i64 start = 0;
+        i64 i = 0;
+        while (i < len)
+        {
+            if (buf[i] == (byte)'\n')
+            {
+                i64 end = i;
+                if (end > start & buf[end - 1] == (byte)'\r') { end--; };
+                buf[end] = (byte)0;
+                if (!add_pattern(o, buf + start)) { set_err(err, errcap, "too many patterns"); return false; };
+                start = i + 1;
+            };
+            i++;
+        };
+        if (start < len)
+        {
+            i64 end = len;
+            if (end > start & buf[end - 1] == (byte)'\r') { end--; };
+            buf[end] = (byte)0;
+            if (!add_pattern(o, buf + start)) { set_err(err, errcap, "too many patterns"); return false; };
+        };
+        return true;
+    };
+
+    def argv_has_no_config(int argc, byte** argv) -> bool
+    {
+        int i;
+        for (i = 1; i < argc; i++)
+        {
+            if (c_eq(argv[i], "--no-config\0")) { return true; };
+        };
+        return false;
+    };
+
+    def parse_cli(Options* o, int argc, byte** argv, byte* err, int errcap) -> bool
+    {
+        options_init(o);
+        if (!argv_has_no_config(argc, argv))
+        {
+            if (!load_config(o, err, errcap)) { return false; };
+        };
+        if (argc > 1)
+        {
+            if (!parse_array(o, argv + 1, argc - 1, err, errcap)) { return false; };
+        };
+        int k;
+        for (k = 0; k < o.n_pattern_files; k++)
+        {
+            if (!load_pattern_file(o, o.pattern_files[k], err, errcap)) { return false; };
+        };
+        bool action = o.help_requested | o.version_requested | o.type_list | o.pcre2_version |
+                      (o.generate !== (byte*)0) | o.files_mode;
+        bool have_pat = o.n_patterns > 0;
+        if (!action)
+        {
+            if (!have_pat)
+            {
+                if (o.n_positionals == 0)
+                {
+                    set_err(err, errcap, "requires at least one pattern");
+                    return false;
+                };
+                if (!add_pattern(o, o.positionals[0])) { set_err(err, errcap, "too many patterns"); return false; };
+                int p;
+                for (p = 1; p < o.n_positionals; p++)
+                {
+                    if (!add_path(o, o.positionals[p])) { set_err(err, errcap, "too many paths"); return false; };
+                };
+            }
+            else
+            {
+                int p;
+                for (p = 0; p < o.n_positionals; p++)
+                {
+                    if (!add_path(o, o.positionals[p])) { set_err(err, errcap, "too many paths"); return false; };
+                };
+            };
+            if (o.n_paths == 0)
+            {
+                if (!add_path(o, ".\0")) { set_err(err, errcap, "too many paths"); return false; };
+            };
+        }
+        else
+        {
+            int p;
+            for (p = 0; p < o.n_positionals; p++)
+            {
+                if (!add_path(o, o.positionals[p])) { set_err(err, errcap, "too many paths"); return false; };
+            };
+            if (o.files_mode & o.n_paths == 0)
+            {
+                if (!add_path(o, ".\0")) { set_err(err, errcap, "too many paths"); return false; };
+            };
+        };
+        return true;
+    };
+
+    def print_version() -> void
+    {
+        println("ideka-rg 0.0.1 (ripgrep 14.1.0 compatible)");
+    };
+
+    def print_error(byte* msg) -> void
+    {
+        write(2, "rg: ", (size_t)4);
+        write(2, msg, (size_t)c_len(msg));
+        write(2, "\n", (size_t)1);
+    };
+
+    def print_type_list() -> void
+    {
+        println("ideka-rg: built-in type list is populated in step 04");
+    };
+
+    def print_help() -> void
+    {
+        println("USAGE: rg [OPTIONS] PATTERN [PATH ...]");
+        println("");
+        println("OPTIONS:");
+        println("    -e PATTERN, --regexp=PATTERN");
+        println("    -f PATTERNFILE, --file=PATTERNFILE");
+        println("    --pre=COMMAND");
+        println("    --pre-glob=GLOB");
+        println("    -z, --search-zip");
+        println("    -s, --case-sensitive");
+        println("    --crlf");
+        println("    --dfa-size-limit=NUM+SUFFIX?");
+        println("    -E ENCODING, --encoding=ENCODING");
+        println("    --engine=ENGINE");
+        println("    -F, --fixed-strings");
+        println("    -i, --ignore-case");
+        println("    -v, --invert-match");
+        println("    -x, --line-regexp");
+        println("    -m NUM, --max-count=NUM");
+        println("    --mmap");
+        println("    -U, --multiline");
+        println("    --multiline-dotall");
+        println("    --no-unicode");
+        println("    --null-data");
+        println("    -P, --pcre2");
+        println("    --regex-size-limit=NUM+SUFFIX?");
+        println("    -S, --smart-case");
+        println("    --stop-on-nonmatch");
+        println("    -a, --text");
+        println("    -j NUM, --threads=NUM");
+        println("    -w, --word-regexp");
+        println("    --auto-hybrid-regex");
+        println("    --no-pcre2-unicode");
+        println("    --binary");
+        println("    -L, --follow");
+        println("    -g GLOB, --glob=GLOB");
+        println("    --glob-case-insensitive");
+        println("    -., --hidden");
+        println("    --iglob=GLOB");
+        println("    --ignore-file=PATH");
+        println("    --ignore-file-case-insensitive");
+        println("    -d NUM, --max-depth=NUM");
+        println("    --max-filesize=NUM+SUFFIX?");
+        println("    --no-ignore");
+        println("    --no-ignore-dot");
+        println("    --no-ignore-exclude");
+        println("    --no-ignore-files");
+        println("    --no-ignore-global");
+        println("    --no-ignore-parent");
+        println("    --no-ignore-vcs");
+        println("    --no-require-git");
+        println("    --one-file-system");
+        println("    -t TYPE, --type=TYPE");
+        println("    -T TYPE, --type-not=TYPE");
+        println("    --type-add=TYPESPEC");
+        println("    --type-clear=TYPE");
+        println("    -u, --unrestricted");
+        println("    -A NUM, --after-context=NUM");
+        println("    -B NUM, --before-context=NUM");
+        println("    --block-buffered");
+        println("    -b, --byte-offset");
+        println("    --color=WHEN");
+        println("    --colors=COLOR_SPEC");
+        println("    --column");
+        println("    -C NUM, --context=NUM");
+        println("    --context-separator=SEPARATOR");
+        println("    --field-context-separator=SEPARATOR");
+        println("    --field-match-separator=SEPARATOR");
+        println("    --heading");
+        println("    -h, --help");
+        println("    --hostname-bin=COMMAND");
+        println("    --hyperlink-format=FORMAT");
+        println("    --include-zero");
+        println("    --line-buffered");
+        println("    -n, --line-number");
+        println("    -N, --no-line-number");
+        println("    -M NUM, --max-columns=NUM");
+        println("    --max-columns-preview");
+        println("    -0, --null");
+        println("    -o, --only-matching");
+        println("    --path-separator=SEPARATOR");
+        println("    --passthru");
+        println("    -p, --pretty");
+        println("    -q, --quiet");
+        println("    -r REPLACEMENT, --replace=REPLACEMENT");
+        println("    --sort=SORTBY");
+        println("    --sortr=SORTBY");
+        println("    --trim");
+        println("    --vimgrep");
+        println("    -H, --with-filename");
+        println("    -I, --no-filename");
+        println("    --sort-files");
+        println("    -c, --count");
+        println("    --count-matches");
+        println("    -l, --files-with-matches");
+        println("    --files-without-match");
+        println("    --json");
+        println("    --debug");
+        println("    --no-ignore-messages");
+        println("    --no-messages");
+        println("    --stats");
+        println("    --trace");
+        println("    --files");
+        println("    --generate=KIND");
+        println("    --no-config");
+        println("    --pcre2-version");
+        println("    --type-list");
+        println("    -V, --version");
+    };
+
+    def print_pcre2_version() -> void
+    {
+        println("ideka-rg: PCRE2 support is implemented in step 08");
+    };
+
+};
+#endif;
