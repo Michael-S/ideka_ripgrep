@@ -42,4 +42,9 @@ bash "$ROOT/tests/integration/test_compress.sh"
 bash "$ROOT/tests/integration/test_replace_json.sh"
 python3 "$ROOT/tests/integration/parallel_diff.py"
 
+echo "== differential manifest (core) =="
+python3 "$ROOT/scripts/differential.py" --suite core
+echo "== differential manifest (compressed) =="
+python3 "$ROOT/scripts/differential.py" --suite compressed
+
 echo "All tests passed."

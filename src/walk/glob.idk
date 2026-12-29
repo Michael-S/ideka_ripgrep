@@ -243,15 +243,17 @@ namespace rgglob
     };
 
     // Matches a glob pattern against a candidate. If the pattern has no '/',
-    // only the basename is considered. A leading '/' makes the pattern
-    // anchored to the candidate root (stripped before matching). A trailing
-    // '/' makes the pattern match directories only.
+    // only the basename is considered. A leading '/' anchors the pattern to
+    // the path relative to the search root (even without another slash, so
+    // "/*.txt" matches only top-level txt files). A trailing '/' makes the
+    // pattern match directories only.
     def glob_matches_entry(byte* pattern, byte* relpath, byte* basename, bool is_dir, bool ci) -> bool
     {
         int plen = g_len(pattern);
         int start = 0;
         int end = plen;
         bool dir_only = false;
+        bool anchored = false;
         byte[4096] patbuf;
         int i;
 
@@ -262,15 +264,15 @@ namespace rgglob
             end = plen - 1;
         };
         if (dir_only & !is_dir) { return false; };
-        // Strip leading '/' (anchored) and leading "./" sequences from candidate.
-        while (start < end & pattern[start] == (byte)'/') { start++; };
+        // Strip leading '/' (anchored) from the pattern.
+        while (start < end & pattern[start] == (byte)'/') { anchored = true; start++; };
         if (start >= end) { return false; };
         // copy remaining pattern
         if (end - start >= 4096) { return false; };
         i = 0;
         while (start + i < end) { patbuf[i] = pattern[start + i]; i++; };
         patbuf[i] = (byte)0;
-        if (glob_has_slash(@patbuf[0]))
+        if (anchored | glob_has_slash(@patbuf[0]))
         {
             return glob_match(@patbuf[0], relpath, ci);
         };

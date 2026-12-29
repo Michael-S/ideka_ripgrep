@@ -94,7 +94,8 @@ Implement a ripgrep-compatible recursive file walker.
     `--iglob` / `--glob-case-insensitive`; Unicode case folding is not
     implemented.
   - `--type-add` treats the text after `name:` as one glob, matching rg
-    (commas are literal); repeated `--type-add` flags accumulate globs.
+    (commas are literal, colons in the glob portion are rejected);
+    repeated `--type-add` flags accumulate globs.
   - `--glob-case-insensitive` applies to `-g` globs; type globs are
     case-sensitive as in rg.
   - Non-UTF8 and newline-containing names are emitted as raw bytes; use `-0`

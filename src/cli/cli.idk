@@ -15,7 +15,10 @@ using rgcodec;
 extern
 {
     def !!
-        write(int, void*, size_t) -> long;
+        write(int, void*, size_t) -> long,
+        stat(byte*, void*) -> int,
+        strerror(int) -> byte*,
+        dlsym(void*, byte*) -> void*;
 };
 
 namespace rgcli
@@ -322,47 +325,209 @@ namespace rgcli
         return false;
     };
 
-    def parse_int(byte* s, int* out) -> bool
+    def c_contains(byte* s, byte* sub) -> bool
     {
-        int i = 0;
-        int v = 0;
-        bool neg = false;
-        if (s[0] == (byte)0) { return false; };
-        if (s[0] == (byte)'-')
+        int i, j;
+        for (i = 0; s[i] !== (byte)0; i++)
         {
-            neg = true;
-            i = 1;
-            if (s[i] == (byte)0) { return false; };
+            j = 0;
+            while (sub[j] !== (byte)0 & s[i + j] == sub[j]) { j++; };
+            if (sub[j] == (byte)0) { return true; };
         };
-        while (s[i] !== (byte)0)
+        return false;
+    };
+
+    def c_is_scheme_char(byte c) -> bool
+    {
+        if (c >= (byte)'0' & c <= (byte)'9') { return true; };
+        if (c >= (byte)'A' & c <= (byte)'Z') { return true; };
+        if (c >= (byte)'a' & c <= (byte)'z') { return true; };
+        return c == (byte)'+' | c == (byte)'-' | c == (byte)'.';
+    };
+
+    def neg_flag_valid(byte* pos) -> bool
+    {
+        return c_eq(pos, "search-zip\0") | c_eq(pos, "crlf\0") |
+               c_eq(pos, "fixed-strings\0") | c_eq(pos, "invert-match\0") |
+               c_eq(pos, "mmap\0") | c_eq(pos, "multiline\0") |
+               c_eq(pos, "multiline-dotall\0") | c_eq(pos, "unicode\0") |
+               c_eq(pos, "pcre2\0") | c_eq(pos, "text\0") |
+               c_eq(pos, "auto-hybrid-regex\0") | c_eq(pos, "pcre2-unicode\0") |
+               c_eq(pos, "binary\0") | c_eq(pos, "follow\0") |
+               c_eq(pos, "glob-case-insensitive\0") | c_eq(pos, "hidden\0") |
+               c_eq(pos, "ignore\0") | c_eq(pos, "ignore-file-case-insensitive\0") |
+               c_eq(pos, "ignore-dot\0") | c_eq(pos, "ignore-exclude\0") |
+               c_eq(pos, "ignore-files\0") | c_eq(pos, "ignore-global\0") |
+               c_eq(pos, "ignore-parent\0") | c_eq(pos, "ignore-vcs\0") |
+               c_eq(pos, "require-git\0") | c_eq(pos, "one-file-system\0") |
+               c_eq(pos, "block-buffered\0") | c_eq(pos, "byte-offset\0") |
+               c_eq(pos, "column\0") | c_eq(pos, "heading\0") |
+               c_eq(pos, "include-zero\0") | c_eq(pos, "line-buffered\0") |
+               c_eq(pos, "line-number\0") | c_eq(pos, "max-columns-preview\0") |
+               c_eq(pos, "trim\0") | c_eq(pos, "sort-files\0") |
+               c_eq(pos, "json\0") | c_eq(pos, "ignore-messages\0") |
+               c_eq(pos, "messages\0") | c_eq(pos, "stats\0") |
+               c_eq(pos, "config\0") | c_eq(pos, "encoding\0") |
+               c_eq(pos, "pre\0") | c_eq(pos, "filename\0") |
+               c_eq(pos, "context-separator\0");
+    };
+
+    def validate_engine_arg(byte* v, byte* err, int cap) -> bool
+    {
+        if (c_eq(v, "default\0") | c_eq(v, "pcre2\0") | c_eq(v, "auto\0")) { return true; };
+        c_copy(err, cap, "error parsing flag --engine: unrecognized regex engine '");
+        c_cat(err, cap, v);
+        c_cat(err, cap, "'");
+        return false;
+    };
+
+    def validate_hyperlink_arg(byte* v, byte* err, int cap) -> bool
+    {
+        int i;
+        bool valid_alias;
+        if (v[0] == (byte)0) { return true; };
+        valid_alias = c_eq(v, "default\0") | c_eq(v, "file\0") | c_eq(v, "grep+\0") |
+                      c_eq(v, "kitty\0") | c_eq(v, "macvim\0") | c_eq(v, "none\0") |
+                      c_eq(v, "textmate\0") | c_eq(v, "vscode\0") |
+                      c_eq(v, "vscode-insiders\0") | c_eq(v, "vscodium\0");
+        if (valid_alias) { return true; };
+        if (!c_contains(v, "{path}"))
         {
-            if (s[i] < (byte)'0' | s[i] > (byte)'9') { return false; };
-            v = v * 10 + (int)(s[i] - (byte)'0');
-            i++;
+            c_copy(err, cap, "error parsing flag --hyperlink-format: invalid hyperlink format: at least a {path} variable is required in a hyperlink format, or otherwise use a valid alias: default, file, grep+, kitty, macvim, none, textmate, vscode, vscode-insiders, vscodium");
+            return false;
         };
-        if (neg) { *out = -v; } else { *out = v; };
+        i = 0;
+        while (c_is_scheme_char(v[i])) { i++; };
+        if (i == 0 | v[i] !== (byte)':')
+        {
+            c_copy(err, cap, "error parsing flag --hyperlink-format: invalid hyperlink format: the hyperlink format must start with a valid URL scheme, i.e., [0-9A-Za-z+-.]+:");
+            return false;
+        };
         return true;
     };
 
-    def parse_size(byte* s, i64* out) -> bool
+    def c_errno() -> int
+    {
+        void* p = dlsym((void*)0, "__errno_location\0");
+        if (p == (void*)0) { return 0; };
+        def{}* ef() -> int* = (byte*)p;
+        int* q = ef();
+        if (q == (int*)0) { return 0; };
+        return *q;
+    };
+
+    def c_int_str(i64 v, byte* out) -> void
+    {
+        byte[32] tmp;
+        int n = 0;
+        int i = 0;
+        int j;
+        if (v == 0) { out[0] = (byte)'0'; out[1] = (byte)0; return; };
+        while (v > 0)
+        {
+            tmp[n] = (byte)('0' + (int)(v % 10));
+            v = v / 10;
+            n++;
+        };
+        j = n - 1;
+        while (j >= 0) { out[i] = tmp[j]; i++; j--; };
+        out[i] = (byte)0;
+    };
+
+    // Returns 0 ok, 1 empty, 2 invalid digit, 3 overflow. Negative values are
+    // rejected like rg's usize flags ("invalid digit found in string").
+    def parse_int_reason(byte* s, int* out) -> int
+    {
+        int i = 0;
+        int v = 0;
+        if (s[0] == (byte)0) { return 1; };
+        while (s[i] !== (byte)0)
+        {
+            if (s[i] < (byte)'0' | s[i] > (byte)'9') { return 2; };
+            if (v > 214748364) { return 3; };
+            v = v * 10 + (int)(s[i] - (byte)'0');
+            i++;
+        };
+        *out = v;
+        return 0;
+    };
+
+    def set_num_err(byte* err, int cap, byte* flag, int reason) -> void
+    {
+        c_copy(err, cap, "error parsing flag ");
+        c_cat(err, cap, flag);
+        c_cat(err, cap, ": value is not a valid number: ");
+        if (reason == 1) { c_cat(err, cap, "cannot parse integer from empty string"); }
+        elif (reason == 3) { c_cat(err, cap, "number too large to fit in target type"); }
+        else { c_cat(err, cap, "invalid digit found in string"); };
+    };
+
+    def parse_int_long(byte* s, int* out, byte* name, byte* err, int cap) -> bool
+    {
+        int r = parse_int_reason(s, out);
+        byte[RG_NAME_MAX + 4] flag;
+        if (r == 0) { return true; };
+        c_copy(@flag[0], RG_NAME_MAX + 4, "--");
+        c_cat(@flag[0], RG_NAME_MAX + 4, name);
+        set_num_err(err, cap, @flag[0], r);
+        return false;
+    };
+
+    def parse_int_short(byte* s, int* out, byte c, byte* err, int cap) -> bool
+    {
+        int r = parse_int_reason(s, out);
+        byte[4] flag;
+        if (r == 0) { return true; };
+        flag[0] = (byte)'-';
+        flag[1] = c;
+        flag[2] = (byte)0;
+        set_num_err(err, cap, @flag[0], r);
+        return false;
+    };
+
+    // Returns 0 ok, 1 invalid format, 2 integer overflow. Matches rg's size
+    // grammar: non-empty digits followed by an optional uppercase K/M/G.
+    def parse_size_reason(byte* s, i64* out) -> int
     {
         int i = 0;
         i64 v = 0;
         i64 mult = 1;
-        if (s[0] == (byte)0) { return false; };
+        if (s[0] == (byte)0) { return 1; };
         while (s[i] >= (byte)'0' & s[i] <= (byte)'9')
         {
+            if (v > 922337203685477580) { return 2; };
             v = v * 10 + (i64)(s[i] - (byte)'0');
             i++;
         };
-        if (i == 0) { return false; };
-        if (s[i] == (byte)'K' | s[i] == (byte)'k') { mult = 1024; i++; }
-        elif (s[i] == (byte)'M' | s[i] == (byte)'m') { mult = 1024 * 1024; i++; }
-        elif (s[i] == (byte)'G' | s[i] == (byte)'g') { mult = 1024 * 1024 * 1024; i++; };
-        if (s[i] == (byte)'B' | s[i] == (byte)'b') { i++; };
-        if (s[i] !== (byte)0) { return false; };
+        if (i == 0) { return 1; };
+        if (s[i] == (byte)'K') { mult = 1024; i++; }
+        elif (s[i] == (byte)'M') { mult = 1024 * 1024; i++; }
+        elif (s[i] == (byte)'G') { mult = 1024 * 1024 * 1024; i++; };
+        if (s[i] !== (byte)0) { return 1; };
         *out = v * mult;
-        return true;
+        return 0;
+    };
+
+    def parse_size_long(byte* s, i64* out, byte* name, byte* err, int cap) -> bool
+    {
+        int r = parse_size_reason(s, out);
+        if (r == 0) { return true; };
+        c_copy(err, cap, "error parsing flag --");
+        c_cat(err, cap, name);
+        c_cat(err, cap, ": invalid size: ");
+        if (r == 2)
+        {
+            c_cat(err, cap, "invalid integer found in size '");
+            c_cat(err, cap, s);
+            c_cat(err, cap, "': number too large to fit in target type");
+        }
+        else
+        {
+            c_cat(err, cap, "invalid format for size '");
+            c_cat(err, cap, s);
+            c_cat(err, cap, "', which should be a non-empty sequence of digits followed by an optional 'K', 'M' or 'G' suffix");
+        };
+        return false;
     };
 
     def need_val(byte* val, bool has_val, byte** toks, int n, int* ip, byte** out, byte* err, int errcap) -> bool
@@ -677,7 +842,9 @@ namespace rgcli
         };
         if (c_eq(name, "dfa-size-limit\0"))
         {
+            i64 dsize;
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_size_long(v, @dsize, name, err, errcap)) { return false; };
             o.dfa_size_limit = v; return true;
         };
         if (c_eq(name, "encoding\0"))
@@ -689,6 +856,8 @@ namespace rgcli
         if (c_eq(name, "engine\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!validate_engine_arg(v, err, errcap)) { return false; };
+            if (c_eq(v, "pcre2\0")) { o.pcre2 = true; } else { o.pcre2 = false; };
             o.engine = v; return true;
         };
         if (c_eq(name, "fixed-strings\0"))
@@ -714,7 +883,7 @@ namespace rgcli
         if (c_eq(name, "max-count\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            if (!parse_int_long(v, @iv, name, err, errcap)) { return false; };
             o.max_count = iv; return true;
         };
         if (c_eq(name, "mmap\0"))
@@ -749,7 +918,9 @@ namespace rgcli
         };
         if (c_eq(name, "regex-size-limit\0"))
         {
+            i64 rsize;
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!parse_size_long(v, @rsize, name, err, errcap)) { return false; };
             o.regex_size_limit = v; return true;
         };
         if (c_eq(name, "smart-case\0"))
@@ -770,7 +941,7 @@ namespace rgcli
         if (c_eq(name, "threads\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            if (!parse_int_long(v, @iv, name, err, errcap)) { return false; };
             o.threads = iv; return true;
         };
         if (c_eq(name, "word-regexp\0"))
@@ -843,13 +1014,13 @@ namespace rgcli
         if (c_eq(name, "max-depth\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            if (!parse_int_long(v, @iv, name, err, errcap)) { return false; };
             o.max_depth = iv; return true;
         };
         if (c_eq(name, "max-filesize\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_size(v, @sv)) { set_err(err, errcap, "invalid size"); return false; };
+            if (!parse_size_long(v, @sv, name, err, errcap)) { return false; };
             o.max_filesize = sv; return true;
         };
         if (c_eq(name, "ignore-dot\0"))
@@ -919,18 +1090,20 @@ namespace rgcli
         if (c_eq(name, "unrestricted\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.unrestricted = o.unrestricted + 1; return true;
+            o.unrestricted = o.unrestricted + 1;
+            if (o.unrestricted >= 3) { o.binary = true; };
+            return true;
         };
         if (c_eq(name, "after-context\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            if (!parse_int_long(v, @iv, name, err, errcap)) { return false; };
             o.after_context = iv; o.after_context_set = true; o.passthru = false; return true;
         };
         if (c_eq(name, "before-context\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            if (!parse_int_long(v, @iv, name, err, errcap)) { return false; };
             o.before_context = iv; o.before_context_set = true; o.passthru = false; return true;
         };
         if (c_eq(name, "block-buffered\0"))
@@ -964,7 +1137,7 @@ namespace rgcli
         if (c_eq(name, "context\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            if (!parse_int_long(v, @iv, name, err, errcap)) { return false; };
             o.context = iv; o.passthru = false; return true;
         };
         if (c_eq(name, "context-separator\0"))
@@ -1000,6 +1173,7 @@ namespace rgcli
         if (c_eq(name, "hyperlink-format\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!validate_hyperlink_arg(v, err, errcap)) { return false; };
             o.hyperlink_format = v; return true;
         };
         if (c_eq(name, "include-zero\0"))
@@ -1020,7 +1194,7 @@ namespace rgcli
         if (c_eq(name, "max-columns\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            if (!parse_int_long(v, @iv, name, err, errcap)) { return false; };
             o.max_columns = iv; return true;
         };
         if (c_eq(name, "max-columns-preview\0"))
@@ -1211,7 +1385,7 @@ namespace rgcli
         if (c_eq(name, "maxdepth\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
-            if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+            if (!parse_int_long(v, @iv, name, err, errcap)) { return false; };
             o.max_depth = iv; return true;
         };
         if (c_eq(name, "print0\0"))
@@ -1222,6 +1396,11 @@ namespace rgcli
         if (c_starts(name, "no-\0"))
         {
             byte* pos = name + 3;
+            if (!neg_flag_valid(pos))
+            {
+                set_err_flag(err, errcap, name);
+                return false;
+            };
             if (c_eq(pos, "search-zip\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
@@ -1634,7 +1813,7 @@ namespace rgcli
                     *ip = *ip + 1;
                     v = toks[*ip];
                 };
-                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                if (!parse_int_short(v, @iv, c, err, errcap)) { return false; };
                 o.max_count = iv; return true;
             };
             if (c == (byte)'U')
@@ -1662,7 +1841,7 @@ namespace rgcli
                     *ip = *ip + 1;
                     v = toks[*ip];
                 };
-                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                if (!parse_int_short(v, @iv, c, err, errcap)) { return false; };
                 o.threads = iv; return true;
             };
             if (c == (byte)'w')
@@ -1698,7 +1877,7 @@ namespace rgcli
                     *ip = *ip + 1;
                     v = toks[*ip];
                 };
-                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                if (!parse_int_short(v, @iv, c, err, errcap)) { return false; };
                 o.max_depth = iv; return true;
             };
             if (c == (byte)'t')
@@ -1727,7 +1906,9 @@ namespace rgcli
             };
             if (c == (byte)'u')
             {
-                o.unrestricted = o.unrestricted + 1; j++; continue;
+                o.unrestricted = o.unrestricted + 1;
+                if (o.unrestricted >= 3) { o.binary = true; };
+                j++; continue;
             };
             if (c == (byte)'A')
             {
@@ -1738,7 +1919,7 @@ namespace rgcli
                     *ip = *ip + 1;
                     v = toks[*ip];
                 };
-                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                if (!parse_int_short(v, @iv, c, err, errcap)) { return false; };
                 o.after_context = iv; o.after_context_set = true; o.passthru = false; return true;
             };
             if (c == (byte)'B')
@@ -1750,7 +1931,7 @@ namespace rgcli
                     *ip = *ip + 1;
                     v = toks[*ip];
                 };
-                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                if (!parse_int_short(v, @iv, c, err, errcap)) { return false; };
                 o.before_context = iv; o.before_context_set = true; o.passthru = false; return true;
             };
             if (c == (byte)'b')
@@ -1766,7 +1947,7 @@ namespace rgcli
                     *ip = *ip + 1;
                     v = toks[*ip];
                 };
-                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                if (!parse_int_short(v, @iv, c, err, errcap)) { return false; };
                 o.context = iv; o.passthru = false; return true;
             };
             if (c == (byte)'h')
@@ -1786,7 +1967,7 @@ namespace rgcli
                     *ip = *ip + 1;
                     v = toks[*ip];
                 };
-                if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
+                if (!parse_int_short(v, @iv, c, err, errcap)) { return false; };
                 o.max_columns = iv; return true;
             };
             if (c == (byte)'0')
@@ -1891,6 +2072,28 @@ namespace rgcli
         return true;
     };
 
+    def print_config_read_error(byte* path) -> void
+    {
+        byte[RG_NAME_MAX * 2 + 256] msg;
+        byte[32] num;
+        byte* es;
+        int e = c_errno();
+        if (e == 0) { e = 2; };
+        c_copy(@msg[0], RG_NAME_MAX * 2 + 256, "failed to read the file specified in RIPGREP_CONFIG_PATH: ");
+        c_cat(@msg[0], RG_NAME_MAX * 2 + 256, path);
+        c_cat(@msg[0], RG_NAME_MAX * 2 + 256, ": ");
+        es = strerror(e);
+        if (es == (byte*)0) { es = "Unknown error\0"; };
+        c_cat(@msg[0], RG_NAME_MAX * 2 + 256, es);
+        c_cat(@msg[0], RG_NAME_MAX * 2 + 256, " (os error ");
+        c_int_str((i64)e, @num[0]);
+        c_cat(@msg[0], RG_NAME_MAX * 2 + 256, @num[0]);
+        c_cat(@msg[0], RG_NAME_MAX * 2 + 256, ")");
+        write(2, "rg: ", (size_t)4);
+        write(2, @msg[0], (size_t)c_len(@msg[0]));
+        write(2, "\n", (size_t)1);
+    };
+
     def load_config(Options* o, byte* err, int errcap) -> bool
     {
         byte* path = env_get("RIPGREP_CONFIG_PATH\0");
@@ -1898,8 +2101,13 @@ namespace rgcli
         if (c_len(path) == 0) { ffree(path); return true; };
         i64 len;
         byte* buf = fs_read_all(path, @len);
+        if (buf == (byte*)0)
+        {
+            print_config_read_error(path);
+            ffree(path);
+            return true;
+        };
         ffree(path);
-        if (buf == (byte*)0) { return true; };
         o.config_buf = buf;
         byte*[RG_MAX_CONFIG_TOKENS] toks;
         int nt = 0;
@@ -1974,6 +2182,45 @@ namespace rgcli
         return true;
     };
 
+    // rg short-circuits --help/--version/--pcre2-version before reading the
+    // config file (so a broken RIPGREP_CONFIG_PATH cannot break them).
+    def argv_skips_config(int argc, byte** argv) -> bool
+    {
+        int i = 1;
+        while (i < argc)
+        {
+            byte* t = argv[i];
+            int j = 0;
+            if (t[0] !== (byte)'-' | t[1] == (byte)0) { i++; continue; };
+            if (t[1] == (byte)'-')
+            {
+                if (t[2] == (byte)0) { return false; };
+                if (c_eq(t, "--help\0") | c_eq(t, "--version\0") | c_eq(t, "--pcre2-version\0"))
+                {
+                    return true;
+                };
+                i++;
+                continue;
+            };
+            j = 1;
+            while (t[j] !== (byte)0)
+            {
+                byte c = t[j];
+                if (c == (byte)'h' | c == (byte)'V') { return true; };
+                if (c == (byte)'e' | c == (byte)'f' | c == (byte)'g' | c == (byte)'t' |
+                    c == (byte)'T' | c == (byte)'A' | c == (byte)'B' | c == (byte)'C' |
+                    c == (byte)'m' | c == (byte)'M' | c == (byte)'d' | c == (byte)'j' |
+                    c == (byte)'E' | c == (byte)'r')
+                {
+                    break;
+                };
+                j++;
+            };
+            i++;
+        };
+        return false;
+    };
+
     def argv_has_no_config(int argc, byte** argv) -> bool
     {
         int i;
@@ -1987,7 +2234,7 @@ namespace rgcli
     def parse_cli(Options* o, int argc, byte** argv, byte* err, int errcap) -> bool
     {
         options_init(o);
-        if (!argv_has_no_config(argc, argv))
+        if (!argv_has_no_config(argc, argv) & !argv_skips_config(argc, argv))
         {
             if (!load_config(o, err, errcap)) { return false; };
         };

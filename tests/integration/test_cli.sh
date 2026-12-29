@@ -48,12 +48,12 @@ case "$ERR" in
     *) echo "FAIL: missing pattern stderr: $ERR" >&2; exit 1 ;;
 esac
 
-# Config file is read; a bad flag in config makes invocation fail
+# Config file is read; a bad flag in config makes a search invocation fail
 TMPCFG="$(mktemp)"
 trap 'rm -f "$TMPCFG"' EXIT
 printf -- '--definitely-bad-from-config\n' > "$TMPCFG"
 set +e
-ERR="$(RIPGREP_CONFIG_PATH="$TMPCFG" "$BIN" --version 2>&1 >/dev/null)"
+ERR="$(RIPGREP_CONFIG_PATH="$TMPCFG" "$BIN" foo "$ROOT/tests/corpus/search/basic/a.txt" 2>&1 >/dev/null)"
 RC=$?
 set -e
 if [ "$RC" -ne 2 ]; then
@@ -63,6 +63,13 @@ fi
 case "$ERR" in
     *"unrecognized flag"*) ;;
     *) echo "FAIL: bad config stderr: $ERR" >&2; exit 1 ;;
+esac
+
+# --version/--help short-circuit before config (like rg 14.1.0)
+OUT="$(RIPGREP_CONFIG_PATH="$TMPCFG" "$BIN" --version)"
+case "$OUT" in
+    *"ideka-rg"*) ;;
+    *) echo "FAIL: --version did not ignore config: $OUT" >&2; exit 1 ;;
 esac
 
 # --no-config ignores the bad config file

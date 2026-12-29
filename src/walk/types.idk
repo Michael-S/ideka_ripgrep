@@ -210,6 +210,17 @@ namespace rgtypes
             }
             else
             {
+                // rg rejects a colon inside the glob portion of a spec.
+                int q = 0;
+                while (rest[q] !== (byte)0)
+                {
+                    if (rest[q] == (byte)':')
+                    {
+                        t_copy(err, errcap, "invalid definition (format is type:glob, e.g., html:*.html)");
+                        return false;
+                    };
+                    q++;
+                };
                 idx = t_ensure(t, @name[0]);
                 if (idx < 0) { return false; };
                 t_append_globs(t, idx, rest);

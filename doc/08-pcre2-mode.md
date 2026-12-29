@@ -96,8 +96,9 @@ and implement a restricted interpreter, but do not silently skip the feature.
   `-P`/`--pcre2` (and `--pcre2-version`) exits 2 with
   `rg: PCRE2: could not load libpcre2-8.so.0 (PCRE2 support is unavailable)`.
   `IDEKA_RG_PCRE2_LIB` optionally overrides the library path (used by tests).
-- Known gaps: `--auto-hybrid-regex` fallback to PCRE2 is not wired into
-  `src/main.idk` yet (the PCRE2 engine API is ready for it); JIT max stack size
+- Known gaps: `--auto-hybrid-regex` and `--engine=auto` fallback to PCRE2 are
+  not wired into `src/main.idk` yet (the PCRE2 engine API is ready for it;
+  step 15 wired `--engine=pcre2` and value validation); JIT max stack size
   is left at PCRE2's default rather than rg's 10 MiB. Search execution is now
   provided by step 09 (`src/search/search.idk`), so `-P` patterns run through
   the full search pipeline.

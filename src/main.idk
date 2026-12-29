@@ -3,6 +3,7 @@
 #import <standard.idk>;
 #import "src/cli/cli.idk";
 #import "src/walk/walker.idk";
+#import "src/walk/ignore.idk";
 #import "src/search/search.idk";
 #import "src/pattern/regex.idk";
 #import "src/pattern/pcre.idk";
@@ -10,6 +11,7 @@
 using standard::io::console;
 using rgcli;
 using rgwalk;
+using rgignore;
 using rgsearch;
 using rgpat;
 using rgpcre;
@@ -176,6 +178,7 @@ def main(int argc, byte** argv) -> int
         print_error(@err[0]);
         return 2;
     };
+    ig_check_cli_files(@o);
 
     if (o.version_requested)
     {

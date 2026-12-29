@@ -44,6 +44,7 @@ extern
         close(int) -> int,
         write(int, void*, size_t) -> long,
         isatty(int) -> int,
+        fstat(int, void*) -> int,
         dlsym(void*, byte*) -> void*,
         getenv(byte*) -> byte*,
         gettimeofday(void*, void*) -> int,
@@ -4803,6 +4804,21 @@ namespace rgsearch
         ffree((void*)mu);
     };
 
+    // Matches rg's readable-stdin check: stdin is searchable only when it is a
+    // regular file, FIFO/pipe or socket. A character device such as /dev/null
+    // or a terminal is not readable stdin, so a path-less invocation searches
+    // the current directory instead (as rg does).
+    def stdin_is_readable() -> bool
+    {
+        byte[256] st;
+        u32 mode;
+        u32 ft;
+        if (fstat(0, (void*)@st[0]) !== 0) { return false; };
+        mode = *(u32*)(@st[0] + 24);
+        ft = mode `& (u32)0xF000;
+        return ft == (u32)0x8000 | ft == (u32)0x1000 | ft == (u32)0xC000;
+    };
+
     def run_search(Options* o) -> int
     {
         Matcher m;
@@ -4827,9 +4843,9 @@ namespace rgsearch
         };
 
         pathlist_init(@pl);
-        if (o.paths_defaulted & isatty(0) == 0)
+        if (o.paths_defaulted & stdin_is_readable())
         {
-            // No path given and stdin is not a terminal: search stdin.
+            // No path given and stdin is readable: search stdin.
             pl.items[0].path = (byte*)fmalloc((size_t)8);
             pl.items[0].path[0] = (byte)'<'; pl.items[0].path[1] = (byte)'s';
             pl.items[0].path[2] = (byte)'t'; pl.items[0].path[3] = (byte)'d';

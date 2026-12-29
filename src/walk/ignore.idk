@@ -25,7 +25,9 @@ extern
         stat(byte*, void*) -> int,
         realpath(byte*, byte*) -> byte*,
         getcwd(byte*, size_t) -> byte*,
-        getenv(byte*) -> byte*;
+        getenv(byte*) -> byte*,
+        dlsym(void*, byte*) -> void*,
+        strerror(int) -> byte*;
 };
 
 namespace rgignore
@@ -186,6 +188,24 @@ namespace rgignore
         byte[IG_ST_BUF] st;
         if (stat(path, (void*)@st[0]) !== 0) { return false; };
         return true;
+    };
+
+    def ig_i64_str(i64 v, byte* out) -> void
+    {
+        byte[32] tmp;
+        int n = 0;
+        int i = 0;
+        int j;
+        if (v == 0) { out[0] = (byte)'0'; out[1] = (byte)0; return; };
+        while (v > 0)
+        {
+            tmp[n] = (byte)('0' + (int)(v % 10));
+            v = v / 10;
+            n++;
+        };
+        j = n - 1;
+        while (j >= 0) { out[i] = tmp[j]; i++; j--; };
+        out[i] = (byte)0;
     };
 
     def ig_is_regular(byte* path) -> bool
@@ -414,6 +434,35 @@ namespace rgignore
         ig_parse_buf(s, buf, len);
         ffree((void*)buf);
         return true;
+    };
+
+    def ig_report_cli_file_error(Engine* e, byte* path) -> void
+    {
+        byte[IG_MAX_PATH * 2 + 256] msg;
+        byte[32] num;
+        byte* es;
+        int err;
+        void* ep = dlsym((void*)0, "__errno_location\0");
+        if (ep == (void*)0) { err = 2; }
+        else
+        {
+            def{}* ef() -> int* = (byte*)ep;
+            int* q = ef();
+            if (q == (int*)0) { err = 2; } else { err = *q; };
+        };
+        if (err == 0) { err = 2; };
+        ig_copy(@msg[0], IG_MAX_PATH * 2 + 256, path);
+        ig_cat(@msg[0], IG_MAX_PATH * 2 + 256, ": ");
+        es = strerror(err);
+        if (es == (byte*)0) { es = "Unknown error\0"; };
+        ig_cat(@msg[0], IG_MAX_PATH * 2 + 256, es);
+        ig_cat(@msg[0], IG_MAX_PATH * 2 + 256, " (os error ");
+        ig_i64_str((i64)err, @num[0]);
+        ig_cat(@msg[0], IG_MAX_PATH * 2 + 256, @num[0]);
+        ig_cat(@msg[0], IG_MAX_PATH * 2 + 256, ")");
+        write(2, "rg: ", (size_t)4);
+        write(2, @msg[0], (size_t)ig_len(@msg[0]));
+        write(2, "\n", (size_t)1);
     };
 
     def ig_load_dir_file(Engine* e, byte* dirpath, byte* base, byte* filename, bool outside) -> bool
@@ -868,6 +917,23 @@ namespace rgignore
     def ig_end_root(Engine* e) -> void
     {
         ig_free_all(e);
+    };
+
+    // rg warns about unreadable --ignore-file paths even when the search only
+    // visits explicit file arguments (no directory walk starts the engine).
+    def ig_check_cli_files(Options* o) -> void
+    {
+        int c;
+        byte[IG_ST_BUF] st;
+        if (!o.ignore_files_enabled) { return; };
+        for (c = 0; c < o.n_ignore_files; c++)
+        {
+            if (o.ignore_files[c] == (byte*)0) { continue; };
+            if (stat(o.ignore_files[c], (void*)@st[0]) !== 0)
+            {
+                if (o.messages) { ig_report_cli_file_error((Engine*)0, o.ignore_files[c]); };
+            };
+        };
     };
 };
 

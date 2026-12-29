@@ -89,7 +89,9 @@ Implement ripgrep-compatible output rendering for all modes.
   `search_diff.py` remains 367/367. `bash tests/integration/test_output.sh`
   builds and runs the suite.
 - Known formatting gaps: `--debug`/`--trace` flags are parsed but emit no
-  diagnostics (not required); `--json` was a hook in step 10 and is now the
+  diagnostics (not required); `--hyperlink-format` validation/aliases are
+  accepted (step 15) but OSC 8 hyperlink rendering is not implemented;
+  `--json` was a hook in step 10 and is now the
   JSON Lines writer from step 13 (`doc/json-schema.md`);
   stats `bytes searched` for explicit binary files reports 0 instead of rg's
   partial-read count, and inter-file heading blank lines are counted in

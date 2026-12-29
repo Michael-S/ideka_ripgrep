@@ -113,9 +113,10 @@ Status: implemented.
   `[Omitted long context line]` and ` [... omitted end of long line]`.
 - Deferred to owning steps: `-r/--replace` and `--json` were completed in
   step 13 (`doc/json-schema.md`); encodings/BOM/binary policy edge cases
-  (step 11) and `-z`/`--pre` (step 12) were completed; parallel
-  search/perf (step 14) remains. `--auto-hybrid-regex` remains unwired as
-  noted in step 08.
+  (step 11), `-z`/`--pre` (step 12) and parallel search/perf (step 14) are
+  complete. `--auto-hybrid-regex` / `--engine=auto` PCRE2 fallback remains
+  unwired as noted in step 08 (step 15 added `--engine=pcre2` selection and
+  validation; see `doc/verification-status.md`).
 - Test repair: `tests/unit/pcre_test.idk` had a pre-existing missing
   `PcreIter it;` declaration in `span_count` that made `scripts/test.sh`
   stop before integration; fixed so the full suite can gate this step.
