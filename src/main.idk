@@ -4,11 +4,13 @@
 #import "src/cli/cli.idk";
 #import "src/walk/walker.idk";
 #import "src/pattern/regex.idk";
+#import "src/pattern/pcre.idk";
 
 using standard::io::console;
 using rgcli;
 using rgwalk;
 using rgpat;
+using rgpcre;
 
 def regex_options_from_cli(Options* o, ReOptions* r) -> void
 {
@@ -26,14 +28,44 @@ def regex_options_from_cli(Options* o, ReOptions* r) -> void
     r.crlf = o.crlf;
 };
 
+def pcre_options_from_cli(Options* o, PcreOptions* p) -> void
+{
+    pcre_options_init(p);
+    p.case_insensitive = o.case_mode == 2;
+    p.smart_case = o.case_mode == 3;
+    p.word = o.word_regexp;
+    p.line_regexp = o.line_regexp;
+    p.fixed_strings = o.fixed_strings;
+    p.multiline = true;
+    // ripgrep only applies --multiline-dotall to the PCRE2 builder when -U
+    // is active.
+    p.dotall = o.multiline & o.multiline_dotall;
+    p.unicode = o.unicode;
+    p.crlf = o.crlf;
+};
+
 // Compile every pattern before searching so invalid regexes exit 2 with a
 // diagnostic, exactly like rg. Search execution itself arrives in step 09.
+// The default engine never touches PCRE2; -P/--pcre2 selects rgpcre instead.
 def validate_patterns(Options* o) -> bool
 {
     ReOptions ro;
     ReProgram prog;
     byte[1024] err;
     int i;
+    if (o.pcre2)
+    {
+        PcreOptions po;
+        PcreProgram pprog;
+        pcre_options_from_cli(o, @po);
+        if (!pcre_compile_many(@pprog, @o.patterns[0], o.n_patterns, @po, @err[0], 1024))
+        {
+            print_error(@err[0]);
+            return false;
+        };
+        pcre_free(@pprog);
+        return true;
+    };
     regex_options_from_cli(o, @ro);
     for (i = 0; i < o.n_patterns; i++)
     {
@@ -72,7 +104,11 @@ def main(int argc, byte** argv) -> int
 
     if (o.pcre2_version)
     {
-        print_pcre2_version();
+        if (!pcre_print_version())
+        {
+            print_error("PCRE2: could not load libpcre2-8.so.0 (PCRE2 support is unavailable)");
+            return 2;
+        };
         return 0;
     };
 

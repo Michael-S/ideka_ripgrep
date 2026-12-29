@@ -1,0 +1,778 @@
+// PCRE2 pattern engine via libpcre2-8 FFI (step 08).
+//
+// The library is loaded lazily at runtime with dlopen("libpcre2-8.so.0"), so
+// the default regex path never touches PCRE2 and a missing library produces a
+// clear error instead of a link failure. Pattern preparation mirrors
+// ripgrep's grep-pcre2 builder:
+//   - every pattern is wrapped in "(?:...)" and patterns are joined with "|"
+//   - fixed strings are escaped first
+//   - smart case scans the wrapped pattern (skipping backslash escapes)
+//   - -x wraps with "(?m:^)(?:...)(?m:$)" and takes precedence over -w
+//   - -w wraps with "(?<!\w)(?:...)(?!\w)"
+//   - PCRE2_MULTILINE is always enabled (ripgrep is line oriented)
+//   - Unicode mode sets PCRE2_UTF | PCRE2_UCP | PCRE2_MATCH_INVALID_UTF
+//   - --crlf uses compile context newline PCRE2_NEWLINE_ANYCRLF
+//   - case errors are reported as
+//     "PCRE2: error compiling pattern at offset N: <message>"
+//
+// IDEKA notes: dlopen/dlsym bindings go through extern !!; function pointers
+// are stored as void* globals and cast to typed local function pointers at
+// the call site (a bare def{}* global is not supported).
+
+#ifndef IDEKA_RG_PCRE
+#def IDEKA_RG_PCRE 1;
+
+#import <standard.idk>;
+#import "src/pattern/unicode.idk";
+#import "src/io/buffer.idk";
+
+using standard::io::console;
+using rguni;
+using rgbuf;
+
+extern
+{
+    def !!
+        dlopen(byte*, int) -> void*,
+        dlsym(void*, byte*) -> void*,
+        getenv(byte*) -> byte*;
+};
+
+namespace rgpcre
+{
+    #def PCRE_MAX_GROUPS 63;
+    #def PCRE_MAX_SLOTS 128;
+
+    // PCRE2 compile option bits (pcre2.h 10.42).
+    #def PCRE2_CASELESS 8;
+    #def PCRE2_DOTALL 32;
+    #def PCRE2_MULTILINE 1024;
+    #def PCRE2_UCP 131072;
+    #def PCRE2_UTF 524288;
+    #def PCRE2_MATCH_INVALID_UTF 67108864;
+    #def PCRE2_NEWLINE_ANYCRLF 5;
+
+    // pcre2_pattern_info selectors.
+    #def PCRE2_INFO_CAPTURECOUNT 4;
+
+    // pcre2_config selectors.
+    #def PCRE2_CONFIG_JIT 1;
+    #def PCRE2_CONFIG_VERSION 11;
+
+    struct PcreOptions
+    {
+        bool case_insensitive;
+        bool smart_case;
+        bool word;
+        bool line_regexp;
+        bool fixed_strings;
+        bool multiline;
+        bool dotall;
+        bool unicode;
+        bool crlf;
+    };
+
+    struct PcreProgram
+    {
+        void* code;
+        void* match_data;
+        int ngroups;
+        bool ready;
+    };
+
+    struct PcreMatch
+    {
+        int start;
+        int end;
+        int ngroups;
+        int[PCRE_MAX_SLOTS] slots;
+    };
+
+    struct PcreIter
+    {
+        int pos;
+        int last_end;
+        bool done;
+    };
+
+    // Resolved library entry points.
+    global int gp_state = 0; // 0 unloaded, 1 loaded, -1 failed
+    global void* gp_handle = (void*)0;
+    global void* gp_compile = (void*)0;
+    global void* gp_code_free = (void*)0;
+    global void* gp_md_create = (void*)0;
+    global void* gp_md_free = (void*)0;
+    global void* gp_match = (void*)0;
+    global void* gp_ovec = (void*)0;
+    global void* gp_cc_create = (void*)0;
+    global void* gp_cc_free = (void*)0;
+    global void* gp_set_newline = (void*)0;
+    global void* gp_errmsg = (void*)0;
+    global void* gp_pinfo = (void*)0;
+    global void* gp_group_num = (void*)0;
+    global void* gp_config = (void*)0;
+    global void* gp_jit = (void*)0;
+
+    // ------------------------------------------------------------------
+    // Small helpers
+    // ------------------------------------------------------------------
+
+    def p_strlen(byte* s) -> int
+    {
+        int n = 0;
+        while (s[n] !== (byte)0) { n++; };
+        return n;
+    };
+
+    def p_copy(byte* dst, int cap, int* len, byte* src) -> void
+    {
+        int i = 0;
+        int n = *len;
+        while (src[i] !== (byte)0 & n < cap - 1)
+        {
+            dst[n] = src[i];
+            n++;
+            i++;
+        };
+        *len = n;
+        if (cap > 0) { dst[n] = (byte)0; };
+    };
+
+    def p_copy_n(byte* dst, int cap, int* len, byte* src, int slen) -> void
+    {
+        int i = 0;
+        int n = *len;
+        while (i < slen & n < cap - 1)
+        {
+            dst[n] = src[i];
+            n++;
+            i++;
+        };
+        *len = n;
+        if (cap > 0) { dst[n] = (byte)0; };
+    };
+
+    def p_put_int(byte* dst, int cap, int* len, int v) -> void
+    {
+        byte[24] tmp;
+        int n = 0;
+        int i;
+        int pos = *len;
+        if (cap <= 0) { return; };
+        if (v < 0)
+        {
+            if (pos < cap - 1) { dst[pos] = (byte)'-'; pos++; };
+            v = -v;
+        };
+        if (v == 0)
+        {
+            if (pos < cap - 1) { dst[pos] = (byte)'0'; pos++; };
+        }
+        else
+        {
+            while (v > 0 & n < 23)
+            {
+                tmp[n] = (byte)((v % 10) + 48);
+                v = v / 10;
+                n++;
+            };
+            for (i = 0; i < n; i++)
+            {
+                if (pos < cap - 1) { dst[pos] = tmp[n - 1 - i]; pos++; };
+            };
+        };
+        *len = pos;
+        dst[pos] = (byte)0;
+    };
+
+    def p_error(byte* err, int errcap, byte* msg) -> void
+    {
+        int len = 0;
+        if (errcap <= 0) { return; };
+        p_copy(err, errcap, @len, msg);
+    };
+
+    // ------------------------------------------------------------------
+    // Library loading
+    // ------------------------------------------------------------------
+
+    def p_load() -> bool
+    {
+        byte* override;
+        if (gp_state == 1) { return true; };
+        if (gp_state == -1) { return false; };
+        override = getenv("IDEKA_RG_PCRE2_LIB\0");
+        if (override !== (byte*)0 & override[0] !== (byte)0)
+        {
+            gp_handle = dlopen(override, 2);
+        }
+        else
+        {
+            gp_handle = dlopen("libpcre2-8.so.0\0", 2);
+            if (gp_handle == (void*)0)
+            {
+                gp_handle = dlopen("libpcre2-8.so\0", 2);
+            };
+        };
+        if (gp_handle == (void*)0) { gp_state = -1; return false; };
+        gp_compile = dlsym(gp_handle, "pcre2_compile_8\0");
+        gp_code_free = dlsym(gp_handle, "pcre2_code_free_8\0");
+        gp_md_create = dlsym(gp_handle, "pcre2_match_data_create_from_pattern_8\0");
+        gp_md_free = dlsym(gp_handle, "pcre2_match_data_free_8\0");
+        gp_match = dlsym(gp_handle, "pcre2_match_8\0");
+        gp_ovec = dlsym(gp_handle, "pcre2_get_ovector_pointer_8\0");
+        gp_cc_create = dlsym(gp_handle, "pcre2_compile_context_create_8\0");
+        gp_cc_free = dlsym(gp_handle, "pcre2_compile_context_free_8\0");
+        gp_set_newline = dlsym(gp_handle, "pcre2_set_newline_8\0");
+        gp_errmsg = dlsym(gp_handle, "pcre2_get_error_message_8\0");
+        gp_pinfo = dlsym(gp_handle, "pcre2_pattern_info_8\0");
+        gp_group_num = dlsym(gp_handle, "pcre2_substring_number_from_name_8\0");
+        gp_config = dlsym(gp_handle, "pcre2_config_8\0");
+        // JIT is optional: resolve but never fail loading without it.
+        gp_jit = dlsym(gp_handle, "pcre2_jit_compile_8\0");
+        if (gp_compile == (void*)0 | gp_code_free == (void*)0 |
+            gp_md_create == (void*)0 | gp_md_free == (void*)0 |
+            gp_match == (void*)0 | gp_ovec == (void*)0 |
+            gp_cc_create == (void*)0 | gp_cc_free == (void*)0 |
+            gp_set_newline == (void*)0 | gp_errmsg == (void*)0 |
+            gp_pinfo == (void*)0 | gp_group_num == (void*)0 |
+            gp_config == (void*)0)
+        {
+            gp_state = -1;
+            return false;
+        };
+        gp_state = 1;
+        return true;
+    };
+
+    def pcre_available() -> bool
+    {
+        return p_load();
+    };
+
+    // Copies "10.42" (the version token of pcre2_config(VERSION)) into out.
+    def pcre_version(byte* out, int cap) -> bool
+    {
+        byte[64] raw;
+        int len = 0;
+        int i = 0;
+        if (!p_load()) { return false; };
+        def{}* cf(u32, void*) -> int = (byte*)gp_config;
+        raw[0] = (byte)0;
+        if (cf((u32)PCRE2_CONFIG_VERSION, @raw[0]) < 0) { return false; };
+        while (raw[i] !== (byte)0 & raw[i] !== (byte)' ' & i < 63)
+        {
+            i++;
+        };
+        p_copy_n(out, cap, @len, @raw[0], i);
+        return true;
+    };
+
+    def pcre_jit_available() -> bool
+    {
+        int v = 0;
+        if (!p_load()) { return false; };
+        def{}* cf(u32, void*) -> int = (byte*)gp_config;
+        if (cf((u32)PCRE2_CONFIG_JIT, @v) < 0) { return false; };
+        return v !== 0;
+    };
+
+    // Prints ripgrep's `--pcre2-version` line. Returns false when libpcre2 is
+    // unavailable so the caller can emit an error and exit 2.
+    def pcre_print_version() -> bool
+    {
+        byte[64] vbuf;
+        byte[128] line;
+        int len = 0;
+        if (!pcre_version(@vbuf[0], 64)) { return false; };
+        p_copy(@line[0], 128, @len, "PCRE2 \0");
+        byte* vp = @vbuf[0];
+        p_copy(@line[0], 128, @len, vp);
+        if (pcre_jit_available())
+        {
+            p_copy(@line[0], 128, @len, " is available (JIT is available)\0");
+        }
+        else
+        {
+            p_copy(@line[0], 128, @len, " is available (JIT is not available)\0");
+        };
+        println(@line[0]);
+        return true;
+    };
+
+    // ------------------------------------------------------------------
+    // Pattern building / smart case
+    // ------------------------------------------------------------------
+
+    def p_is_meta(byte c) -> bool
+    {
+        if (c == (byte)'\\') { return true; };
+        if (c == (byte)'.' | c == (byte)'+' | c == (byte)'*' | c == (byte)'?') { return true; };
+        if (c == (byte)'(' | c == (byte)')' | c == (byte)'[' | c == (byte)']') { return true; };
+        if (c == (byte)'{' | c == (byte)'}' | c == (byte)'^' | c == (byte)'$') { return true; };
+        if (c == (byte)'|' | c == (byte)'-') { return true; };
+        return false;
+    };
+
+    // Decodes one UTF-8 code point at s[pos]; returns byte width (1 on any
+    // invalid sequence, with cp set to the raw byte).
+    def p_utf8_decode(byte* s, int len, int pos, int* cp_out) -> int
+    {
+        byte b0;
+        byte b1;
+        byte b2;
+        byte b3;
+        int cp;
+        if (pos >= len) { *cp_out = 0; return 0; };
+        b0 = s[pos];
+        if (b0 < (byte)128) { *cp_out = (int)b0; return 1; };
+        if ((b0 `& (byte)0xE0) == (byte)0xC0 & pos + 1 < len)
+        {
+            b1 = s[pos + 1];
+            if ((b1 `& (byte)0xC0) == (byte)0x80)
+            {
+                cp = (((int)(b0 `& (byte)0x1F)) << 6) `| (int)(b1 `& (byte)0x3F);
+                if (cp >= 128) { *cp_out = cp; return 2; };
+            };
+        }
+        elif ((b0 `& (byte)0xF0) == (byte)0xE0 & pos + 2 < len)
+        {
+            b1 = s[pos + 1];
+            b2 = s[pos + 2];
+            if ((b1 `& (byte)0xC0) == (byte)0x80 & (b2 `& (byte)0xC0) == (byte)0x80)
+            {
+                cp = (((int)(b0 `& (byte)0x0F)) << 12) `|
+                     (((int)(b1 `& (byte)0x3F)) << 6) `|
+                     (int)(b2 `& (byte)0x3F);
+                if (cp >= 2048) { *cp_out = cp; return 3; };
+            };
+        }
+        elif ((b0 `& (byte)0xF8) == (byte)0xF0 & pos + 3 < len)
+        {
+            b1 = s[pos + 1];
+            b2 = s[pos + 2];
+            b3 = s[pos + 3];
+            if ((b1 `& (byte)0xC0) == (byte)0x80 & (b2 `& (byte)0xC0) == (byte)0x80 &
+                (b3 `& (byte)0xC0) == (byte)0x80)
+            {
+                cp = (((int)(b0 `& (byte)0x07)) << 18) `|
+                     (((int)(b1 `& (byte)0x3F)) << 12) `|
+                     (((int)(b2 `& (byte)0x3F)) << 6) `|
+                     (int)(b3 `& (byte)0x3F);
+                if (cp >= 65536 & cp <= 1114111) { *cp_out = cp; return 4; };
+            };
+        };
+        *cp_out = (int)b0;
+        return 1;
+    };
+
+    // Semi-naive scan matching grep-pcre2's has_uppercase_literal: skip the
+    // character following a backslash, otherwise check Unicode uppercase.
+    def p_has_upper(byte* s, int len) -> bool
+    {
+        int i = 0;
+        int cp;
+        int step;
+        while (i < len)
+        {
+            if (s[i] == (byte)'\\')
+            {
+                i++;
+                if (i < len)
+                {
+                    step = p_utf8_decode(s, len, i, @cp);
+                    if (step < 1) { step = 1; };
+                    i = i + step;
+                };
+            }
+            else
+            {
+                step = p_utf8_decode(s, len, i, @cp);
+                if (step < 1) { step = 1; cp = (int)s[i]; };
+                if (cp < 128)
+                {
+                    if (cp >= 65 & cp <= 90) { return true; };
+                }
+                else if (rguni::is_upper(cp))
+                {
+                    return true;
+                };
+                i = i + step;
+            };
+        };
+        return false;
+    };
+
+    def p_append_patterns(ByteBuf* b, byte** pats, int* lens, int n, bool fixed) -> bool
+    {
+        int i;
+        int j;
+        if (!bb_init(b, 64)) { return false; };
+        for (i = 0; i < n; i++)
+        {
+            if (!bb_append(b, "(?:\0", 3)) { return false; };
+            if (fixed)
+            {
+                for (j = 0; j < lens[i]; j++)
+                {
+                    if (p_is_meta(pats[i][j]))
+                    {
+                        if (!bb_append_byte(b, (byte)'\\')) { return false; };
+                    };
+                    if (!bb_append_byte(b, pats[i][j])) { return false; };
+                };
+            }
+            else
+            {
+                if (!bb_append(b, pats[i], lens[i])) { return false; };
+            };
+            if (!bb_append_byte(b, (byte)')')) { return false; };
+            if (i + 1 < n)
+            {
+                if (!bb_append_byte(b, (byte)'|')) { return false; };
+            };
+        };
+        return true;
+    };
+
+    def p_apply_wrappers(ByteBuf* out, ByteBuf* single, PcreOptions* o) -> bool
+    {
+        if (!bb_init(out, 64)) { return false; };
+        if (o.line_regexp)
+        {
+            if (!bb_append(out, "(?m:^)(?:\0", 9)) { return false; };
+            if (!bb_append(out, single.buf, single.len)) { return false; };
+            if (!bb_append(out, ")(?m:$)\0", 7)) { return false; };
+        }
+        elif (o.word)
+        {
+            if (!bb_append(out, "(?<!\\w)(?:\0", 10)) { return false; };
+            if (!bb_append(out, single.buf, single.len)) { return false; };
+            if (!bb_append(out, ")(?!\\w)\0", 7)) { return false; };
+        }
+        else
+        {
+            if (!bb_append(out, single.buf, single.len)) { return false; };
+        };
+        return true;
+    };
+
+    def p_err_compile(byte* err, int errcap, int code, size_t off) -> void
+    {
+        byte[256] msg;
+        int len = 0;
+        int mlen;
+        if (errcap <= 0) { return; };
+        msg[0] = (byte)0;
+        def{}* emf(int, byte*, size_t) -> int = (byte*)gp_errmsg;
+        mlen = emf(code, @msg[0], (size_t)255);
+        if (mlen < 0) { msg[0] = (byte)0; };
+        p_copy(err, errcap, @len, "PCRE2: error compiling pattern at offset \0");
+        p_put_int(err, errcap, @len, (int)off);
+        p_copy(err, errcap, @len, ": \0");
+        p_copy(err, errcap, @len, @msg[0]);
+    };
+
+    def pcre_options_init(PcreOptions* o) -> void
+    {
+        o.case_insensitive = false;
+        o.smart_case = false;
+        o.word = false;
+        o.line_regexp = false;
+        o.fixed_strings = false;
+        o.multiline = true;
+        o.dotall = false;
+        o.unicode = true;
+        o.crlf = false;
+    };
+
+    def pcre_compile_lens(PcreProgram* p, byte** pats, int* lens, int n, PcreOptions* o, byte* err, int errcap) -> bool
+    {
+        ByteBuf single;
+        ByteBuf final;
+        PcreOptions opt;
+        u32 flags = 0;
+        u32 capture_count = 0;
+        int errcode = 0;
+        size_t erroff = 0;
+        void* cc = (void*)0;
+        void* code;
+        void* md;
+
+        p.code = (void*)0;
+        p.match_data = (void*)0;
+        p.ngroups = 0;
+        p.ready = false;
+        if (n < 1)
+        {
+            p_error(err, errcap, "PCRE2: no pattern given\0");
+            return false;
+        };
+        if (!p_load())
+        {
+            p_error(err, errcap, "PCRE2: could not load libpcre2-8.so.0 (PCRE2 support is unavailable)\0");
+            return false;
+        };
+        // Normalize smart case: smart_case wins over case_insensitive the
+        // same way ripgrep's builder sets one or the other.
+        opt = o;
+        if (opt.smart_case)
+        {
+            opt.case_insensitive = false;
+        };
+        flags = (u32)PCRE2_MULTILINE;
+        if (opt.dotall) { flags = flags `| (u32)PCRE2_DOTALL; };
+        if (opt.unicode)
+        {
+            flags = flags `| (u32)PCRE2_UTF `| (u32)PCRE2_UCP `| (u32)PCRE2_MATCH_INVALID_UTF;
+        };
+        if (!p_append_patterns(@single, pats, lens, n, opt.fixed_strings))
+        {
+            p_error(err, errcap, "PCRE2: out of memory\0");
+            return false;
+        };
+        if (opt.smart_case & !p_has_upper(single.buf, single.len))
+        {
+            flags = flags `| (u32)PCRE2_CASELESS;
+        };
+        if (opt.case_insensitive)
+        {
+            flags = flags `| (u32)PCRE2_CASELESS;
+        };
+        if (!p_apply_wrappers(@final, @single, @opt))
+        {
+            bb_free(@single);
+            p_error(err, errcap, "PCRE2: out of memory\0");
+            return false;
+        };
+        if (opt.crlf)
+        {
+            def{}* ccf(void*) -> void* = (byte*)gp_cc_create;
+            cc = ccf((void*)0);
+            if (cc !== (void*)0)
+            {
+                def{}* snf(void*, u32) -> int = (byte*)gp_set_newline;
+                snf(cc, (u32)PCRE2_NEWLINE_ANYCRLF);
+            };
+        };
+        def{}* comp(byte*, size_t, u32, int*, size_t*, void*) -> void* = (byte*)gp_compile;
+        code = comp(final.buf, (size_t)final.len, flags, @errcode, @erroff, cc);
+        if (cc !== (void*)0)
+        {
+            def{}* ccfree(void*) -> void = (byte*)gp_cc_free;
+            ccfree(cc);
+        };
+        if (code == (void*)0)
+        {
+            p_err_compile(err, errcap, errcode, erroff);
+            bb_free(@single);
+            bb_free(@final);
+            return false;
+        };
+        // ripgrep enables PCRE2 JIT when available (64-bit builds). Beyond
+        // speed, JIT matching with PCRE2_MATCH_INVALID_UTF reports empty
+        // matches at mid-codepoint offsets byte-wise like rg, while the
+        // interpreter skips to the next code point.
+        if (gp_jit !== (void*)0)
+        {
+            def{}* jf(void*, u32) -> int = (byte*)gp_jit;
+            jf(code, (u32)1); // PCRE2_JIT_COMPLETE; failure falls back silently
+        };
+        if (gp_pinfo !== (void*)0)
+        {
+            def{}* pif(void*, u32, void*) -> int = (byte*)gp_pinfo;
+            pif(code, (u32)PCRE2_INFO_CAPTURECOUNT, @capture_count);
+        };
+        def{}* mdf(void*, void*) -> void* = (byte*)gp_md_create;
+        md = mdf(code, (void*)0);
+        if (md == (void*)0)
+        {
+            def{}* cf(void*) -> void = (byte*)gp_code_free;
+            cf(code);
+            bb_free(@single);
+            bb_free(@final);
+            p_error(err, errcap, "PCRE2: out of memory\0");
+            return false;
+        };
+        p.code = code;
+        p.match_data = md;
+        p.ngroups = (int)capture_count;
+        if (p.ngroups > PCRE_MAX_GROUPS) { p.ngroups = PCRE_MAX_GROUPS; };
+        p.ready = true;
+        bb_free(@single);
+        bb_free(@final);
+        return true;
+    };
+
+    def pcre_compile_many(PcreProgram* p, byte** pats, int n, PcreOptions* o, byte* err, int errcap) -> bool
+    {
+        int[256] lens;
+        int i;
+        if (n < 0) { n = 0; };
+        if (n > 256) { n = 256; };
+        for (i = 0; i < n; i++) { lens[i] = p_strlen(pats[i]); };
+        return pcre_compile_lens(p, pats, @lens[0], n, o, err, errcap);
+    };
+
+    def pcre_compile(PcreProgram* p, byte* pattern, int plen, PcreOptions* o, byte* err, int errcap) -> bool
+    {
+        byte*[1] pats;
+        int[1] lens;
+        pats[0] = pattern;
+        lens[0] = plen;
+        return pcre_compile_lens(p, @pats[0], @lens[0], 1, o, err, errcap);
+    };
+
+    def pcre_free(PcreProgram* p) -> void
+    {
+        if (p.match_data !== (void*)0)
+        {
+            def{}* mdf(void*) -> void = (byte*)gp_md_free;
+            mdf(p.match_data);
+        };
+        if (p.code !== (void*)0)
+        {
+            def{}* cf(void*) -> void = (byte*)gp_code_free;
+            cf(p.code);
+        };
+        p.code = (void*)0;
+        p.match_data = (void*)0;
+        p.ngroups = 0;
+        p.ready = false;
+    };
+
+    def pcre_find_at(PcreProgram* p, byte* hay, int len, int start, PcreMatch* m) -> bool
+    {
+        int rc;
+        u64* ov;
+        void* ovp;
+        int g;
+        int i;
+        int s;
+        if (!p.ready) { return false; };
+        if (len < 0) { len = 0; };
+        if (start < 0) { start = 0; };
+        if (start > len) { return false; };
+        if (hay == (byte*)0 & len > 0) { return false; };
+        def{}* mf(void*, byte*, size_t, size_t, u32, void*, void*) -> int = (byte*)gp_match;
+        rc = mf(p.code, hay, (size_t)len, (size_t)start, (u32)0, p.match_data, (void*)0);
+        if (rc < 0) { return false; };
+        def{}* ovf(void*) -> void* = (byte*)gp_ovec;
+        ovp = ovf(p.match_data);
+        if (ovp == (void*)0) { return false; };
+        ov = (u64*)ovp;
+        m.ngroups = p.ngroups;
+        for (i = 0; i < PCRE_MAX_SLOTS; i++) { m.slots[i] = -1; };
+        for (g = 0; g <= p.ngroups; g++)
+        {
+            s = 0;
+            if (ov[2 * g] > (u64)2147483647 | ov[2 * g + 1] > (u64)2147483647)
+            {
+                s = -1;
+            }
+            else
+            {
+                m.slots[2 * g] = (int)ov[2 * g];
+                m.slots[2 * g + 1] = (int)ov[2 * g + 1];
+            };
+        };
+        if (m.slots[0] < 0 | m.slots[1] < 0) { return false; };
+        m.start = m.slots[0];
+        m.end = m.slots[1];
+        return true;
+    };
+
+    def pcre_find(PcreProgram* p, byte* hay, int len, int start, PcreMatch* m) -> bool
+    {
+        return pcre_find_at(p, hay, len, start, m);
+    };
+
+    def pcre_is_match(PcreProgram* p, byte* hay, int len) -> bool
+    {
+        PcreMatch m;
+        return pcre_find_at(p, hay, len, 0, @m);
+    };
+
+    def pcre_match_group(PcreMatch* m, int g, int* s, int* e) -> bool
+    {
+        if (g < 0 | g >= m.ngroups + 1 | 2 * g + 1 >= PCRE_MAX_SLOTS)
+        {
+            *s = -1;
+            *e = -1;
+            return false;
+        };
+        if (m.slots[2 * g] < 0 | m.slots[2 * g + 1] < 0)
+        {
+            *s = -1;
+            *e = -1;
+            return false;
+        };
+        *s = m.slots[2 * g];
+        *e = m.slots[2 * g + 1];
+        return true;
+    };
+
+    def pcre_iter_init(PcreIter* it, int start) -> void
+    {
+        it.pos = start;
+        it.last_end = -1;
+        it.done = false;
+    };
+
+    // Mirrors the pcre2 crate's Matches iterator (grep-pcre2's scanner):
+    // advance one byte after an empty match, suppress an empty match that
+    // starts immediately after a previous match, and allow an empty match at
+    // the very end of the haystack.
+    def pcre_iter_next(PcreProgram* p, byte* hay, int len, PcreIter* it, PcreMatch* m) -> bool
+    {
+        int me;
+        if (it.done) { return false; };
+        while (true)
+        {
+            if (it.pos > len)
+            {
+                it.done = true;
+                return false;
+            };
+            if (!pcre_find_at(p, hay, len, it.pos, m))
+            {
+                it.done = true;
+                return false;
+            };
+            if (m.start == m.end)
+            {
+                me = m.end;
+                it.pos = me + 1;
+                if (me == it.last_end) { continue; };
+                it.last_end = me;
+                return true;
+            };
+            it.last_end = m.end;
+            it.pos = m.end;
+            return true;
+        };
+        return false;
+    };
+
+    // Named capture lookup: returns the group number (>= 1) or -1.
+    def pcre_group_index(PcreProgram* p, byte* name, int nlen) -> int
+    {
+        byte[128] buf;
+        int i;
+        int n;
+        int r;
+        if (!p.ready) { return -1; };
+        if (name == (byte*)0) { return -1; };
+        n = nlen;
+        if (n < 0) { n = p_strlen(name); };
+        if (n >= 128) { n = 127; };
+        for (i = 0; i < n; i++) { buf[i] = name[i]; };
+        buf[n] = (byte)0;
+        def{}* snf(void*, byte*) -> int = (byte*)gp_group_num;
+        r = snf(p.code, @buf[0]);
+        if (r < 1) { return -1; };
+        return r;
+    };
+};
+
+#endif;

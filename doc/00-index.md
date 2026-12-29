@@ -69,7 +69,7 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 05 | implemented | Ignore engine (.gitignore/.ignore/.rgignore, parent dirs, info/exclude, global ignore, `--ignore-file`, all ignore flags); differential fixture suite passes. |
 | 06 | implemented | Buffered streaming LineReader (files/fd/stdin/memory/ByteSource hook), arbitrary-length lines, CRLF, `--null-data`, byte scan helpers, binary detection policy and message; differential binary tests pass. |
 | 07 | implemented | Parser -> AST -> bytecode -> Pike VM in `src/pattern/regex.idk`; captures, classes/POSIX/set ops, Unicode folding tables, `-i/-S/-w/-x/-F`, multiline/dotall, byte mode, CLI invalid-pattern exit 2; design in `doc/regex-design.md`; differential corpus 3039/3039 vs rg. |
-| 08 | planned | |
+| 08 | implemented | `src/pattern/pcre.idk` lazy `dlopen`/`dlsym` binding to system libpcre2-8 10.42; grep-pcre2 wrappers, smart case, `-i/-S/-w/-x/-F`, `-U`/dotall, `--crlf`, Unicode/`--pcre2-unicode`, JIT, named-group lookup, PCRE2 error offsets/exit 2, missing-library fallback, `--pcre2-version`; design/completion record in `doc/08-pcre2-mode.md`; differential corpus 4398/4398 vs `rg -P`. |
 | 09 | planned | |
 | 10 | planned | |
 | 11 | planned | |
@@ -79,12 +79,13 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 15 | planned | |
 | 16 | planned | |
 
-Next unimplemented step: **08 — PCRE2 Mode** (depends on 07, which is
-implemented). The default regex engine is ready for the search pipeline in
-step 09 (`re_compile`/`re_find`/`re_find_at`/`re_iter_*` API in
-`src/pattern/regex.idk`). Step 08 adds PCRE2 via libpcre2 FFI for patterns the
-default engine intentionally rejects (look-around, backreferences, `\p{...}`);
-steps 09 and later remain in dependency order (09 needs 03, 04, 05, 06, 07).
+Next unimplemented step: **09 — Search Pipeline** (depends on 03, 04, 05, 06,
+07, all implemented; step 08 is also complete). Both pattern engines are ready
+for the search pipeline (`re_compile`/`re_find`/`re_find_at`/`re_iter_*` in
+`src/pattern/regex.idk`, and the parallel `pcre_*` API in
+`src/pattern/pcre.idk`). Steps 10 and later remain in dependency order (10
+needs 09; 11 needs 06, 09; 12 needs 06, 09; 13 needs 09, 10; 14 needs 09, 10;
+15 needs 03–14; 16 needs 15).
 
 ## Global definition of done
 

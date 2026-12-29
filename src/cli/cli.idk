@@ -695,7 +695,11 @@ namespace rgcli
         if (c_eq(name, "pcre2-unicode\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.pcre2_unicode = true; return true;
+            // --pcre2-unicode overrides --no-unicode for the PCRE2 engine,
+            // matching rg's last-flag-wins behavior.
+            o.pcre2_unicode = true;
+            o.unicode = true;
+            return true;
         };
         if (c_eq(name, "binary\0"))
         {
@@ -1213,7 +1217,9 @@ namespace rgcli
             if (c_eq(pos, "pcre2-unicode\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-                o.pcre2_unicode = false; return true;
+                o.pcre2_unicode = false;
+                o.unicode = false;
+                return true;
             };
             if (c_eq(pos, "binary\0"))
             {
@@ -2066,11 +2072,6 @@ namespace rgcli
         println("    --pcre2-version");
         println("    --type-list");
         println("    -V, --version");
-    };
-
-    def print_pcre2_version() -> void
-    {
-        println("ideka-rg: PCRE2 support is implemented in step 08");
     };
 
 };

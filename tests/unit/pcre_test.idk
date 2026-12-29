@@ -1,0 +1,265 @@
+// Unit tests for the step 08 PCRE2 engine binding.
+
+#import <standard.idk>;
+#import "src/pattern/pcre.idk";
+
+using standard::io::console;
+using rgpcre;
+
+def slen(byte* s) -> int
+{
+    int n = 0;
+    while (s[n] !== (byte)0) { n++; };
+    return n;
+};
+
+def fail(byte* msg) -> int
+{
+    println("FAIL: ");
+    println(msg);
+    return 1;
+};
+
+def opt_default(PcreOptions* o) -> void
+{
+    pcre_options_init(o);
+};
+
+def do_compile(PcreProgram* p, byte* pat, PcreOptions* o, byte* err) -> bool
+{
+    return pcre_compile(p, pat, slen(pat), o, err, 512);
+};
+
+// Checks first match span for pat on text.
+def first_is(byte* pat, byte* text, int ws, int we, byte* msg) -> int
+{
+    PcreProgram p;
+    PcreOptions o;
+    PcreMatch m;
+    byte[512] err;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0]))
+    {
+        println("compile failed: ");
+        println(pat);
+        println(@err[0]);
+        return fail(msg);
+    };
+    if (!pcre_find(@p, text, slen(text), 0, @m))
+    {
+        pcre_free(@p);
+        println("no match: ");
+        println(pat);
+        return fail(msg);
+    };
+    if (m.start !== ws | m.end !== we)
+    {
+        pcre_free(@p);
+        println("wrong span: ");
+        println(pat);
+        println(m.start);
+        println(m.end);
+        return fail(msg);
+    };
+    pcre_free(@p);
+    return 0;
+};
+
+def span_count(byte* pat, byte* text, int want, byte* msg) -> int
+{
+    PcreProgram p;
+    PcreOptions o;
+    PcreMatch m;
+    byte[512] err;
+    int n = 0;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0])) { return fail(msg); };
+    pcre_iter_init(@it, 0);
+    while (pcre_iter_next(@p, text, slen(text), @it, @m)) { n++; };
+    pcre_free(@p);
+    if (n !== want) { println("wrong match count: "); println(n); return fail(msg); };
+    return 0;
+};
+
+def str_contains(byte* hay, byte* needle) -> bool
+{
+    int i = 0;
+    int j;
+    while (hay[i] !== (byte)0)
+    {
+        j = 0;
+        while (needle[j] !== (byte)0 & hay[i + j] == needle[j]) { j++; };
+        if (needle[j] == (byte)0) { return true; };
+        i++;
+    };
+    return false;
+};
+
+def compile_fails(byte* pat, byte* want_sub, byte* msg) -> int
+{
+    PcreProgram p;
+    PcreOptions o;
+    byte[512] err;
+    opt_default(@o);
+    if (do_compile(@p, pat, @o, @err[0]))
+    {
+        pcre_free(@p);
+        println("unexpectedly compiled: ");
+        println(pat);
+        return fail(msg);
+    };
+    if (!str_contains(@err[0], want_sub))
+    {
+        println("error message mismatch: ");
+        println(@err[0]);
+        return fail(msg);
+    };
+    return 0;
+};
+
+def main(int argc, byte** argv) -> int
+{
+    PcreProgram p;
+    PcreOptions o;
+    PcreMatch m;
+    byte[128] ver;
+    byte[512] err;
+    int rc;
+    int gs;
+    int ge;
+    byte*[2] pats;
+
+    if (!pcre_available()) { return fail("pcre2 library should be available"); };
+    rc = pcre_version(@ver[0], 128);
+    if (!rc | ver[0] < (byte)'0' | ver[0] > (byte)'9')
+    {
+        return fail("pcre2 version string");
+    };
+
+    rc = first_is("(abc)\\1\0", "xxabcabcyy\0", 2, 8, "backreference"); if (rc !== 0) { return rc; };
+    rc = first_is("(?<word>\\w+)\\s+\\k<word>\0", "foo foo bar\0", 0, 7, "named backreference"); if (rc !== 0) { return rc; };
+    rc = first_is("foo(?=bar)\0", "foobar\0", 0, 3, "positive lookahead"); if (rc !== 0) { return rc; };
+    rc = first_is("(?<=foo)bar\0", "foobar\0", 3, 6, "positive lookbehind"); if (rc !== 0) { return rc; };
+    rc = first_is("(?!bar)foo\0", "xfoo\0", 1, 4, "negative lookahead"); if (rc !== 0) { return rc; };
+    rc = first_is("(?>a+)b\0", "aaab\0", 0, 4, "atomic group"); if (rc !== 0) { return rc; };
+    rc = first_is("a++b\0", "aaab\0", 0, 4, "possessive quantifier"); if (rc !== 0) { return rc; };
+    rc = first_is("a\\Kb\0", "ab\0", 1, 2, "K reset start"); if (rc !== 0) { return rc; };
+    rc = first_is("\\p{Lu}+\0", "abCDef\0", 2, 4, "unicode property"); if (rc !== 0) { return rc; };
+    rc = first_is("-2\0", "foo -2 bar\0", 4, 6, "plain match"); if (rc !== 0) { return rc; };
+
+    // Captures and named group lookup.
+    opt_default(@o);
+    if (!pcre_compile(@p, "(?<x>a)(?<b>b)?\0", 15, @o, @err[0], 512)) { return fail("named compile"); };
+    if (pcre_group_index(@p, "x\0", -1) !== 1) { pcre_free(@p); return fail("group index x"); };
+    if (pcre_group_index(@p, "b\0", -1) !== 2) { pcre_free(@p); return fail("group index b"); };
+    if (pcre_group_index(@p, "nope\0", -1) !== -1) { pcre_free(@p); return fail("group index missing"); };
+    if (!pcre_find(@p, "za\0", 2, 0, @m)) { pcre_free(@p); return fail("named find"); };
+    if (m.ngroups !== 2) { pcre_free(@p); return fail("ngroups"); };
+    if (!pcre_match_group(@m, 1, @gs, @ge) | gs !== 1 | ge !== 2) { pcre_free(@p); return fail("group 1 span"); };
+    if (pcre_match_group(@m, 2, @gs, @ge)) { pcre_free(@p); return fail("group 2 should be unset"); };
+    pcre_free(@p);
+
+    // Multiple patterns are wrapped and joined with alternation.
+    pats[0] = "abc\0";
+    pats[1] = "def\0";
+    opt_default(@o);
+    if (!pcre_compile_many(@p, @pats[0], 2, @o, @err[0], 512)) { return fail("multi-pattern compile"); };
+    if (pcre_group_index(@p, "x\0", -1) !== -1) { pcre_free(@p); return fail("multi-pattern lookup"); };
+    if (!pcre_find(@p, "zzdefzz\0", 7, 0, @m) | m.start !== 2 | m.end !== 5)
+    {
+        pcre_free(@p);
+        return fail("multi-pattern match");
+    };
+    pcre_free(@p);
+
+    // Word / line wrappers differ from naive \b.
+    opt_default(@o);
+    o.word = true;
+    if (!do_compile(@p, "-2\0", @o, @err[0])) { return fail("word compile"); };
+    if (!pcre_is_match(@p, "foo -2 bar\0", 10)) { pcre_free(@p); return fail("word match"); };
+    if (pcre_is_match(@p, "foo-2 bar\0", 9)) { pcre_free(@p); return fail("word boundary rejection"); };
+    pcre_free(@p);
+    opt_default(@o);
+    o.line_regexp = true;
+    if (!do_compile(@p, "a.*\0", @o, @err[0])) { return fail("line compile"); };
+    if (!pcre_is_match(@p, "abc\n\0", 4)) { pcre_free(@p); return fail("line match"); };
+    if (pcre_is_match(@p, "xabc\n\0", 5)) { pcre_free(@p); return fail("line rejection"); };
+    pcre_free(@p);
+
+    // Smart case: lowercase pattern is caseless, uppercase triggers sensitive.
+    opt_default(@o);
+    o.smart_case = true;
+    if (!do_compile(@p, "abc\0", @o, @err[0])) { return fail("smart lower compile"); };
+    if (!pcre_is_match(@p, "ABC\0", 3)) { pcre_free(@p); return fail("smart lower match"); };
+    pcre_free(@p);
+    opt_default(@o);
+    o.smart_case = true;
+    if (!do_compile(@p, "Abc\0", @o, @err[0])) { return fail("smart upper compile"); };
+    if (pcre_is_match(@p, "abc\0", 3)) { pcre_free(@p); return fail("smart upper rejection"); };
+    pcre_free(@p);
+    // Backslashed "x" in \x41 is skipped by the smart-case scan.
+    opt_default(@o);
+    o.smart_case = true;
+    if (!do_compile(@p, "\\x41\0", @o, @err[0])) { return fail("smart hex compile"); };
+    if (!pcre_is_match(@p, "a\0", 1)) { pcre_free(@p); return fail("smart hex match"); };
+    pcre_free(@p);
+
+    // Unicode vs byte mode.
+    opt_default(@o);
+    if (!do_compile(@p, "\\w\0", @o, @err[0])) { return fail("unicode compile"); };
+    if (!pcre_find(@p, "é\0", 2, 0, @m) | m.start !== 0 | m.end !== 2)
+    {
+        pcre_free(@p);
+        return fail("unicode \\w");
+    };
+    pcre_free(@p);
+    opt_default(@o);
+    o.unicode = false;
+    if (!do_compile(@p, "\\w\0", @o, @err[0])) { return fail("byte compile"); };
+    if (pcre_is_match(@p, "é\0", 2)) { pcre_free(@p); return fail("byte \\w rejection"); };
+    pcre_free(@p);
+
+    // CRLF line terminator handling.
+    opt_default(@o);
+    o.crlf = true;
+    if (!do_compile(@p, "a$\0", @o, @err[0])) { return fail("crlf compile"); };
+    if (!pcre_is_match(@p, "a\r\nb\r\n\0", 6)) { pcre_free(@p); return fail("crlf match"); };
+    pcre_free(@p);
+    opt_default(@o);
+    if (!do_compile(@p, "a$\0", @o, @err[0])) { return fail("noncrlf compile"); };
+    if (pcre_is_match(@p, "a\r\nb\r\n\0", 6)) { pcre_free(@p); return fail("noncrlf rejection"); };
+    pcre_free(@p);
+
+    // Fixed strings escape metacharacters.
+    opt_default(@o);
+    o.fixed_strings = true;
+    if (!do_compile(@p, "a.c(x)\0", @o, @err[0])) { return fail("fixed compile"); };
+    if (!pcre_is_match(@p, "a.c(x)\0", 6)) { pcre_free(@p); return fail("fixed match"); };
+    if (pcre_is_match(@p, "abc(x)\0", 6)) { pcre_free(@p); return fail("fixed rejection"); };
+    pcre_free(@p);
+
+    // Empty-match iteration mirrors the pcre2 crate: byte-wise progress and
+    // an empty match allowed at the end of the haystack.
+    rc = span_count("x*\0", "ab\0", 3, "empty spans ascii"); if (rc !== 0) { return rc; };
+    rc = span_count("x*\0", "café\0", 6, "empty spans utf8"); if (rc !== 0) { return rc; };
+    rc = span_count("a*?\0", "aaa\0", 4, "lazy empty spans"); if (rc !== 0) { return rc; };
+
+    // Error reporting mirrors PCRE2 (offset in the wrapped pattern).
+    rc = compile_fails("(\0", "offset 5: missing closing parenthesis\0", "err paren"); if (rc !== 0) { return rc; };
+    rc = compile_fails("\\p{Foo}\0", "offset 10: unknown property\0", "err property"); if (rc !== 0) { return rc; };
+    rc = compile_fails("a**\0", "quantifier does not follow\0", "err quantifier"); if (rc !== 0) { return rc; };
+    rc = compile_fails("(?<x>a)(?<x>b)\0", "two named subpatterns\0", "err dupnames"); if (rc !== 0) { return rc; };
+    // Word wrapper changes the error offset exactly like rg (offset 22).
+    opt_default(@o);
+    o.word = true;
+    if (do_compile(@p, "(\0", @o, @err[0])) { return fail("word invalid compiled"); };
+    if (!str_contains(@err[0], "offset 22: missing closing parenthesis\0"))
+    {
+        println(@err[0]);
+        return fail("word wrapper error offset");
+    };
+    if (pcre_group_index(@p, "x\0", -1) !== -1) { return fail("invalid program is inert"); };
+
+    println("pcre_test: OK");
+    return 0;
+};
