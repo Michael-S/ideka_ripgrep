@@ -78,6 +78,60 @@ namespace rgsearch
         int cap;
     };
 
+    // Replacement output highlight intervals (byte ranges in the replaced
+    // text). Adjacent ranges are merged so back-to-back replacements form one
+    // colored span, matching ripgrep's printer.
+    struct RInterval
+    {
+        int start;
+        int end;
+    };
+
+    struct RIntervalList
+    {
+        RInterval* items;
+        int n;
+        int cap;
+    };
+
+    // A match with optional capture slots, used by JSON and multiline
+    // replacement output.
+    struct MRec
+    {
+        int gs;
+        int ge;
+        int slot_off;
+    };
+
+    struct MList
+    {
+        MRec* items;
+        int n;
+        int cap;
+        int* slots;
+        int scap;
+        int ngroups;
+    };
+
+    // A group of matches that share one output record / JSON event in
+    // multiline mode.
+    struct Chunk
+    {
+        int m_first;
+        int m_last;
+        int line_s;
+        int line_e;
+        bool boundary;
+        bool multi;
+    };
+
+    struct ChunkList
+    {
+        Chunk* items;
+        int n;
+        int cap;
+    };
+
     struct LineRec
     {
         byte* text;
@@ -151,6 +205,11 @@ namespace rgsearch
         i64 stat_files_with;
         i64 stat_files_searched;
         i64 stat_bytes_searched;
+        i64 j_matches;
+        i64 j_lines;
+        i64 j_searches;
+        i64 j_files_with;
+        i64 j_bytes_searched;
         i64 t_search_start_ns;
         i64 t_total_start_ns;
     };
@@ -690,6 +749,498 @@ namespace rgsearch
         if (m.is_pcre) { pcre_free(@m.pcre); }
         else { re_free(@m.re); };
     };
+
+    def mat_ngroups(Matcher* m) -> int
+    {
+        if (m.is_pcre) { return m.pcre.ngroups; };
+        return m.re.ngroups;
+    };
+
+    def mat_group_index(Matcher* m, byte* name, int nlen) -> int
+    {
+        if (m.is_pcre) { return pcre_group_index(@m.pcre, name, nlen); };
+        return re_group_index(@m.re, name, nlen);
+    };
+
+    // Same iteration semantics as mat_next, but also returns the capture
+    // slots of each match (offsets relative to hay).
+    def mat_next_caps(Matcher* m, byte* hay, int len, int* pos, int* last_end, bool* done, Span* out, int* slots, int* ng_out) -> bool
+    {
+        Span sp;
+        int me;
+        int i;
+        int ng;
+        while (true)
+        {
+            if (*done) { return false; };
+            if (*pos > len) { *done = true; return false; };
+            if (m.is_pcre)
+            {
+                PcreMatch pm;
+                if (!pcre_find_at(@m.pcre, hay, len, *pos, @pm)) { *done = true; return false; };
+                sp.start = pm.start;
+                sp.end = pm.end;
+                ng = pm.ngroups;
+                for (i = 0; i < PCRE_MAX_SLOTS; i++) { slots[i] = pm.slots[i]; };
+            }
+            else
+            {
+                ReMatch rm;
+                if (!re_find_at(@m.re, hay, len, *pos, @rm)) { *done = true; return false; };
+                sp.start = rm.start;
+                sp.end = rm.end;
+                ng = rm.ngroups;
+                for (i = 0; i < RE_MAX_SLOTS; i++) { slots[i] = rm.slots[i]; };
+            };
+            if (sp.start == sp.end)
+            {
+                me = sp.end;
+                *pos = me + 1;
+                if (me == *last_end) { continue; };
+                *last_end = me;
+                out.start = sp.start;
+                out.end = sp.end;
+                out.global_off = (i64)0;
+                *ng_out = ng;
+                return true;
+            };
+            *last_end = sp.end;
+            *pos = sp.end;
+            out.start = sp.start;
+            out.end = sp.end;
+            out.global_off = (i64)0;
+            *ng_out = ng;
+            return true;
+        };
+        return false;
+    };
+
+    // ------------------------------------------------------------------
+    // Replacement expansion
+    // ------------------------------------------------------------------
+
+    def rep_is_name_char(byte c) -> bool
+    {
+        if (c >= (byte)'a' & c <= (byte)'z') { return true; };
+        if (c >= (byte)'A' & c <= (byte)'Z') { return true; };
+        if (c >= (byte)'0' & c <= (byte)'9') { return true; };
+        if (c == (byte)'_') { return true; };
+        return false;
+    };
+
+    def rep_parse_index(byte* s, int n) -> int
+    {
+        int v = 0;
+        int i;
+        byte c;
+        if (n <= 0 | n > 9) { return -1; };
+        for (i = 0; i < n; i++)
+        {
+            c = s[i];
+            if (c < (byte)'0' | c > (byte)'9') { return -1; };
+            v = v * 10 + (int)(c - (byte)'0');
+        };
+        return v;
+    };
+
+    def rep_ref_group(Matcher* m, int* slots, int ngroups, byte* name, int nlen) -> int
+    {
+        int g;
+        int i;
+        bool digits = true;
+        if (nlen <= 0) { return -1; };
+        for (i = 0; i < nlen; i++)
+        {
+            if (name[i] < (byte)'0' | name[i] > (byte)'9') { digits = false; break; };
+        };
+        if (digits) { g = rep_parse_index(name, nlen); }
+        else { g = mat_group_index(m, name, nlen); };
+        if (g < 0 | g > ngroups) { return -1; };
+        if (2 * g + 1 >= 128) { return -1; };
+        if (slots[2 * g] < 0 | slots[2 * g + 1] < 0) { return -1; };
+        return g;
+    };
+
+    def rep_append_group(ByteBuf* out, byte* hay, int len, int* slots, int g) -> void
+    {
+        int s;
+        int e;
+        if (g < 0) { return; };
+        s = slots[2 * g];
+        e = slots[2 * g + 1];
+        if (s < 0 | e < 0 | s > e | e > len) { return; };
+        bb_append(out, hay + s, e - s);
+    };
+
+    // Expands a replacement template using the capture slots of one match.
+    // Mirrors regex::Captures::expand: $$ literal, ${name} braces, $name
+    // greedy over [0-9A-Za-z_], an unknown reference expands to nothing, and
+    // an unclosed ${ (or bare $) stays literal.
+    def rep_expand(Matcher* m, byte* hay, int len, int* slots, int ngroups, byte* rep, ByteBuf* out) -> void
+    {
+        int rlen = s_len(rep);
+        int i = 0;
+        int j;
+        int g;
+        byte c;
+        while (i < rlen)
+        {
+            if (rep[i] !== (byte)'$')
+            {
+                bb_append_byte(out, rep[i]);
+                i++;
+                continue;
+            };
+            if (i + 1 >= rlen)
+            {
+                bb_append_byte(out, (byte)'$');
+                i++;
+                continue;
+            };
+            c = rep[i + 1];
+            if (c == (byte)'$')
+            {
+                bb_append_byte(out, (byte)'$');
+                i = i + 2;
+                continue;
+            };
+            if (c == (byte)'{')
+            {
+                j = i + 2;
+                while (j < rlen & rep[j] !== (byte)'}') { j++; };
+                if (j >= rlen | j == i + 2)
+                {
+                    bb_append_byte(out, (byte)'$');
+                    i++;
+                    continue;
+                };
+                g = rep_ref_group(m, slots, ngroups, rep + i + 2, j - (i + 2));
+                if (g >= 0) { rep_append_group(out, hay, len, slots, g); };
+                i = j + 1;
+                continue;
+            };
+            if (rep_is_name_char(c))
+            {
+                j = i + 1;
+                while (j < rlen & rep_is_name_char(rep[j])) { j++; };
+                g = rep_ref_group(m, slots, ngroups, rep + i + 1, j - (i + 1));
+                if (g >= 0) { rep_append_group(out, hay, len, slots, g); };
+                i = j;
+                continue;
+            };
+            bb_append_byte(out, (byte)'$');
+            i++;
+        };
+    };
+
+    def ril_init(RIntervalList* l) -> void
+    {
+        l.items = (RInterval*)0;
+        l.n = 0;
+        l.cap = 0;
+    };
+
+    def ril_free(RIntervalList* l) -> void
+    {
+        if (l.items !== (RInterval*)0) { ffree((void*)l.items); };
+        l.items = (RInterval*)0;
+        l.n = 0;
+        l.cap = 0;
+    };
+
+    def ril_push_merge(RIntervalList* l, int s, int e) -> void
+    {
+        RInterval* ni;
+        int i;
+        if (e <= s) { return; };
+        if (l.n > 0 & s <= l.items[l.n - 1].end)
+        {
+            if (e > l.items[l.n - 1].end) { l.items[l.n - 1].end = e; };
+            return;
+        };
+        if (l.n >= l.cap)
+        {
+            int newcap = l.cap * 2;
+            if (newcap < 8) { newcap = 8; };
+            ni = (RInterval*)fmalloc((size_t)newcap * sizeof(RInterval));
+            for (i = 0; i < l.n; i++)
+            {
+                ni[i].start = l.items[i].start;
+                ni[i].end = l.items[i].end;
+            };
+            if (l.items !== (RInterval*)0) { ffree((void*)l.items); };
+            l.items = ni;
+            l.cap = newcap;
+        };
+        l.items[l.n].start = s;
+        l.items[l.n].end = e;
+        l.n = l.n + 1;
+    };
+
+    def ml_init(MList* ml) -> void
+    {
+        ml.items = (MRec*)0;
+        ml.n = 0;
+        ml.cap = 0;
+        ml.slots = (int*)0;
+        ml.scap = 0;
+        ml.ngroups = 0;
+    };
+
+    def ml_free(MList* ml) -> void
+    {
+        if (ml.items !== (MRec*)0) { ffree((void*)ml.items); };
+        if (ml.slots !== (int*)0) { ffree((void*)ml.slots); };
+        ml.items = (MRec*)0;
+        ml.n = 0;
+        ml.cap = 0;
+        ml.slots = (int*)0;
+        ml.scap = 0;
+    };
+
+    def ml_reserve_slots(MList* ml, int need) -> bool
+    {
+        int newcap;
+        int i;
+        int* ns;
+        if (need <= ml.scap) { return true; };
+        newcap = ml.scap;
+        if (newcap < 512) { newcap = 512; };
+        while (newcap < need) { newcap = newcap * 2; };
+        ns = (int*)fmalloc((size_t)newcap * sizeof(int));
+        if (ns == (int*)0) { return false; };
+        for (i = 0; i < ml.scap; i++) { ns[i] = ml.slots[i]; };
+        if (ml.slots !== (int*)0) { ffree((void*)ml.slots); };
+        ml.slots = ns;
+        ml.scap = newcap;
+        return true;
+    };
+
+    def ml_push(MList* ml, int gs, int ge, int* slots, int ncopies) -> void
+    {
+        MRec* ni;
+        int i;
+        if (ml.n >= ml.cap)
+        {
+            int newcap = ml.cap * 2;
+            if (newcap < 32) { newcap = 32; };
+            ni = (MRec*)fmalloc((size_t)newcap * sizeof(MRec));
+            for (i = 0; i < ml.n; i++)
+            {
+                ni[i].gs = ml.items[i].gs;
+                ni[i].ge = ml.items[i].ge;
+                ni[i].slot_off = ml.items[i].slot_off;
+            };
+            if (ml.items !== (MRec*)0) { ffree((void*)ml.items); };
+            ml.items = ni;
+            ml.cap = newcap;
+        };
+        ml.items[ml.n].gs = gs;
+        ml.items[ml.n].ge = ge;
+        if (ncopies > 0 & slots !== (int*)0)
+        {
+            if (!ml_reserve_slots(ml, ml.n * ncopies + ncopies)) { ml.items[ml.n].slot_off = -1; }
+            else
+            {
+                ml.items[ml.n].slot_off = ml.n * ncopies;
+                for (i = 0; i < ncopies; i++) { ml.slots[ml.n * ncopies + i] = slots[i]; };
+            };
+        }
+        else
+        {
+            ml.items[ml.n].slot_off = -1;
+        };
+        ml.n = ml.n + 1;
+    };
+
+    // Runs the matcher over a whole buffer and records every match (with
+    // capture slots when want_slots is true).
+    def collect_matches(Matcher* m, byte* hay, int len, bool want_slots, MList* ml) -> void
+    {
+        int pos = 0;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        int[128] slots;
+        int ng = 0;
+        int ncopies;
+        ml_init(ml);
+        ml.ngroups = mat_ngroups(m);
+        ncopies = 0;
+        if (want_slots) { ncopies = 2 * (ml.ngroups + 1); };
+        while (mat_next_caps(m, hay, len, @pos, @last_end, @done, @sp, @slots[0], @ng))
+        {
+            if (sp.start == sp.end & sp.start == len) { continue; };
+            if (want_slots)
+            {
+                if (ng < ml.ngroups) { ml.ngroups = ng; ncopies = 2 * (ml.ngroups + 1); };
+                ml_push(ml, sp.start, sp.end, @slots[0], ncopies);
+            }
+            else
+            {
+                ml_push(ml, sp.start, sp.end, (int*)0, 0);
+            };
+        };
+    };
+
+    def cl_init(ChunkList* cl) -> void
+    {
+        cl.items = (Chunk*)0;
+        cl.n = 0;
+        cl.cap = 0;
+    };
+
+    def cl_free(ChunkList* cl) -> void
+    {
+        if (cl.items !== (Chunk*)0) { ffree((void*)cl.items); };
+        cl.items = (Chunk*)0;
+        cl.n = 0;
+        cl.cap = 0;
+    };
+
+    def cl_push(ChunkList* cl, int mf, int ml, int ls, int le, bool boundary, bool multi) -> int
+    {
+        Chunk* nc;
+        int i;
+        if (cl.n >= cl.cap)
+        {
+            int newcap = cl.cap * 2;
+            if (newcap < 16) { newcap = 16; };
+            nc = (Chunk*)fmalloc((size_t)newcap * sizeof(Chunk));
+            for (i = 0; i < cl.n; i++)
+            {
+                nc[i].m_first = cl.items[i].m_first;
+                nc[i].m_last = cl.items[i].m_last;
+                nc[i].line_s = cl.items[i].line_s;
+                nc[i].line_e = cl.items[i].line_e;
+                nc[i].boundary = cl.items[i].boundary;
+                nc[i].multi = cl.items[i].multi;
+            };
+            if (cl.items !== (Chunk*)0) { ffree((void*)cl.items); };
+            cl.items = nc;
+            cl.cap = newcap;
+        };
+        cl.items[cl.n].m_first = mf;
+        cl.items[cl.n].m_last = ml;
+        cl.items[cl.n].line_s = ls;
+        cl.items[cl.n].line_e = le;
+        cl.items[cl.n].boundary = boundary;
+        cl.items[cl.n].multi = multi;
+        cl.n = cl.n + 1;
+        return cl.n - 1;
+    };
+
+    def ls_line_at(LineStore* ls, int off) -> int
+    {
+        int i;
+        i64 lo;
+        i64 hi;
+        if (ls.n <= 0) { return 0; };
+        for (i = 0; i < ls.n; i++)
+        {
+            lo = ls.lines[i].file_offset;
+            hi = lo + (i64)ls.lines[i].raw_len;
+            if ((i64)off >= lo & (i64)off < hi) { return i; };
+        };
+        return ls.n - 1;
+    };
+
+    def match_is_boundary(byte* hay, int gs, int ge, Options* o) -> bool
+    {
+        int i;
+        byte b;
+        if (gs == ge) { return true; };
+        for (i = gs; i < ge; i++)
+        {
+            b = hay[i];
+            if (o.null_data)
+            {
+                if (b !== (byte)0) { return false; };
+            }
+            else
+            {
+                if (b !== (byte)'\n' & b !== (byte)'\r') { return false; };
+            };
+        };
+        return true;
+    };
+
+    // Groups matches into output chunks: matches consisting only of line
+    // terminators (or empty matches) merge across consecutive lines, while
+    // ordinary matches are grouped per line as ripgrep's multiline searcher
+    // does. Matches whose start line is no longer marked matched (e.g. cut by
+    // -m) are skipped.
+    def build_chunks(MList* ml, LineStore* ls, byte* hay, int len, Options* o, ChunkList* cl) -> void
+    {
+        int i;
+        int ls_i;
+        int le_i;
+        bool bnd;
+        int ci;
+        bool mm;
+        Chunk* last;
+        cl_init(cl);
+        for (i = 0; i < ml.n; i++)
+        {
+            int gs = ml.items[i].gs;
+            int ge = ml.items[i].ge;
+            if (gs >= len & ge >= len) { ls_i = ls.n - 1; }
+            else { ls_i = ls_line_at(ls, gs); };
+            if (ge > gs) { le_i = ls_line_at(ls, ge - 1); }
+            else { le_i = ls_i; };
+            if (ls_i < 0 | ls_i >= ls.n) { continue; };
+            if (!ls.lines[ls_i].matched) { continue; };
+            if (le_i < ls_i) { le_i = ls_i; };
+            if (le_i >= ls.n) { le_i = ls.n - 1; };
+            bnd = match_is_boundary(hay, gs, ge, o);
+            mm = bnd | (ls_i !== le_i);
+            if (cl.n > 0)
+            {
+                last = @cl.items[cl.n - 1];
+                if (bnd & last.boundary & ls_i <= last.line_e + 1)
+                {
+                    last.m_last = i;
+                    if (le_i > last.line_e) { last.line_e = le_i; };
+                    continue;
+                };
+                if ((last.multi | mm) & ls_i <= last.line_e + 1)
+                {
+                    last.m_last = i;
+                    if (le_i > last.line_e) { last.line_e = le_i; };
+                    last.multi = true;
+                    continue;
+                };
+                if (!mm & !last.multi & !last.boundary & ls_i == last.line_s & le_i == last.line_e)
+                {
+                    last.m_last = i;
+                    continue;
+                };
+            };
+            ci = cl_push(cl, i, i, ls_i, le_i, bnd, mm);
+        };
+    };
+
+    // Formats the numeric fields used by JSON timing objects.
+    def w_timing_human(Writer* w, i64 ns) -> void
+    {
+        i64 micros;
+        i64 sec;
+        i64 frac;
+        i64 div = (i64)100000;
+        if (ns < (i64)0) { ns = (i64)0; };
+        micros = (ns + (i64)500) / (i64)1000;
+        sec = micros / (i64)1000000;
+        frac = micros % (i64)1000000;
+        w_int(w, sec);
+        w_byte(w, (byte)'.');
+        while (div > (i64)0)
+        {
+            w_byte(w, (byte)(48 + (int)((frac / div) % (i64)10)));
+            div = div / (i64)10;
+        };
+        w_byte(w, (byte)'s');
+    };
+
 
     // ------------------------------------------------------------------
     // Reading input and building line records
@@ -1271,6 +1822,176 @@ namespace rgsearch
         };
     };
 
+    // Builds a line with all matches replaced by the -r template. Highlight
+    // intervals cover the replacement bytes in the result.
+    def build_line_replaced(Matcher* m, byte* hay, int len, byte* rep, ByteBuf* out, RIntervalList* iv, bool want_iv) -> void
+    {
+        int pos = 0;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        int[128] slots;
+        int ng = 0;
+        int copied = 0;
+        int before;
+        int after;
+        int upto;
+        ril_init(iv);
+        bb_init(out, len + 16);
+        while (mat_next_caps(m, hay, len, @pos, @last_end, @done, @sp, @slots[0], @ng))
+        {
+            upto = sp.start;
+            if (upto > len) { upto = len; };
+            if (upto > copied) { bb_append(out, hay + copied, upto - copied); };
+            copied = upto;
+            before = out.len;
+            rep_expand(m, hay, len, @slots[0], ng, rep, out);
+            after = out.len;
+            if (want_iv & after > before) { ril_push_merge(iv, before, after); };
+            if (sp.end > copied) { copied = sp.end; };
+            if (copied > len) { copied = len; };
+        };
+        if (copied < len) { bb_append(out, hay + copied, len - copied); };
+    };
+
+    // Writes text[trimoff..endpos) highlighting intervals when hl is set.
+    def w_iv_content(SearchState* st, byte* text, int len, RIntervalList* iv, int trimoff, int endpos, bool hl) -> void
+    {
+        int pos;
+        int i;
+        int s0;
+        int e0;
+        if (endpos > len) { endpos = len; };
+        if (trimoff < 0) { trimoff = 0; };
+        if (trimoff > endpos) { trimoff = endpos; };
+        pos = trimoff;
+        if (hl)
+        {
+            for (i = 0; i < iv.n; i++)
+            {
+                s0 = iv.items[i].start;
+                e0 = iv.items[i].end;
+                if (e0 <= trimoff | s0 >= endpos) { continue; };
+                if (s0 < trimoff) { s0 = trimoff; };
+                if (e0 > endpos) { e0 = endpos; };
+                if (s0 < pos) { s0 = pos; };
+                if (s0 > e0) { continue; };
+                if (s0 > pos) { w_bytes(@st.w, text + pos, s0 - pos); };
+                if (e0 > s0)
+                {
+                    style_start(@st.w, @st.colors.match);
+                    w_bytes(@st.w, text + s0, e0 - s0);
+                    style_end(@st.w);
+                };
+                pos = e0;
+            };
+        };
+        if (pos < endpos) { w_bytes(@st.w, text + pos, endpos - pos); };
+    };
+
+    // Prefix + (possibly truncated) replaced line content + terminator.
+    def emit_replaced_built(SearchState* st, byte* path, LineRec* ln, ByteBuf* out, RIntervalList* iv, int col, bool has_col, i64 off, bool has_off) -> void
+    {
+        Options* o = st.o;
+        int trimoff = 0;
+        int clen;
+        bool hl = span_is_positive(st);
+        if (out.len < 0) { return; };
+        if (o.trim) { trimoff = trim_len(out.buf, out.len); };
+        clen = out.len - trimoff;
+        emit_prefix(st, path, ln.lineno, st.line_number, col, has_col, off, has_off, true);
+        if (o.max_columns > 0 & clen >= o.max_columns)
+        {
+            if (!o.max_columns_preview)
+            {
+                w_omitted_line(st, ln.raw_matches, true);
+                out_term(st, ln.had_cr);
+                return;
+            };
+            int cutoff = utf8_prefix_len(out.buf + trimoff, clen, o.max_columns);
+            w_iv_content(st, out.buf, out.len, iv, trimoff, trimoff + cutoff, hl);
+            if (msg_positive(st) & ln.span_cnt > 0)
+            {
+                int shown = 0;
+                int i;
+                for (i = 0; i < iv.n; i++)
+                {
+                    if (iv.items[i].start - trimoff < cutoff) { shown++; };
+                };
+                w_more_matches(st, ln.span_cnt, shown);
+            }
+            else
+            {
+                w_puts(@st.w, " [... omitted end of long line]");
+            };
+            out_term(st, ln.had_cr);
+            return;
+        };
+        w_iv_content(st, out.buf, out.len, iv, trimoff, out.len, hl);
+        out_term(st, ln.had_cr);
+    };
+
+    def emit_full_line_replaced(SearchState* st, byte* path, LineRec* ln, int col, bool has_col, i64 off, bool has_off) -> void
+    {
+        ByteBuf out;
+        RIntervalList iv;
+        build_line_replaced(@st.m, ln.text, ln.len, st.o.replace, @out, @iv, span_is_positive(st));
+        emit_replaced_built(st, path, ln, @out, @iv, col, has_col, off, has_off);
+        bb_free(@out);
+        ril_free(@iv);
+    };
+
+    // -o with -r: each match excerpt is its expanded replacement.
+    def emit_excerpt_replaced(SearchState* st, byte* path, LineRec* ln) -> void
+    {
+        Options* o = st.o;
+        int pos = 0;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        int[128] slots;
+        int ng = 0;
+        bool hl = span_is_positive(st);
+        while (mat_next_caps(@st.m, ln.text, ln.len, @pos, @last_end, @done, @sp, @slots[0], @ng))
+        {
+            ByteBuf ex;
+            int col = sp.start + 1;
+            i64 off = ln.file_offset + (i64)sp.start;
+            int trimoff = 0;
+            int tlen;
+            bb_init(@ex, 16);
+            rep_expand(@st.m, ln.text, ln.len, @slots[0], ng, o.replace, @ex);
+            if (o.trim) { trimoff = trim_len(ex.buf, ex.len); };
+            tlen = ex.len - trimoff;
+            if (o.max_columns > 0 & tlen > o.max_columns)
+            {
+                emit_prefix(st, path, ln.lineno, st.line_number, col, st.column_on, off, o.byte_offset, true);
+                if (!o.max_columns_preview)
+                {
+                    w_puts(@st.w, "[Omitted long matching line]");
+                }
+                else
+                {
+                    int cutoff = utf8_prefix_len(ex.buf + trimoff, tlen, o.max_columns);
+                    if (hl) { style_start(@st.w, @st.colors.match); };
+                    w_bytes(@st.w, ex.buf + trimoff, cutoff);
+                    if (hl) { style_end(@st.w); };
+                    w_puts(@st.w, " [... 0 more matches]");
+                };
+                out_term(st, ln.had_cr);
+            }
+            else
+            {
+                emit_prefix(st, path, ln.lineno, st.line_number, col, st.column_on, off, o.byte_offset, true);
+                if (hl) { style_start(@st.w, @st.colors.match); };
+                w_bytes(@st.w, ex.buf + trimoff, tlen);
+                if (hl) { style_end(@st.w); };
+                out_term(st, ln.had_cr);
+            };
+            bb_free(@ex);
+        };
+    };
+
     // Full-line record. only_span >= 0 highlights just that match (vimgrep).
     def emit_full_line(SearchState* st, byte* path, LineStore* ls, LineRec* ln, bool is_match, int col, bool has_col, i64 off, bool has_off, int only_span) -> void
     {
@@ -1387,6 +2108,7 @@ namespace rgsearch
     {
         Options* o = st.o;
         bool positive = !st.m.invert;
+        bool repl_pos = (o.replace !== (byte*)0) & positive;
         if (line_will_emit(st, ln, is_match))
         {
             maybe_heading(st, path);
@@ -1397,6 +2119,38 @@ namespace rgsearch
             if (is_match & positive & ln.span_cnt > 0)
             {
                 int i;
+                if (repl_pos & o.only_matching)
+                {
+                    emit_excerpt_replaced(st, path, ln);
+                    return;
+                };
+                if (repl_pos)
+                {
+                    ByteBuf rout;
+                    RIntervalList riv;
+                    int vpos = 0;
+                    int vlast = -1;
+                    bool vdone = false;
+                    Span vsp;
+                    int[128] vslots;
+                    int vng = 0;
+                    int delta = 0;
+                    build_line_replaced(@st.m, ln.text, ln.len, o.replace, @rout, @riv, span_is_positive(st));
+                    while (mat_next_caps(@st.m, ln.text, ln.len, @vpos, @vlast, @vdone, @vsp, @vslots[0], @vng))
+                    {
+                        ByteBuf vexp;
+                        int vcol = vsp.start + delta + 1;
+                        i64 voff = ln.file_offset + (i64)vsp.start;
+                        bb_init(@vexp, 16);
+                        rep_expand(@st.m, ln.text, ln.len, @vslots[0], vng, o.replace, @vexp);
+                        emit_replaced_built(st, path, ln, @rout, @riv, vcol, true, voff, o.byte_offset);
+                        delta = delta + vexp.len - (vsp.end - vsp.start);
+                        bb_free(@vexp);
+                    };
+                    bb_free(@rout);
+                    ril_free(@riv);
+                    return;
+                };
                 for (i = 0; i < ln.span_cnt; i++)
                 {
                     int si = ln.span_off + i;
@@ -1424,6 +2178,11 @@ namespace rgsearch
         if (o.only_matching & is_match)
         {
             int i;
+            if (repl_pos)
+            {
+                emit_excerpt_replaced(st, path, ln);
+                return;
+            };
             for (i = 0; i < ln.span_cnt; i++)
             {
                 int si = ln.span_off + i;
@@ -1448,6 +2207,11 @@ namespace rgsearch
             {
                 int si = ln.span_off;
                 if (si < ls.nspans) { col = ls.spans[si].start + 1; };
+            };
+            if (repl_pos)
+            {
+                emit_full_line_replaced(st, path, ln, col, has_col, ln.file_offset, o.byte_offset);
+                return;
             };
             emit_full_line(st, path, ls, ln, true, col, has_col, ln.file_offset, o.byte_offset, -1);
             return;
@@ -1567,6 +2331,901 @@ namespace rgsearch
                 st.any_group_printed = true;
             };
         };
+    };
+
+    // Builds the replaced bytes of one multiline chunk [cstart, cend).
+    def build_chunk_replaced(Matcher* m, byte* src, int src_len, int cstart, int cend, MList* ml, int mf, int mlast, byte* rep, ByteBuf* out, RIntervalList* iv, bool want_iv) -> void
+    {
+        int copied = cstart;
+        int i;
+        int gs;
+        int ge;
+        int before;
+        int after;
+        int* sl;
+        ril_init(iv);
+        bb_init(out, cend - cstart + 16);
+        for (i = mf; i <= mlast & i < ml.n; i++)
+        {
+            gs = ml.items[i].gs;
+            ge = ml.items[i].ge;
+            if (gs < cstart) { gs = cstart; };
+            if (ge > cend) { ge = cend; };
+            if (gs > copied) { bb_append(out, src + copied, gs - copied); };
+            if (gs < copied) { continue; };
+            copied = gs;
+            before = out.len;
+            if (ml.items[i].slot_off >= 0)
+            {
+                sl = ml.slots + ml.items[i].slot_off;
+            }
+            else
+            {
+                int[128] zsl;
+                int zi;
+                for (zi = 0; zi < 128; zi++) { zsl[zi] = -1; };
+                sl = @zsl[0];
+            };
+            rep_expand(m, src, src_len, sl, ml.ngroups, rep, out);
+            after = out.len;
+            if (want_iv & after > before) { ril_push_merge(iv, before, after); };
+            if (ge > copied) { copied = ge; };
+            if (copied > cend) { copied = cend; };
+        };
+        if (copied < cend) { bb_append(out, src + copied, cend - copied); };
+    };
+
+    // Strips the original last-line terminator from a replaced chunk when it
+    // survived replacement, so the caller writes it via out_term once.
+    def strip_chunk_term(LineStore* ls, byte* src, int line_e, ByteBuf* out, RIntervalList* iv) -> void
+    {
+        int term_len = ls.lines[line_e].raw_len - ls.lines[line_e].len;
+        int term_start = (int)ls.lines[line_e].file_offset + ls.lines[line_e].len;
+        int i;
+        int k;
+        int n;
+        if (term_len <= 0 | out.len < term_len) { return; };
+        for (i = 0; i < term_len; i++)
+        {
+            if (out.buf[out.len - term_len + i] !== src[term_start + i]) { return; };
+        };
+        out.len = out.len - term_len;
+        n = 0;
+        for (i = 0; i < iv.n; i++)
+        {
+            int s0 = iv.items[i].start;
+            int e0 = iv.items[i].end;
+            if (s0 >= out.len) { continue; };
+            if (e0 > out.len) { e0 = out.len; };
+            if (e0 <= s0) { continue; };
+            iv.items[n].start = s0;
+            iv.items[n].end = e0;
+            n++;
+        };
+        iv.n = n;
+    };
+
+    def ml_chunk_bounds(LineStore* ls, Chunk* ck, int* cstart, int* cend) -> void
+    {
+        *cstart = (int)ls.lines[ck.line_s].file_offset;
+        *cend = (int)(ls.lines[ck.line_e].file_offset + (i64)ls.lines[ck.line_e].raw_len);
+    };
+
+    // Emits one multiline chunk in replacement mode (full replaced chunk,
+    // -o replacement excerpts, or one --vimgrep record per match).
+    def emit_ml_chunk_replaced(SearchState* st, byte* path, LineStore* ls, byte* src, int src_len, MList* ml, ChunkList* cl, int ci) -> void
+    {
+        Options* o = st.o;
+        Chunk* ck = @cl.items[ci];
+        LineRec tmp;
+        ByteBuf out;
+        RIntervalList iv;
+        int cstart;
+        int cend;
+        int i;
+        int m;
+        int line_s = ck.line_s;
+        int line_e = ck.line_e;
+        int lstart = (int)ls.lines[line_s].file_offset;
+        int first_gs;
+        int col;
+        bool hl = span_is_positive(st);
+        ml_chunk_bounds(ls, ck, @cstart, @cend);
+        tmp.lineno = ls.lines[line_s].lineno;
+        tmp.had_cr = ls.lines[line_e].had_cr;
+        tmp.raw_matches = ck.m_last - ck.m_first + 1;
+        tmp.span_cnt = ck.m_last - ck.m_first + 1;
+        tmp.file_offset = (i64)cstart;
+        tmp.text = src + cstart;
+        tmp.len = cend - cstart;
+        if (!st.heading) { maybe_heading(st, path); };
+        if (o.only_matching)
+        {
+            for (i = ck.m_first; i <= ck.m_last & i < ml.n; i++)
+            {
+                ByteBuf ex;
+                int gs = ml.items[i].gs;
+                int li = ls_line_at(ls, gs);
+                int trimoff = 0;
+                int tlen;
+                int* sl;
+                bb_init(@ex, 16);
+                if (ml.items[i].slot_off >= 0) { sl = ml.slots + ml.items[i].slot_off; }
+                else
+                {
+                    int[128] zsl;
+                    int zi;
+                    for (zi = 0; zi < 128; zi++) { zsl[zi] = -1; };
+                    sl = @zsl[0];
+                };
+                rep_expand(@st.m, src, src_len, sl, ml.ngroups, o.replace, @ex);
+                if (o.trim) { trimoff = trim_len(ex.buf, ex.len); };
+                tlen = ex.len - trimoff;
+                col = gs - (int)ls.lines[li].file_offset + 1;
+                emit_prefix(st, path, ls.lines[li].lineno, st.line_number, col, st.column_on, (i64)gs, o.byte_offset, true);
+                if (hl) { style_start(@st.w, @st.colors.match); };
+                w_bytes(@st.w, ex.buf + trimoff, tlen);
+                if (hl) { style_end(@st.w); };
+                out_term(st, ls.lines[li].had_cr);
+                bb_free(@ex);
+            };
+            return;
+        };
+        build_chunk_replaced(@st.m, src, src_len, cstart, cend, ml, ck.m_first, ck.m_last, o.replace, @out, @iv, hl);
+        strip_chunk_term(ls, src, line_e, @out, @iv);
+        first_gs = ml.items[ck.m_first].gs;
+        col = first_gs - lstart + 1;
+        if (o.vimgrep)
+        {
+            int mdelta = 0;
+            for (i = ck.m_first; i <= ck.m_last & i < ml.n; i++)
+            {
+                int mcol = ml.items[i].gs - lstart + mdelta + 1;
+                ByteBuf mexp;
+                int* msl;
+                if (ml.items[i].slot_off >= 0) { msl = ml.slots + ml.items[i].slot_off; }
+                else
+                {
+                    int[128] mzsl;
+                    int mzi;
+                    for (mzi = 0; mzi < 128; mzi++) { mzsl[mzi] = -1; };
+                    msl = @mzsl[0];
+                };
+                bb_init(@mexp, 16);
+                rep_expand(@st.m, src, src_len, msl, ml.ngroups, o.replace, @mexp);
+                emit_replaced_built(st, path, @tmp, @out, @iv, mcol, true, (i64)ml.items[i].gs, o.byte_offset);
+                mdelta = mdelta + mexp.len - (ml.items[i].ge - ml.items[i].gs);
+                bb_free(@mexp);
+            };
+        }
+        else
+        {
+            emit_replaced_built(st, path, @tmp, @out, @iv, col, st.column_on, (i64)cstart, o.byte_offset);
+        };
+        bb_free(@out);
+        ril_free(@iv);
+    };
+
+    // Multiline replacement output path: each chunk is one record (cross-line
+    // matches collapse to their replacement), with context lines emitted as
+    // usual around chunks.
+    def emit_store_output_ml_replaced(SearchState* st, byte* path, LineStore* ls, byte* src, int src_len) -> void
+    {
+        Options* o = st.o;
+        MList ml;
+        ChunkList cl;
+        int* line_chunk;
+        int i;
+        int ci;
+        int j;
+        if (ls.n == 0) { return; };
+        collect_matches(@st.m, src, src_len, true, @ml);
+        build_chunks(@ml, ls, src, src_len, o, @cl);
+        line_chunk = (int*)fmalloc((size_t)ls.n * sizeof(int));
+        for (i = 0; i < ls.n; i++) { line_chunk[i] = -1; };
+        for (ci = 0; ci < cl.n; ci++)
+        {
+            for (j = cl.items[ci].line_s; j <= cl.items[ci].line_e & j < ls.n; j++)
+            {
+                if (line_chunk[j] < 0) { line_chunk[j] = ci; };
+            };
+        };
+        if (st.heading) { st.any_group_printed = false; };
+        if (o.passthru)
+        {
+            for (i = 0; i < ls.n; i++)
+            {
+                ci = line_chunk[i];
+                if (ci >= 0)
+                {
+                    if (i == cl.items[ci].line_s) { emit_ml_chunk_replaced(st, path, ls, src, src_len, @ml, @cl, ci); st.any_group_printed = true; };
+                    continue;
+                };
+                if (line_will_emit(st, @ls.lines[i], false))
+                {
+                    emit_record(st, path, ls, @ls.lines[i], false);
+                    st.any_group_printed = true;
+                };
+            };
+        }
+        else if (st.before > 0 | st.after > 0)
+        {
+            Group* groups;
+            int ng = 0;
+            int gcap = 16;
+            int cur;
+            groups = (Group*)fmalloc((size_t)gcap * sizeof(Group));
+            for (i = 0; i < ls.n; i++)
+            {
+                if (!ls.lines[i].matched) { continue; };
+                int gs2 = i - st.before;
+                int ge2 = i + st.after;
+                if (gs2 < 0) { gs2 = 0; };
+                if (ge2 >= ls.n) { ge2 = ls.n - 1; };
+                if (ng == 0)
+                {
+                    groups[0].start = gs2;
+                    groups[0].end = ge2;
+                    ng = 1;
+                }
+                else if (gs2 <= groups[ng - 1].end + 1)
+                {
+                    if (ge2 > groups[ng - 1].end) { groups[ng - 1].end = ge2; };
+                }
+                else
+                {
+                    if (ng >= gcap)
+                    {
+                        int newcap2 = gcap * 2;
+                        Group* ngr = (Group*)fmalloc((size_t)newcap2 * sizeof(Group));
+                        int k2;
+                        for (k2 = 0; k2 < ng; k2++)
+                        {
+                            ngr[k2].start = groups[k2].start;
+                            ngr[k2].end = groups[k2].end;
+                        };
+                        ffree((void*)groups);
+                        groups = ngr;
+                        gcap = newcap2;
+                    };
+                    groups[ng].start = gs2;
+                    groups[ng].end = ge2;
+                    ng++;
+                };
+            };
+            for (cur = 0; cur < ng; cur++)
+            {
+                bool any = false;
+                bool skipgrp = true;
+                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                {
+                    if (ls.lines[j].matched | line_chunk[j] >= 0) { any = true; skipgrp = false; };
+                };
+                if (skipgrp & !any) { continue; };
+                if (st.any_group_printed & st.separators_active) { emit_separator(st); };
+                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                {
+                    ci = line_chunk[j];
+                    if (ci >= 0)
+                    {
+                        if (j == cl.items[ci].line_s) { emit_ml_chunk_replaced(st, path, ls, src, src_len, @ml, @cl, ci); };
+                        continue;
+                    };
+                    if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched))
+                    {
+                        emit_record(st, path, ls, @ls.lines[j], ls.lines[j].matched);
+                    };
+                };
+                st.any_group_printed = true;
+            };
+            if (groups !== (Group*)0) { ffree((void*)groups); };
+        }
+        else
+        {
+            for (i = 0; i < ls.n; i++)
+            {
+                ci = line_chunk[i];
+                if (ci >= 0 & i == cl.items[ci].line_s)
+                {
+                    emit_ml_chunk_replaced(st, path, ls, src, src_len, @ml, @cl, ci);
+                    st.any_group_printed = true;
+                };
+            };
+        };
+        if (line_chunk !== (int*)0) { ffree((void*)line_chunk); };
+        cl_free(@cl);
+        ml_free(@ml);
+    };
+
+    // ------------------------------------------------------------------
+    // JSON Lines output (step 13)
+    // ------------------------------------------------------------------
+
+    def now_ns() -> i64
+    {
+        TimeVal tv;
+        gettimeofday(@tv, (void*)0);
+        return tv.sec * (i64)1000000000 + tv.usec * (i64)1000;
+    };
+
+    def utf8_is_valid(byte* s, int len) -> bool
+    {
+        int i = 0;
+        int need;
+        byte b;
+        byte c;
+        while (i < len)
+        {
+            b = s[i];
+            if (b < (byte)0x80) { i++; continue; };
+            if (b < (byte)0xC2) { return false; };
+            if (b <= (byte)0xDF)
+            {
+                if (i + 1 >= len) { return false; };
+                c = s[i + 1];
+                if ((c `& (byte)0xC0) !== (byte)0x80) { return false; };
+                i = i + 2;
+                continue;
+            };
+            if (b == (byte)0xE0)
+            {
+                if (i + 2 >= len) { return false; };
+                c = s[i + 1];
+                if (c < (byte)0xA0 | c > (byte)0xBF) { return false; };
+                if ((s[i + 2] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                i = i + 3;
+                continue;
+            };
+            if (b >= (byte)0xE1 & b <= (byte)0xEC | b >= (byte)0xEE & b <= (byte)0xEF)
+            {
+                if (i + 2 >= len) { return false; };
+                if ((s[i + 1] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                if ((s[i + 2] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                i = i + 3;
+                continue;
+            };
+            if (b == (byte)0xED)
+            {
+                if (i + 2 >= len) { return false; };
+                c = s[i + 1];
+                if (c < (byte)0x80 | c > (byte)0x9F) { return false; };
+                if ((s[i + 2] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                i = i + 3;
+                continue;
+            };
+            if (b == (byte)0xF0)
+            {
+                if (i + 3 >= len) { return false; };
+                c = s[i + 1];
+                if (c < (byte)0x90 | c > (byte)0xBF) { return false; };
+                if ((s[i + 2] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                if ((s[i + 3] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                i = i + 4;
+                continue;
+            };
+            if (b >= (byte)0xF1 & b <= (byte)0xF3)
+            {
+                if (i + 3 >= len) { return false; };
+                if ((s[i + 1] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                if ((s[i + 2] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                if ((s[i + 3] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                i = i + 4;
+                continue;
+            };
+            if (b == (byte)0xF4)
+            {
+                if (i + 3 >= len) { return false; };
+                c = s[i + 1];
+                if (c < (byte)0x80 | c > (byte)0x8F) { return false; };
+                if ((s[i + 2] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                if ((s[i + 3] `& (byte)0xC0) !== (byte)0x80) { return false; };
+                i = i + 4;
+                continue;
+            };
+            return false;
+        };
+        return true;
+    };
+
+    def j_hex_digit(Writer* w, int v) -> void
+    {
+        v = v `& 15;
+        if (v < 10) { w_byte(w, (byte)(48 + v)); }
+        else { w_byte(w, (byte)(97 + v - 10)); };
+    };
+
+    def j_escaped(Writer* w, byte* s, int len) -> void
+    {
+        int i;
+        byte b;
+        w_byte(w, (byte)'"');
+        for (i = 0; i < len; i++)
+        {
+            b = s[i];
+            if (b == (byte)'"') { w_bytes(w, "\\\"", 2); }
+            elif (b == (byte)'\\') { w_bytes(w, "\\\\", 2); }
+            elif (b == (byte)8) { w_bytes(w, "\\b", 2); }
+            elif (b == (byte)12) { w_bytes(w, "\\f", 2); }
+            elif (b == (byte)10) { w_bytes(w, "\\n", 2); }
+            elif (b == (byte)13) { w_bytes(w, "\\r", 2); }
+            elif (b == (byte)9) { w_bytes(w, "\\t", 2); }
+            elif (b < (byte)32)
+            {
+                w_bytes(w, "\\u00", 4);
+                j_hex_digit(w, (int)((b >> 4) `& 15));
+                j_hex_digit(w, (int)(b `& 15));
+            }
+            else { w_byte(w, b); };
+        };
+        w_byte(w, (byte)'"');
+    };
+
+    def b64_char(int v) -> byte
+    {
+        v = v `& 63;
+        if (v < 26) { return (byte)(65 + v); };
+        if (v < 52) { return (byte)(97 + v - 26); };
+        if (v < 62) { return (byte)(48 + v - 52); };
+        if (v == 62) { return (byte)'+'; };
+        return (byte)'/';
+    };
+
+    def j_base64(Writer* w, byte* s, int len) -> void
+    {
+        int i = 0;
+        int n;
+        int b0;
+        int b1;
+        int b2;
+        w_byte(w, (byte)'"');
+        while (i + 3 <= len)
+        {
+            b0 = (int)s[i];
+            b1 = (int)s[i + 1];
+            b2 = (int)s[i + 2];
+            w_byte(w, b64_char(b0 >> 2));
+            w_byte(w, b64_char(((b0 `& 3) << 4) `| (b1 >> 4)));
+            w_byte(w, b64_char(((b1 `& 15) << 2) `| (b2 >> 6)));
+            w_byte(w, b64_char(b2 `& 63));
+            i = i + 3;
+        };
+        n = len - i;
+        if (n == 1)
+        {
+            b0 = (int)s[i];
+            w_byte(w, b64_char(b0 >> 2));
+            w_byte(w, b64_char((b0 `& 3) << 4));
+            w_bytes(w, "==", 2);
+        }
+        elif (n == 2)
+        {
+            b0 = (int)s[i];
+            b1 = (int)s[i + 1];
+            w_byte(w, b64_char(b0 >> 2));
+            w_byte(w, b64_char(((b0 `& 3) << 4) `| (b1 >> 4)));
+            w_byte(w, b64_char((b1 `& 15) << 2));
+            w_byte(w, (byte)'=');
+        };
+        w_byte(w, (byte)'"');
+    };
+
+    def json_data(Writer* w, byte* s, int len) -> void
+    {
+        if (s == (byte*)0) { len = 0; };
+        if (utf8_is_valid(s, len))
+        {
+            w_puts(w, "{\"text\":");
+            j_escaped(w, s, len);
+            w_byte(w, (byte)'}');
+        }
+        else
+        {
+            w_puts(w, "{\"bytes\":");
+            j_base64(w, s, len);
+            w_byte(w, (byte)'}');
+        };
+    };
+
+    def json_path(Writer* w, byte* path) -> void
+    {
+        json_data(w, path, s_len(path));
+    };
+
+    def json_time_end(Writer* w, i64 ns) -> void
+    {
+        w_puts(w, "{\"secs\":");
+        w_int(w, ns / (i64)1000000000);
+        w_puts(w, ",\"nanos\":");
+        w_int(w, ns % (i64)1000000000);
+        w_puts(w, ",\"human\":\"");
+        w_timing_human(w, ns);
+        w_puts(w, "\"}");
+    };
+
+    def json_time_alpha(Writer* w, i64 ns) -> void
+    {
+        w_puts(w, "{\"human\":\"");
+        w_timing_human(w, ns);
+        w_puts(w, "\",\"nanos\":");
+        w_int(w, ns % (i64)1000000000);
+        w_puts(w, ",\"secs\":");
+        w_int(w, ns / (i64)1000000000);
+        w_puts(w, "}");
+    };
+
+    def json_maybe_begin(SearchState* st, byte* path, bool* began) -> void
+    {
+        if (*began) { return; };
+        *began = true;
+        st.w.count_bytes = true;
+        w_puts(@st.w, "{\"type\":\"begin\",\"data\":{\"path\":");
+        json_path(@st.w, path);
+        w_puts(@st.w, "}}\n");
+        st.w.count_bytes = false;
+    };
+
+    def json_write_sub_parts(Writer* w, byte* msrc, int mlen, int ps, int pe, bool has_rep, byte* repbuf, int replen) -> void
+    {
+        w_puts(w, "{\"match\":");
+        json_data(w, msrc, mlen);
+        if (has_rep)
+        {
+            w_puts(w, ",\"replacement\":");
+            json_data(w, repbuf, replen);
+        };
+        w_puts(w, ",\"start\":");
+        w_int(w, (i64)ps);
+        w_puts(w, ",\"end\":");
+        w_int(w, (i64)pe);
+        w_byte(w, (byte)'}');
+    };
+
+    def json_write_sub(Writer* w, byte* hay, int hlen, int s0, int e0, bool has_rep, byte* repbuf, int replen) -> void
+    {
+        if (s0 < 0) { s0 = 0; };
+        if (e0 < s0) { e0 = s0; };
+        if (e0 > hlen) { e0 = hlen; };
+        json_write_sub_parts(w, hay + s0, e0 - s0, s0, e0, has_rep, repbuf, replen);
+    };
+
+    def json_emit_line_event(SearchState* st, byte* path, LineStore* ls, byte* src, int idx, bool is_match, bool* began) -> void
+    {
+        LineRec* ln = @ls.lines[idx];
+        Options* o = st.o;
+        int roff = (int)ln.file_offset;
+        int rlen = ln.raw_len;
+        int mpos = 0;
+        int mlast = -1;
+        bool mdone = false;
+        Span msp;
+        int[128] mslots;
+        int mng = 0;
+        bool first = true;
+        json_maybe_begin(st, path, began);
+        st.w.count_bytes = true;
+        if (is_match) { w_puts(@st.w, "{\"type\":\"match\",\"data\":{\"path\":"); }
+        else { w_puts(@st.w, "{\"type\":\"context\",\"data\":{\"path\":"); };
+        json_path(@st.w, path);
+        w_puts(@st.w, ",\"lines\":");
+        json_data(@st.w, src + roff, rlen);
+        w_puts(@st.w, ",\"line_number\":");
+        w_int(@st.w, (i64)ln.lineno);
+        w_puts(@st.w, ",\"absolute_offset\":");
+        w_int(@st.w, ln.file_offset);
+        w_puts(@st.w, ",\"submatches\":[");
+        if (!(is_match & st.m.invert))
+        {
+            while (mat_next_caps(@st.m, ln.text, ln.len, @mpos, @mlast, @mdone, @msp, @mslots[0], @mng))
+            {
+                if (!first) { w_byte(@st.w, (byte)','); };
+                first = false;
+                json_write_sub(@st.w, ln.text, ln.len, msp.start, msp.end, false, (byte*)0, 0);
+            };
+        };
+        w_puts(@st.w, "]}}\n");
+        st.w.count_bytes = false;
+    };
+
+    def json_emit_chunk_event(SearchState* st, byte* path, LineStore* ls, byte* src, int src_len, MList* ml, ChunkList* cl, int ci, bool* began) -> void
+    {
+        Chunk* ck = @cl.items[ci];
+        Options* o = st.o;
+        int line_s = ck.line_s;
+        int line_e = ck.line_e;
+        int cstart = (int)ls.lines[line_s].file_offset;
+        int cend = (int)(ls.lines[line_e].file_offset + (i64)ls.lines[line_e].raw_len);
+        int i;
+        bool first = true;
+        int gs;
+        int ge;
+        json_maybe_begin(st, path, began);
+        st.w.count_bytes = true;
+        w_puts(@st.w, "{\"type\":\"match\",\"data\":{\"path\":");
+        json_path(@st.w, path);
+        w_puts(@st.w, ",\"lines\":");
+        json_data(@st.w, src + cstart, cend - cstart);
+        w_puts(@st.w, ",\"line_number\":");
+        w_int(@st.w, (i64)ls.lines[line_s].lineno);
+        w_puts(@st.w, ",\"absolute_offset\":");
+        w_int(@st.w, (i64)cstart);
+        w_puts(@st.w, ",\"submatches\":[");
+        for (i = ck.m_first; i <= ck.m_last & i < ml.n; i++)
+        {
+            gs = ml.items[i].gs;
+            ge = ml.items[i].ge;
+            if (!first) { w_byte(@st.w, (byte)','); };
+            first = false;
+            json_write_sub_parts(@st.w, src + gs, ge - gs, gs - cstart, ge - cstart, false, (byte*)0, 0);
+        };
+        w_puts(@st.w, "]}}\n");
+        st.w.count_bytes = false;
+    };
+
+    def json_write_end(SearchState* st, byte* path, bool has_bin, i64 bin_off, i64 elapsed_ns, i64 bytes_searched, i64 bytes_printed, bool file_match, int count_lines, int count_matches) -> void
+    {
+        int matches = count_matches;
+        if (st.m.invert) { matches = 0; };
+        st.w.count_bytes = false;
+        w_puts(@st.w, "{\"type\":\"end\",\"data\":{\"path\":");
+        json_path(@st.w, path);
+        w_puts(@st.w, ",\"binary_offset\":");
+        if (has_bin) { w_int(@st.w, bin_off); }
+        else { w_puts(@st.w, "null"); };
+        w_puts(@st.w, ",\"stats\":{\"elapsed\":");
+        json_time_end(@st.w, elapsed_ns);
+        w_puts(@st.w, ",\"searches\":1,\"searches_with_match\":");
+        if (file_match) { w_int(@st.w, (i64)1); } else { w_int(@st.w, (i64)0); };
+        w_puts(@st.w, ",\"bytes_searched\":");
+        w_int(@st.w, bytes_searched);
+        w_puts(@st.w, ",\"bytes_printed\":");
+        w_int(@st.w, bytes_printed);
+        w_puts(@st.w, ",\"matched_lines\":");
+        w_int(@st.w, (i64)count_lines);
+        w_puts(@st.w, ",\"matches\":");
+        w_int(@st.w, (i64)matches);
+        w_puts(@st.w, "}}}\n");
+    };
+
+    def json_write_summary(SearchState* st) -> void
+    {
+        i64 now = now_ns();
+        i64 search_ns = now - st.t_search_start_ns;
+        i64 total_ns = now - st.t_total_start_ns;
+        st.w.count_bytes = false;
+        w_puts(@st.w, "{\"data\":{\"elapsed_total\":");
+        json_time_alpha(@st.w, total_ns);
+        w_puts(@st.w, ",\"stats\":{\"bytes_printed\":");
+        w_int(@st.w, st.w.counted);
+        w_puts(@st.w, ",\"bytes_searched\":");
+        w_int(@st.w, st.j_bytes_searched);
+        w_puts(@st.w, ",\"elapsed\":");
+        json_time_alpha(@st.w, search_ns);
+        w_puts(@st.w, ",\"matched_lines\":");
+        w_int(@st.w, st.j_lines);
+        w_puts(@st.w, ",\"matches\":");
+        w_int(@st.w, st.j_matches);
+        w_puts(@st.w, ",\"searches\":");
+        w_int(@st.w, st.j_searches);
+        w_puts(@st.w, ",\"searches_with_match\":");
+        w_int(@st.w, st.j_files_with);
+        w_puts(@st.w, "}},\"type\":\"summary\"}\n");
+    };
+
+    def json_select_lines(SearchState* st, byte* path, LineStore* ls, byte* src, bool* began) -> void
+    {
+        Options* o = st.o;
+        int i;
+        int j;
+        int ng;
+        int gcap;
+        int cur;
+        Group* groups;
+        if (ls.n == 0) { return; };
+        if (o.passthru)
+        {
+            for (i = 0; i < ls.n; i++)
+            {
+                json_emit_line_event(st, path, ls, src, i, ls.lines[i].matched, began);
+            };
+            return;
+        };
+        if (st.before > 0 | st.after > 0)
+        {
+            ng = 0;
+            gcap = 16;
+            groups = (Group*)fmalloc((size_t)gcap * sizeof(Group));
+            for (i = 0; i < ls.n; i++)
+            {
+                if (!ls.lines[i].matched) { continue; };
+                int gs2 = i - st.before;
+                int ge2 = i + st.after;
+                if (gs2 < 0) { gs2 = 0; };
+                if (ge2 >= ls.n) { ge2 = ls.n - 1; };
+                if (ng == 0)
+                {
+                    groups[0].start = gs2;
+                    groups[0].end = ge2;
+                    ng = 1;
+                }
+                else if (gs2 <= groups[ng - 1].end + 1)
+                {
+                    if (ge2 > groups[ng - 1].end) { groups[ng - 1].end = ge2; };
+                }
+                else
+                {
+                    if (ng >= gcap)
+                    {
+                        int newcap2 = gcap * 2;
+                        Group* ngr = (Group*)fmalloc((size_t)newcap2 * sizeof(Group));
+                        int k2;
+                        for (k2 = 0; k2 < ng; k2++)
+                        {
+                            ngr[k2].start = groups[k2].start;
+                            ngr[k2].end = groups[k2].end;
+                        };
+                        ffree((void*)groups);
+                        groups = ngr;
+                        gcap = newcap2;
+                    };
+                    groups[ng].start = gs2;
+                    groups[ng].end = ge2;
+                    ng++;
+                };
+            };
+            for (cur = 0; cur < ng; cur++)
+            {
+                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                {
+                    json_emit_line_event(st, path, ls, src, j, ls.lines[j].matched, began);
+                };
+            };
+            if (groups !== (Group*)0) { ffree((void*)groups); };
+            return;
+        };
+        for (i = 0; i < ls.n; i++)
+        {
+            if (!ls.lines[i].matched) { continue; };
+            json_emit_line_event(st, path, ls, src, i, true, began);
+        };
+    };
+
+    def emit_json_file(SearchState* st, byte* path, LineStore* ls, byte* src, int src_len, bool binary, i64 bin_off, bool text_mode, int count_lines, int count_matches, i64 elapsed_ns, i64 bytes_searched) -> bool
+    {
+        Options* o = st.o;
+        bool began = false;
+        bool ml_positive = st.m.multiline & !st.m.invert;
+        bool has_bin = binary & !text_mode;
+        i64 base;
+        MList ml;
+        ChunkList cl;
+        int* line_chunk;
+        int i;
+        int j;
+        int ci;
+        int ng;
+        int gcap;
+        int cur;
+        Group* groups;
+        base = st.w.counted;
+        if (ls.n == 0) { return false; };
+        if (st.quiet)
+        {
+            return false;
+        };
+        if (ml_positive)
+        {
+            collect_matches(@st.m, src, src_len, o.replace !== (byte*)0, @ml);
+            build_chunks(@ml, ls, src, src_len, o, @cl);
+            line_chunk = (int*)fmalloc((size_t)ls.n * sizeof(int));
+            for (i = 0; i < ls.n; i++) { line_chunk[i] = -1; };
+            for (ci = 0; ci < cl.n; ci++)
+            {
+                for (j = cl.items[ci].line_s; j <= cl.items[ci].line_e & j < ls.n; j++)
+                {
+                    if (line_chunk[j] < 0) { line_chunk[j] = ci; };
+                };
+            };
+            if (o.passthru)
+            {
+                for (i = 0; i < ls.n; i++)
+                {
+                    ci = line_chunk[i];
+                    if (ci >= 0)
+                    {
+                        if (i == cl.items[ci].line_s)
+                        {
+                            json_emit_chunk_event(st, path, ls, src, src_len, @ml, @cl, ci, @began);
+                        };
+                        continue;
+                    };
+                    json_emit_line_event(st, path, ls, src, i, false, @began);
+                };
+            }
+            else if (st.before > 0 | st.after > 0)
+            {
+                ng = 0;
+                gcap = 16;
+                groups = (Group*)fmalloc((size_t)gcap * sizeof(Group));
+                for (i = 0; i < ls.n; i++)
+                {
+                    if (!ls.lines[i].matched) { continue; };
+                    int gs2 = i - st.before;
+                    int ge2 = i + st.after;
+                    if (gs2 < 0) { gs2 = 0; };
+                    if (ge2 >= ls.n) { ge2 = ls.n - 1; };
+                    if (ng == 0)
+                    {
+                        groups[0].start = gs2;
+                        groups[0].end = ge2;
+                        ng = 1;
+                    }
+                    else if (gs2 <= groups[ng - 1].end + 1)
+                    {
+                        if (ge2 > groups[ng - 1].end) { groups[ng - 1].end = ge2; };
+                    }
+                    else
+                    {
+                        if (ng >= gcap)
+                        {
+                            int newcap3 = gcap * 2;
+                            Group* ngr3 = (Group*)fmalloc((size_t)newcap3 * sizeof(Group));
+                            int k3;
+                            for (k3 = 0; k3 < ng; k3++)
+                            {
+                                ngr3[k3].start = groups[k3].start;
+                                ngr3[k3].end = groups[k3].end;
+                            };
+                            ffree((void*)groups);
+                            groups = ngr3;
+                            gcap = newcap3;
+                        };
+                        groups[ng].start = gs2;
+                        groups[ng].end = ge2;
+                        ng++;
+                    };
+                };
+                for (cur = 0; cur < ng; cur++)
+                {
+                    for (j = groups[cur].start; j <= groups[cur].end; j++)
+                    {
+                        ci = line_chunk[j];
+                        if (ci >= 0)
+                        {
+                            if (j == cl.items[ci].line_s)
+                            {
+                                json_emit_chunk_event(st, path, ls, src, src_len, @ml, @cl, ci, @began);
+                            };
+                            continue;
+                        };
+                        json_emit_line_event(st, path, ls, src, j, ls.lines[j].matched, @began);
+                    };
+                };
+                if (groups !== (Group*)0) { ffree((void*)groups); };
+            }
+            else
+            {
+                for (i = 0; i < ls.n; i++)
+                {
+                    ci = line_chunk[i];
+                    if (ci >= 0 & i == cl.items[ci].line_s)
+                    {
+                        json_emit_chunk_event(st, path, ls, src, src_len, @ml, @cl, ci, @began);
+                    };
+                };
+            };
+            if (line_chunk !== (int*)0) { ffree((void*)line_chunk); };
+            cl_free(@cl);
+            ml_free(@ml);
+        }
+        else
+        {
+            json_select_lines(st, path, ls, src, @began);
+        };
+        if (began)
+        {
+            json_write_end(st, path, has_bin, bin_off, elapsed_ns, bytes_searched, st.w.counted - base, (count_lines > 0), count_lines, count_matches);
+        };
+        return began;
     };
 
     def emit_count(SearchState* st, byte* path, int count) -> void
@@ -1703,6 +3362,7 @@ namespace rgsearch
         int total_matches = 0;
         int count_lines = 0;
         int count_matches = 0;
+        int json_matched_lines = 0;
         bool file_match = false;
         int i;
         int matched_seen = 0;
@@ -1714,7 +3374,12 @@ namespace rgsearch
         int comp_status;
         int comp_spawn_errno;
         bool input_failed = false;
+        i64 t_file_start;
+        i64 bytes_searched = (i64)0;
+        bool hit_max = false;
+        i64 max_limit_bytes = (i64)0;
 
+        t_file_start = now_ns();
         st.file_heading_printed = false;
         if (!bb_init(@buf, 4096)) { st.errors = true; return; };
         if (is_stdin)
@@ -1791,7 +3456,7 @@ namespace rgsearch
         binary = false;
         bin_off = (i64)0;
         if (!text_mode) { binary = has_nul_byte(buf.buf, buf.len, @bin_off); };
-        if (!binary | text_mode)
+        if (!o.json & (!binary | text_mode))
         {
             st.stat_bytes_searched = st.stat_bytes_searched + (i64)buf.len;
         };
@@ -1805,6 +3470,7 @@ namespace rgsearch
         skip_discovered_binary = binary & !explicit_root & !o.binary & !text_mode;
         if (skip_discovered_binary)
         {
+            if (o.json & st.quiet) { st.j_searches = st.j_searches + 1; };
             file_max_zero(st, path, true);
             bb_free(@buf);
             return;
@@ -1868,6 +3534,11 @@ namespace rgsearch
                     if (st.m.max_count >= 0 & matched_seen >= st.m.max_count)
                     {
                         reached_max = true;
+                        if (!hit_max)
+                        {
+                            hit_max = true;
+                            max_limit_bytes = ls.lines[i].file_offset + (i64)ls.lines[i].raw_len;
+                        };
                         if (!st.m.passthru & st.mode == MODE_NORMAL & st.after > 0)
                         {
                             forced_left = st.after;
@@ -1879,7 +3550,7 @@ namespace rgsearch
                         };
                     };
                 };
-                if (st.quiet & ls.lines[i].matched & !o.stats) { stop_read = true; break; };
+                if (st.quiet & ls.lines[i].matched & !o.stats & !o.json) { stop_read = true; break; };
             };
             ls_truncate(@ls, keep_n);
             for (i = 0; i < ls.n; i++)
@@ -1893,14 +3564,58 @@ namespace rgsearch
             };
         };
 
+        if (o.json)
+        {
+            bytes_searched = (i64)buf.len;
+            json_matched_lines = count_lines;
+            if (st.m.multiline)
+            {
+                json_matched_lines = 0;
+                for (i = 0; i < ls.n; i++)
+                {
+                    if (ls.lines[i].matched) { json_matched_lines++; };
+                };
+            };
+            if (binary & !text_mode)
+            {
+                bytes_searched = bin_off;
+            }
+            else if (st.m.max_count >= 0)
+            {
+                if (st.m.multiline)
+                {
+                    if (!multi_span & count_lines >= st.m.max_count)
+                    {
+                        int lastm = -1;
+                        for (i = 0; i < ls.n; i++)
+                        {
+                            if (ls.lines[i].matched) { lastm = i; };
+                        };
+                        if (lastm >= 0) { bytes_searched = ls.lines[lastm].file_offset + (i64)ls.lines[lastm].raw_len; };
+                    };
+                }
+                else if (hit_max)
+                {
+                    bytes_searched = max_limit_bytes;
+                };
+            };
+            if (st.quiet)
+            {
+                st.j_bytes_searched = st.j_bytes_searched + bytes_searched;
+                st.j_searches = st.j_searches + 1;
+                st.j_lines = st.j_lines + (i64)json_matched_lines;
+                if (!st.m.invert) { st.j_matches = st.j_matches + (i64)count_matches; };
+                if (json_matched_lines > 0) { st.j_files_with = st.j_files_with + 1; };
+            };
+        };
         st.stat_matches = st.stat_matches + (i64)count_matches;
         st.stat_lines = st.stat_lines + (i64)count_lines;
         if (file_match) { st.stat_files_with = st.stat_files_with + 1; };
-        st.w.count_bytes = st.mode == MODE_NORMAL;
+        st.w.count_bytes = st.mode == MODE_NORMAL & !o.json;
 
         // Binary files in the default print modes report a single message
         // instead of their matching lines.
-        if (binary & !text_mode & st.mode == MODE_NORMAL)
+        if (binary & !text_mode & st.mode == MODE_NORMAL & !o.json)
         {
             if (file_match)
             {
@@ -1941,7 +3656,30 @@ namespace rgsearch
         else
         {
             if (file_match & !input_failed) { st.found = true; };
-            if (!st.quiet) { emit_store_output(st, path, @ls); };
+            if (o.json)
+            {
+                bool jbegan = emit_json_file(st, path, @ls, buf.buf, buf.len, binary, bin_off, text_mode,
+                                             json_matched_lines, count_matches, now_ns() - t_file_start, bytes_searched);
+                if (jbegan)
+                {
+                    st.j_bytes_searched = st.j_bytes_searched + bytes_searched;
+                    st.j_searches = st.j_searches + 1;
+                    st.j_lines = st.j_lines + (i64)json_matched_lines;
+                    if (!st.m.invert) { st.j_matches = st.j_matches + (i64)count_matches; };
+                    if (json_matched_lines > 0) { st.j_files_with = st.j_files_with + 1; };
+                };
+            }
+            else if (!st.quiet)
+            {
+                if (st.m.multiline & o.replace !== (byte*)0 & !st.m.invert)
+                {
+                    emit_store_output_ml_replaced(st, path, @ls, buf.buf, buf.len);
+                }
+                else
+                {
+                    emit_store_output(st, path, @ls);
+                };
+            };
         };
 
         ls_free(@ls);
@@ -1951,13 +3689,6 @@ namespace rgsearch
     // ------------------------------------------------------------------
     // Entry point
     // ------------------------------------------------------------------
-
-    def now_ns() -> i64
-    {
-        TimeVal tv;
-        gettimeofday(@tv, (void*)0);
-        return tv.sec * (i64)1000000000 + tv.usec * (i64)1000;
-    };
 
     def w_seconds(SearchState* st, i64 ns) -> void
     {
@@ -2018,6 +3749,11 @@ namespace rgsearch
         st.stat_files_with = (i64)0;
         st.stat_files_searched = (i64)0;
         st.stat_bytes_searched = (i64)0;
+        st.j_matches = (i64)0;
+        st.j_lines = (i64)0;
+        st.j_searches = (i64)0;
+        st.j_files_with = (i64)0;
+        st.j_bytes_searched = (i64)0;
         st.t_search_start_ns = (i64)0;
         st.t_total_start_ns = (i64)0;
         w_init(@st.w);
@@ -2073,7 +3809,7 @@ namespace rgsearch
             {
                 // Sort/type validation failure must not search anything; path
                 // errors are reported but remaining files are still searched.
-                if (pl.n == 0)
+                if (pl.n == 0 & !(o.json & o.search_mode == MODE_NORMAL & o.max_count !== 0))
                 {
                     pathlist_free(@pl);
                     mat_free(@m);
@@ -2132,7 +3868,7 @@ namespace rgsearch
 
         for (i = 0; i < n_entries; i++)
         {
-            if (st.quiet & st.found & !o.stats) { break; };
+            if (st.quiet & st.found & !o.stats & !o.json) { break; };
             process_file(@st, entries[i].path, entries[i].explicit_root, entries[i].is_stdin);
             w_flush(@st.w);
             if (st.w.failed)
@@ -2149,7 +3885,19 @@ namespace rgsearch
             mat_free(@m);
             return 1;
         };
-        if (o.stats)
+        if (o.json & o.search_mode == MODE_NORMAL & o.max_count !== 0)
+        {
+            json_write_summary(@st);
+            w_flush(@st.w);
+            if (st.w.failed)
+            {
+                w_free(@st.w);
+                pathlist_free(@pl);
+                mat_free(@m);
+                return 1;
+            };
+        }
+        else if (o.stats)
         {
             print_stats(@st);
             w_flush(@st.w);

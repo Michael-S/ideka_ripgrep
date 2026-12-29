@@ -111,11 +111,11 @@ Status: implemented.
   `-o` omits match excerpts only when `len > max_columns` and previews them
   as `<prefix> [... 0 more matches]`; context lines use
   `[Omitted long context line]` and ` [... omitted end of long line]`.
-- Deferred to owning steps: `-r/--replace` and `--json` (step 13; output
-  formats were completed in step 10); encodings/BOM/binary policy edge cases
-  (step 11) and `-z`/`--pre` (step 12) are now implemented; parallel
-  search/perf (step 14). `--auto-hybrid-regex` remains unwired as noted in
-  step 08.
+- Deferred to owning steps: `-r/--replace` and `--json` were completed in
+  step 13 (`doc/json-schema.md`); encodings/BOM/binary policy edge cases
+  (step 11) and `-z`/`--pre` (step 12) were completed; parallel
+  search/perf (step 14) remains. `--auto-hybrid-regex` remains unwired as
+  noted in step 08.
 - Test repair: `tests/unit/pcre_test.idk` had a pre-existing missing
   `PcreIter it;` declaration in `span_count` that made `scripts/test.sh`
   stop before integration; fixed so the full suite can gate this step.

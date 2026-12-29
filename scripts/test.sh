@@ -24,6 +24,8 @@ ENCODING_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/encoding_test.idk" | 
 "$ENCODING_BIN"
 COMPRESS_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/compress_test.idk" | tail -n 1)"
 "$COMPRESS_BIN"
+REPLACE_JSON_BIN="$("$ROOT/scripts/build.sh" "$ROOT/tests/unit/replace_json_test.idk" | tail -n 1)"
+"$REPLACE_JSON_BIN"
 
 echo "== integration =="
 bash "$ROOT/tests/integration/test_main.sh"
@@ -37,5 +39,6 @@ bash "$ROOT/tests/integration/test_search.sh"
 bash "$ROOT/tests/integration/test_output.sh"
 bash "$ROOT/tests/integration/test_encoding.sh"
 bash "$ROOT/tests/integration/test_compress.sh"
+bash "$ROOT/tests/integration/test_replace_json.sh"
 
 echo "All tests passed."

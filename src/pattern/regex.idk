@@ -135,6 +135,8 @@ namespace rgpat
         bool vm_ready;
         ReThreadList l1;
         ReThreadList l2;
+        // Named capture groups: slot g (1-based) at g*64, NUL-terminated.
+        byte[4160] gname_buf;
     };
 
     // Character ranges builder used while parsing classes.
@@ -561,6 +563,7 @@ namespace rgpat
 
     def prog_init(ReProgram* p) -> void
     {
+        int gi;
         p.inst = (ReInst*)0;
         p.ninst = 0;
         p.inst_cap = 0;
@@ -590,6 +593,7 @@ namespace rgpat
         p.l2.cap = 0;
         p.l2.nslots = 0;
         p.l2.gen = 0;
+        for (gi = 0; gi < 4160; gi++) { p.gname_buf[gi] = (byte)0; };
     };
 
     def tl_free(ReThreadList* t) -> void
@@ -708,6 +712,17 @@ namespace rgpat
     // ------------------------------------------------------------------
     // AST helpers
     // ------------------------------------------------------------------
+
+    def re_store_group_name(ReParse* p, int g, byte* nm, int nlen) -> void
+    {
+        int i;
+        int base;
+        if (g < 1 | g > RE_MAX_GROUPS) { return; };
+        base = g * 64;
+        if (nlen > 63) { nlen = 63; };
+        for (i = 0; i < nlen; i++) { p.prog.gname_buf[base + i] = nm[i]; };
+        p.prog.gname_buf[base + nlen] = (byte)0;
+    };
 
     def ast_new(ReParse* p, int kind) -> int
     {
@@ -1704,6 +1719,7 @@ namespace rgpat
                     };
                     g = p.next_group;
                     p.next_group = p.next_group + 1;
+                    re_store_group_name(p, g, @nm[0], nlen);
                     body = parse_group_body(p, startpos, old_ci, old_multi, old_dotall, old_swap);
                     if (body < 0) { return -1; };
                     node = ast_new(p, NK_GROUP);
@@ -1741,6 +1757,7 @@ namespace rgpat
                     };
                     g = p.next_group;
                     p.next_group = p.next_group + 1;
+                    re_store_group_name(p, g, @nm[0], nlen);
                     body = parse_group_body(p, startpos, old_ci, old_multi, old_dotall, old_swap);
                     if (body < 0) { return -1; };
                     node = ast_new(p, NK_GROUP);
@@ -2948,6 +2965,31 @@ namespace rgpat
     {
         ReMatch m;
         return re_find_at(p, hay, len, 0, @m);
+    };
+
+    def re_group_index(ReProgram* p, byte* name, int nlen) -> int
+    {
+        int g;
+        int i;
+        int base;
+        byte c;
+        if (p == (ReProgram*)0 | name == (byte*)0) { return -1; };
+        if (nlen < 0) { nlen = r_strlen(name); };
+        for (g = 1; g <= p.ngroups; g++)
+        {
+            base = g * 64;
+            if (p.gname_buf[base] == (byte)0) { continue; };
+            i = 0;
+            while (i < nlen)
+            {
+                c = name[i];
+                if (c == (byte)0 | i >= 63) { break; };
+                if (p.gname_buf[base + i] !== c) { break; };
+                i++;
+            };
+            if (i == nlen) { return g; };
+        };
+        return -1;
     };
 
     def re_match_group(ReMatch* m, int g, int* s, int* e) -> bool

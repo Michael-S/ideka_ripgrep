@@ -88,9 +88,9 @@ Implement ripgrep-compatible output rendering for all modes.
   `/usr/bin/rg 14.1.0`); `tests/unit/output_test.idk` passes; existing
   `search_diff.py` remains 367/367. `bash tests/integration/test_output.sh`
   builds and runs the suite.
-- Known formatting gaps: `--json` remains a hook resolved by step 13 (it
-  disables auto color but still prints the normal formatter until then);
-  `--debug`/`--trace` flags are parsed but emit no diagnostics (not required);
+- Known formatting gaps: `--debug`/`--trace` flags are parsed but emit no
+  diagnostics (not required); `--json` was a hook in step 10 and is now the
+  JSON Lines writer from step 13 (`doc/json-schema.md`);
   stats `bytes searched` for explicit binary files reports 0 instead of rg's
   partial-read count, and inter-file heading blank lines are counted in
   `Bytes printed` (matching rg with `--sort`, while rg's parallel mode can

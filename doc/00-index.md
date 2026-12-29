@@ -70,20 +70,20 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 06 | implemented | Buffered streaming LineReader (files/fd/stdin/memory/ByteSource hook), arbitrary-length lines, CRLF, `--null-data`, byte scan helpers, binary detection policy and message; differential binary tests pass. |
 | 07 | implemented | Parser -> AST -> bytecode -> Pike VM in `src/pattern/regex.idk`; captures, classes/POSIX/set ops, Unicode folding tables, `-i/-S/-w/-x/-F`, multiline/dotall, byte mode, CLI invalid-pattern exit 2; design in `doc/regex-design.md`; differential corpus 3039/3039 vs rg. |
 | 08 | implemented | `src/pattern/pcre.idk` lazy `dlopen`/`dlsym` binding to system libpcre2-8 10.42; grep-pcre2 wrappers, smart case, `-i/-S/-w/-x/-F`, `-U`/dotall, `--crlf`, Unicode/`--pcre2-unicode`, JIT, named-group lookup, PCRE2 error offsets/exit 2, missing-library fallback, `--pcre2-version`; design/completion record in `doc/08-pcre2-mode.md`; differential corpus 4398/4398 vs `rg -P`. |
-| 09 | implemented | `src/search/search.idk`: walker-collected file search with both engines, basic/`-l`/`-c`/`--count-matches`/`--files-without-match`/`-q`, `-v`, `-o`, `-A/-B/-C` context, `--passthru`, `-m`, `-M` preview, `-U` multiline, `--stop-on-nonmatch`, CRLF/`--null-data`, binary policy, stdin/`-`, sorting, error/exit codes; differential `search_diff.py` 367/367 vs rg 14.1.0. Formatter seam replaced by step 10's writer in `src/output/output.idk`. `-r`/`--json` deferred to 13; encodings/binary to 11; compression to 12; parallelism/perf to 14. |
-| 10 | implemented | `src/output/output.idk` writer/color parser plus `src/search/search.idk` formatter: TTY defaults, headings/line numbers/colors, `--color`/`--colors`, separators, `--path-separator`, `--null`/`--null-data`, `--trim`, `-b`/`--column`, `--vimgrep`, `--stats`, `--files` colors; SIGPIPE-safe broken-pipe exit 1. Differential `output_diff.py` 232/232 vs rg 14.1.0 (incl. pseudo-TTY and broken pipe); unit `output_test.idk`. `--json` remains hook for 13; `--debug`/`--trace` not emitted. |
+| 09 | implemented | `src/search/search.idk`: walker-collected file search with both engines, basic/`-l`/`-c`/`--count-matches`/`--files-without-match`/`-q`, `-v`, `-o`, `-A/-B/-C` context, `--passthru`, `-m`, `-M` preview, `-U` multiline, `--stop-on-nonmatch`, CRLF/`--null-data`, binary policy, stdin/`-`, sorting, error/exit codes; differential `search_diff.py` 367/367 vs rg 14.1.0. Formatter seam replaced by step 10's writer in `src/output/output.idk`. `-r`/`--json` deferred to 13 (now implemented in step 13); encodings/binary to 11 (done); compression to 12 (done); parallelism/perf to 14. |
+| 10 | implemented | `src/output/output.idk` writer/color parser plus `src/search/search.idk` formatter: TTY defaults, headings/line numbers/colors, `--color`/`--colors`, separators, `--path-separator`, `--null`/`--null-data`, `--trim`, `-b`/`--column`, `--vimgrep`, `--stats`, `--files` colors; SIGPIPE-safe broken-pipe exit 1. Differential `output_diff.py` 232/232 vs rg 14.1.0 (incl. pseudo-TTY and broken pipe); unit `output_test.idk`. `--json` implemented in step 13 (`doc/json-schema.md`); `--debug`/`--trace` not emitted. |
 | 11 | implemented | `src/codec/encoding.idk`: full WHATWG/encoding_rs label set, BOM auto-detection (UTF-8/UTF-16LE/BE; UTF-32 rejected like rg), `-E/--encoding`, `--no-encoding`, `-E none`, lossy decoders (UTF-8/UTF-16/x-user-defined/windows-1252 in-tree, rest via glibc iconv), BOM-override rules, binary detection after decoding; differential `encoding_diff.py` 501/501 vs rg 14.1.0; unit `encoding_test`. |
 | 12 | implemented | `src/codec/compress.idk` + search integration: `-z/--search-zip` via rg-identical external decompressors (gzip, bzip2, xz/lzma, lz4, brotli, zstd, `uncompress`; missing binary falls back raw silently), `--pre` direct execvp with stdin+argv path and `-z` override, `--pre-glob` override semantics; rg error boxes/start diagnostics; differential `compress_diff.py` 580/580 vs rg 14.1.0; unit `compress_test`; matrix in `doc/compression-support.md`. Known gaps: binary+`-v`/context streaming-search corner cases and early-stop `--pre` failure prefix. |
-| 13 | planned | |
+| 13 | implemented | `src/search/search.idk` replacement engine (`-r/--replace`, `$1`/`$name`/`${name}`/`$$` expansion, unmatched refs, multiline/`-o`/`--vimgrep`/color, CRLF/`--null-data`) and `--json` NDJSON writer (begin/match/context/end/summary, UTF-8 `text` vs base64 `bytes`, escaping, binary offsets, 14.1.0 stats quirks); `src/pattern/regex.idk` named-group table; `doc/json-schema.md`; differential `replace_diff.py` 66/66 + `json_diff.py` 104/104 vs `/usr/bin/rg` 14.1.0; unit `replace_json_test`. |
 | 14 | planned | |
 | 15 | planned | |
 | 16 | planned | |
 
-Next unimplemented step: **13 — Replace and JSON** (depends on 09, 10, both
-implemented). Step 12 added compressed-file decoding and preprocessors
-(`src/codec/compress.idk`, see `doc/compression-support.md`). Steps 13–16
-remain in dependency order (13 needs 09, 10; 14 needs 09, 10; 15 needs
-03–14; 16 needs 15).
+Next unimplemented step: **14 — Performance and Parallelism** (depends on 09,
+10, both implemented). Step 13 added `-r/--replace` and `--json` (see
+`doc/json-schema.md` and the completion record in
+`doc/13-replace-and-json.md`). Steps 14–16 remain in dependency order (14
+needs 09, 10; 15 needs 03–14; 16 needs 15).
 
 ## Global definition of done
 
