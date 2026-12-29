@@ -4,9 +4,11 @@
 #def IDEKA_RG_CLI 1;
 
 #import <standard.idk>, <filesystem.idk>;
+#import "src/output/output.idk";
 
 using standard::io::console;
 using standard::fs;
+using rgout;
 
 extern
 {
@@ -70,6 +72,8 @@ namespace rgcli
         int filename_mode;
         bool before_context_set;
         bool after_context_set;
+        bool line_number_set;
+        bool heading_set;
         int max_columns;
         int max_count;
         int max_depth;
@@ -240,6 +244,70 @@ namespace rgcli
         msg[c_len(@msg[0])] = c;
         msg[c_len(@msg[0]) + 1] = (byte)0;
         c_copy(err, cap, @msg[0]);
+    };
+
+    def validate_color_choice(byte* v, byte* err, int cap) -> bool
+    {
+        if (c_eq(v, "auto\0") | c_eq(v, "always\0") | c_eq(v, "never\0") | c_eq(v, "ansi\0")) { return true; };
+        c_copy(err, cap, "error parsing flag --color: choice '");
+        c_cat(err, cap, v);
+        c_cat(err, cap, "' is unrecognized");
+        return false;
+    };
+
+    def validate_colors_spec(byte* v, byte* err, int cap) -> bool
+    {
+        ColorConfig dummy;
+        byte[512] derr;
+        rgout::colors_init(@dummy);
+        if (!rgout::parse_one_spec(@dummy, v, @derr[0], 512))
+        {
+            c_copy(err, cap, "error parsing flag --colors: ");
+            c_cat(err, cap, @derr[0]);
+            return false;
+        };
+        return true;
+    };
+
+    def validate_path_sep(byte* v, byte* err, int cap) -> bool
+    {
+        int n = c_len(v);
+        byte[16] num;
+        int x;
+        int k = 0;
+        int tmp;
+        if (n <= 1) { return true; };
+        c_copy(err, cap, "error parsing flag --path-separator: A path separator must be exactly one byte, but the given separator is ");
+        if (n == 0)
+        {
+            num[0] = (byte)'0';
+            num[1] = (byte)0;
+        }
+        else
+        {
+            x = n;
+            tmp = 0;
+            while (x > 0 & tmp < 15)
+            {
+                num[tmp] = (byte)(48 + (x % 10));
+                x = x / 10;
+                tmp++;
+            };
+            byte[16] outb;
+            while (tmp > 0)
+            {
+                tmp--;
+                outb[k] = num[tmp];
+                k++;
+            };
+            outb[k] = (byte)0;
+            c_copy(@num[0], 16, @outb[0]);
+        };
+        c_cat(err, cap, @num[0]);
+        c_cat(err, cap, " bytes: ");
+        c_cat(err, cap, v);
+        c_cat(err, cap, "\nIn some shells on Windows '/' is automatically expanded. Use '//' instead.");
+        return false;
     };
 
     def parse_int(byte* s, int* out) -> bool
@@ -461,6 +529,8 @@ namespace rgcli
         o.filename_mode = 0;
         o.before_context_set = false;
         o.after_context_set = false;
+        o.line_number_set = false;
+        o.heading_set = false;
         o.max_columns = -1;
         o.max_count = -1;
         o.max_depth = -1;
@@ -863,11 +933,13 @@ namespace rgcli
         if (c_eq(name, "color\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!validate_color_choice(v, err, errcap)) { return false; };
             o.color = v; return true;
         };
         if (c_eq(name, "colors\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!validate_colors_spec(v, err, errcap)) { return false; };
             if (!add_color(o, v)) { set_err(err, errcap, "too many values"); return false; };
             return true;
         };
@@ -900,7 +972,7 @@ namespace rgcli
         if (c_eq(name, "heading\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.heading = true; return true;
+            o.heading = true; o.heading_set = true; return true;
         };
         if (c_eq(name, "help\0"))
         {
@@ -930,7 +1002,7 @@ namespace rgcli
         if (c_eq(name, "line-number\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.line_number = true; return true;
+            o.line_number = true; o.line_number_set = true; return true;
         };
         if (c_eq(name, "max-columns\0"))
         {
@@ -956,6 +1028,7 @@ namespace rgcli
         if (c_eq(name, "path-separator\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
+            if (!validate_path_sep(v, err, errcap)) { return false; };
             o.path_separator = v; return true;
         };
         if (c_eq(name, "passthru\0"))
@@ -971,7 +1044,11 @@ namespace rgcli
         if (c_eq(name, "pretty\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.pretty = true; return true;
+            o.pretty = true;
+            o.color = c_dupe("always\0");
+            o.heading = true; o.heading_set = true;
+            o.line_number = true; o.line_number_set = true;
+            return true;
         };
         if (c_eq(name, "quiet\0"))
         {
@@ -1317,7 +1394,7 @@ namespace rgcli
             if (c_eq(pos, "heading\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-                o.heading = false; return true;
+                o.heading = false; o.heading_set = true; return true;
             };
             if (c_eq(pos, "help\0"))
             {
@@ -1337,7 +1414,7 @@ namespace rgcli
             if (c_eq(pos, "line-number\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-                o.line_number = false; return true;
+                o.line_number = false; o.line_number_set = true; return true;
             };
             if (c_eq(pos, "max-columns-preview\0"))
             {
@@ -1684,7 +1761,7 @@ namespace rgcli
             };
             if (c == (byte)'n')
             {
-                o.line_number = true; j++; continue;
+                o.line_number = true; o.line_number_set = true; j++; continue;
             };
             if (c == (byte)'M')
             {
@@ -1708,7 +1785,11 @@ namespace rgcli
             };
             if (c == (byte)'p')
             {
-                o.pretty = true; j++; continue;
+                o.pretty = true;
+                o.color = c_dupe("always\0");
+                o.heading = true; o.heading_set = true;
+                o.line_number = true; o.line_number_set = true;
+                j++; continue;
             };
             if (c == (byte)'q')
             {
@@ -1747,7 +1828,7 @@ namespace rgcli
             };
             if (c == (byte)'N')
             {
-                o.line_number = false; j++; continue;
+                o.line_number = false; o.line_number_set = true; j++; continue;
             };
             set_err_char(err, errcap, c);
             return false;

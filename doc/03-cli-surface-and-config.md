@@ -62,8 +62,8 @@ some feature handlers are stubbed. Parsing must be compatible in these areas:
 - Config file lines are shell-like arguments, not a different format; verify
   actual `rg` behavior for quoting/comments.
 - `--help` output is generated per binary name/version; focus on presence and
-  correctness of options, not byte-for-byte matching if exact output is
-  deferred to step 10.
+  correctness of options, not byte-for-byte matching (exact help output is
+  owned by step 16).
 
 ## Completion record
 

@@ -78,11 +78,9 @@ Status: implemented.
   `pcre_compile_many`; one shared `mat_next` iterator mirrors rg's empty-match
   advancement (including the trailing empty match at end-of-line/EOF) for
   spans, `-o` and `--count-matches`.
-- Output seam for step 10: all formatting is in `emit_store_output`, `emit_*`
-  and `out_*` helpers in `src/search/search.idk`, fed by `LineStore` line
-  records (`matched`, `covered`, per-line span ranges) and `SearchState`.
-  Step 10 can replace these helpers with the buffered writer/color/TTY
-  formatter without changing matching or collection.
+- Output seam: step 09's plain `emit_store_output`/`out_*` helpers were
+  replaced in step 10 by the buffered `Writer` and color/TTY formatter in
+  `src/output/output.idk`; matching and `LineStore` collection are unchanged.
 - CLI ordering decisions recorded in `src/cli/cli.idk`: search mode flags
   (`-c`, `--count-matches`, `-l`, `--files-without-match`) are last-wins via
   `Options.search_mode`; `-H`/`-I` are last-wins via `filename_mode`;
@@ -113,9 +111,8 @@ Status: implemented.
   `-o` omits match excerpts only when `len > max_columns` and previews them
   as `<prefix> [... 0 more matches]`; context lines use
   `[Omitted long context line]` and ` [... omitted end of long line]`.
-- Deferred to owning steps: `-r/--replace` and `--json` (step 13); colors,
-  headings, TTY defaults, `--vimgrep`, `--trim`, `--stats`, byte/column
-  offsets and `-0` field details (step 10); encoding/BOM/binary policy edge
+- Deferred to owning steps: `-r/--replace` and `--json` (step 13; output
+  formats were completed in step 10); encoding/BOM/binary policy edge
   cases (step 11); `-z`/`--pre` (step 12); parallel search/perf (step 14).
   `--auto-hybrid-regex` remains unwired as noted in step 08.
 - Test repair: `tests/unit/pcre_test.idk` had a pre-existing missing
@@ -148,8 +145,8 @@ Status: implemented.
   and stale-status notes in `doc/03-cli-surface-and-config.md`,
   `doc/07-core-regex-engine.md`, `doc/08-pcre2-mode.md`, `doc/10-output-formats.md`,
   `doc/regex-design.md`.
-- Known mismatches/gaps: `-r/--replace`, `--json`, output formats/TTY/colors,
-  encodings, compression and parallelism are owned by later steps (see above);
+- Known mismatches/gaps: `-r/--replace`, `--json`, encodings, compression and
+  parallelism are owned by later steps (see above);
   `--auto-hybrid-regex` still falls back only to the default engine; invalid
   default-regex pattern diagnostic caret formatting remains step 07's existing
   output (the search differential suite checks rc/error presence for those,

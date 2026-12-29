@@ -17,6 +17,7 @@
 #import <standard.idk>;
 #import <filesystem.idk>;
 #import "src/cli/cli.idk";
+#import "src/output/output.idk";
 #import "src/walk/glob.idk";
 #import "src/walk/ignore.idk";
 #import "src/walk/types.idk";
@@ -25,6 +26,7 @@
 using standard::io::console;
 using standard::fs;
 using rgcli;
+using rgout;
 using rgtypes;
 
 extern
@@ -89,6 +91,8 @@ namespace rgwalk
         int res_cap;
         int seq;
         rgignore::Engine ign;
+        ColorConfig colors;
+        bool color_on;
     };
 
     struct NameList
@@ -406,9 +410,28 @@ namespace rgwalk
 
     def w_print_path(Walker* w, byte* path) -> void
     {
-        write(1, path, (size_t)w_len(path));
-        if (w.o.null) { write(1, "\0", (size_t)1); }
-        else { write(1, "\n", (size_t)1); };
+        Writer wr;
+        byte sep = (byte)'/';
+        int i = 0;
+        byte b;
+        if (w.o.path_separator !== (byte*)0 & w.o.path_separator[0] !== (byte)0)
+        {
+            sep = w.o.path_separator[0];
+        };
+        w_init(@wr);
+        if (w.color_on) { style_start(@wr, @w.colors.path); };
+        while (path[i] !== (byte)0)
+        {
+            b = path[i];
+            if (sep !== (byte)'/' & b == (byte)'/') { w_byte(@wr, sep); }
+            else { w_byte(@wr, b); };
+            i++;
+        };
+        if (w.color_on) { style_end(@wr); };
+        if (w.o.null) { w_byte(@wr, (byte)0); }
+        else { w_byte(@wr, (byte)'\n'); };
+        w_flush(@wr);
+        w_free(@wr);
         w.found = true;
     };
 
@@ -780,6 +803,9 @@ namespace rgwalk
         };
         w.errno_fn = dlsym((void*)0, "__errno_location\0");
         rgignore::ig_engine_init(@w.ign);
+        byte[512] cerr;
+        rgout::colors_build(@w.colors, @o.colors[0], o.n_colors, @cerr[0], 512);
+        w.color_on = rgout::color_use_stdout(o.color, false);
     };
 
     def w_sort_err(byte* flag, byte* val, byte* err, int cap) -> void

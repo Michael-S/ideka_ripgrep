@@ -70,8 +70,8 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 06 | implemented | Buffered streaming LineReader (files/fd/stdin/memory/ByteSource hook), arbitrary-length lines, CRLF, `--null-data`, byte scan helpers, binary detection policy and message; differential binary tests pass. |
 | 07 | implemented | Parser -> AST -> bytecode -> Pike VM in `src/pattern/regex.idk`; captures, classes/POSIX/set ops, Unicode folding tables, `-i/-S/-w/-x/-F`, multiline/dotall, byte mode, CLI invalid-pattern exit 2; design in `doc/regex-design.md`; differential corpus 3039/3039 vs rg. |
 | 08 | implemented | `src/pattern/pcre.idk` lazy `dlopen`/`dlsym` binding to system libpcre2-8 10.42; grep-pcre2 wrappers, smart case, `-i/-S/-w/-x/-F`, `-U`/dotall, `--crlf`, Unicode/`--pcre2-unicode`, JIT, named-group lookup, PCRE2 error offsets/exit 2, missing-library fallback, `--pcre2-version`; design/completion record in `doc/08-pcre2-mode.md`; differential corpus 4398/4398 vs `rg -P`. |
-| 09 | implemented | `src/search/search.idk`: walker-collected file search with both engines, basic/`-l`/`-c`/`--count-matches`/`--files-without-match`/`-q`, `-v`, `-o`, `-A/-B/-C` context, `--passthru`, `-m`, `-M` preview, `-U` multiline, `--stop-on-nonmatch`, CRLF/`--null-data`, binary policy, stdin/`-`, sorting, error/exit codes; differential `search_diff.py` 367/367 vs rg 14.1.0. Plain formatter seam for step 10 is `emit_store_output`/`out_*`. `-r`/`--json` deferred to 13; output formats/TTY/colors to 10; encodings/binary to 11; compression to 12; parallelism/perf to 14. |
-| 10 | planned | |
+| 09 | implemented | `src/search/search.idk`: walker-collected file search with both engines, basic/`-l`/`-c`/`--count-matches`/`--files-without-match`/`-q`, `-v`, `-o`, `-A/-B/-C` context, `--passthru`, `-m`, `-M` preview, `-U` multiline, `--stop-on-nonmatch`, CRLF/`--null-data`, binary policy, stdin/`-`, sorting, error/exit codes; differential `search_diff.py` 367/367 vs rg 14.1.0. Formatter seam replaced by step 10's writer in `src/output/output.idk`. `-r`/`--json` deferred to 13; encodings/binary to 11; compression to 12; parallelism/perf to 14. |
+| 10 | implemented | `src/output/output.idk` writer/color parser plus `src/search/search.idk` formatter: TTY defaults, headings/line numbers/colors, `--color`/`--colors`, separators, `--path-separator`, `--null`/`--null-data`, `--trim`, `-b`/`--column`, `--vimgrep`, `--stats`, `--files` colors; SIGPIPE-safe broken-pipe exit 1. Differential `output_diff.py` 232/232 vs rg 14.1.0 (incl. pseudo-TTY and broken pipe); unit `output_test.idk`. `--json` remains hook for 13; `--debug`/`--trace` not emitted. |
 | 11 | planned | |
 | 12 | planned | |
 | 13 | planned | |
@@ -79,13 +79,12 @@ output, PCRE2 mode, and ripgrep-class performance.
 | 15 | planned | |
 | 16 | planned | |
 
-Next unimplemented step: **10 — Output Formats** (depends on 09, now
-implemented). Step 09 wired the search pipeline through the default plain
-formatter in `src/search/search.idk` (`emit_store_output` / `out_*` helpers);
-step 10 replaces that seam with the writer abstraction, colors, headings,
-TTY detection, `--vimgrep`, `--trim`, `--stats` and `-0` field details. Steps
-11–16 remain in dependency order (11 needs 06, 09; 12 needs 06, 09; 13 needs
-09, 10; 14 needs 09, 10; 15 needs 03–14; 16 needs 15).
+Next unimplemented step: **11 — Encodings and Binary** (depends on 06, 09, both
+implemented). Step 10 replaced step 09's plain formatter seam with the writer
+abstraction in `src/output/output.idk` and added colors, headings, TTY
+defaults, `--vimgrep`, `--trim`, `--stats`, and `-0` field details. Steps
+12–16 remain in dependency order (12 needs 06, 09; 13 needs 09, 10; 14 needs
+09, 10; 15 needs 03–14; 16 needs 15).
 
 ## Global definition of done
 

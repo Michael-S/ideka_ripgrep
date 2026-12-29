@@ -1,0 +1,686 @@
+// Output writer abstraction and ripgrep-compatible ANSI color configuration
+// (step 10). The Writer buffers a file's rendered output and flushes it once
+// so a later parallel search can emit whole-file blocks without interleaving.
+// Color parsing mirrors rg 14.1.0's --colors / --color error messages and its
+// ANSI escape ordering (reset, bold, underline, fg, bg, reset).
+
+#ifndef IDEKA_RG_OUTPUT
+#def IDEKA_RG_OUTPUT 1;
+
+#import <standard.idk>;
+
+using standard::io::console;
+
+extern
+{
+    def !!
+        write(int, void*, size_t) -> long,
+        isatty(int) -> int,
+        getenv(byte*) -> byte*;
+};
+
+namespace rgout
+{
+    // ------------------------------------------------------------------
+    // Buffered writer
+    // ------------------------------------------------------------------
+
+    struct Writer
+    {
+        byte* buf;
+        int len;
+        int cap;
+        bool failed;
+        bool count_bytes;
+        i64 counted;
+    };
+
+    def w_init(Writer* w) -> void
+    {
+        w.buf = (byte*)0;
+        w.len = 0;
+        w.cap = 0;
+        w.failed = false;
+        w.count_bytes = false;
+        w.counted = (i64)0;
+    };
+
+    def w_free(Writer* w) -> void
+    {
+        if (w.buf !== (byte*)0) { ffree((void*)w.buf); };
+        w.buf = (byte*)0;
+        w.len = 0;
+        w.cap = 0;
+    };
+
+    def w_reserve(Writer* w, int need) -> bool
+    {
+        int newcap;
+        byte* nb;
+        int i;
+        if (w.failed) { return false; };
+        if (w.len + need <= w.cap) { return true; };
+        newcap = w.cap * 2;
+        if (newcap < 4096) { newcap = 4096; };
+        while (newcap < w.len + need) { newcap = newcap * 2; };
+        nb = (byte*)fmalloc((size_t)newcap);
+        if (nb == (byte*)0) { w.failed = true; return false; };
+        for (i = 0; i < w.len; i++) { nb[i] = w.buf[i]; };
+        if (w.buf !== (byte*)0) { ffree((void*)w.buf); };
+        w.buf = nb;
+        w.cap = newcap;
+        return true;
+    };
+
+    def w_bytes(Writer* w, byte* src, int n) -> void
+    {
+        int i;
+        if (w.failed | n <= 0) { return; };
+        if (!w_reserve(w, n)) { return; };
+        for (i = 0; i < n; i++) { w.buf[w.len + i] = src[i]; };
+        w.len = w.len + n;
+        if (w.count_bytes) { w.counted = w.counted + (i64)n; };
+    };
+
+    def w_byte(Writer* w, byte b) -> void
+    {
+        byte[1] one;
+        one[0] = b;
+        w_bytes(w, @one[0], 1);
+    };
+
+    def w_slen(byte* s) -> int
+    {
+        int n = 0;
+        while (s[n] !== (byte)0) { n++; };
+        return n;
+    };
+
+    def w_puts(Writer* w, byte* s) -> void
+    {
+        w_bytes(w, s, w_slen(s));
+    };
+
+    def w_int(Writer* w, i64 v) -> void
+    {
+        byte[32] tmp;
+        int n = 0;
+        int i;
+        i64 x = v;
+        if (x < (i64)0) { w_byte(w, (byte)'-'); x = -x; };
+        if (x == (i64)0)
+        {
+            w_byte(w, (byte)'0');
+            return;
+        };
+        while (x > (i64)0 & n < 31)
+        {
+            tmp[n] = (byte)((int)(x % (i64)10) + 48);
+            x = x / (i64)10;
+            n++;
+        };
+        for (i = n - 1; i >= 0; i--) { w_byte(w, tmp[i]); };
+    };
+
+    def w_flush(Writer* w) -> void
+    {
+        int off = 0;
+        long n;
+        if (w.failed)
+        {
+            w.len = 0;
+            return;
+        };
+        while (off < w.len)
+        {
+            n = write(1, (void*)(w.buf + off), (size_t)(w.len - off));
+            if (n <= (long)0)
+            {
+                w.failed = true;
+                off = w.len;
+            }
+            else
+            {
+                off = off + (int)n;
+            };
+        };
+        w.len = 0;
+    };
+
+    // Decides whether --color=auto/always/never (or ansi) should emit colors
+    // on stdout. Auto requires a TTY, TERM set and not "dumb", and NO_COLOR
+    // unset; --json suppresses auto colors.
+    def color_use(byte* mode, bool tty, bool json) -> bool
+    {
+        byte* term;
+        if (mode == (byte*)0) { return false; };
+        if (w_slen(mode) == 6 & mode[0] == (byte)'a' & mode[1] == (byte)'l' & mode[2] == (byte)'w' & mode[3] == (byte)'a' & mode[4] == (byte)'y' & mode[5] == (byte)'s') { return true; };
+        if (w_slen(mode) == 4 & mode[0] == (byte)'a' & mode[1] == (byte)'n' & mode[2] == (byte)'s' & mode[3] == (byte)'i') { return true; };
+        if (w_slen(mode) == 5 & mode[0] == (byte)'n' & mode[1] == (byte)'e' & mode[2] == (byte)'v' & mode[3] == (byte)'e' & mode[4] == (byte)'r') { return false; };
+        if (!tty | json) { return false; };
+        term = getenv("TERM\0");
+        if (term == (byte*)0) { return false; };
+        if (w_slen(term) == 4 & term[0] == (byte)'d' & term[1] == (byte)'u' & term[2] == (byte)'m' & term[3] == (byte)'b') { return false; };
+        if (getenv("NO_COLOR\0") !== (byte*)0) { return false; };
+        return true;
+    };
+
+    def color_use_stdout(byte* mode, bool json) -> bool
+    {
+        return color_use(mode, isatty(1) !== 0, json);
+    };
+
+    // ------------------------------------------------------------------
+    // Color styles
+    // ------------------------------------------------------------------
+
+    // fg_kind / bg_kind: 0 none, 1 basic (n is 0..7), 2 ansi256 (v), 3 rgb.
+    struct ColorStyle
+    {
+        int fg_kind;
+        int fg_n;
+        int fg_v;
+        int fg_r;
+        int fg_g;
+        int fg_b;
+        int bg_kind;
+        int bg_n;
+        int bg_v;
+        int bg_r;
+        int bg_g;
+        int bg_b;
+        bool bold;
+        bool underline;
+        bool intense;
+        bool present;
+    };
+
+    struct ColorConfig
+    {
+        ColorStyle path;
+        ColorStyle line;
+        ColorStyle column;
+        ColorStyle match;
+    };
+
+    def style_clear(ColorStyle* s) -> void
+    {
+        s.fg_kind = 0;
+        s.fg_n = 0;
+        s.fg_v = 0;
+        s.fg_r = 0;
+        s.fg_g = 0;
+        s.fg_b = 0;
+        s.bg_kind = 0;
+        s.bg_n = 0;
+        s.bg_v = 0;
+        s.bg_r = 0;
+        s.bg_g = 0;
+        s.bg_b = 0;
+        s.bold = false;
+        s.underline = false;
+        s.intense = false;
+        s.present = true;
+    };
+
+    def colors_init(ColorConfig* c) -> void
+    {
+        style_clear(@c.path);
+        c.path.fg_kind = 1;
+        c.path.fg_n = 5;
+        style_clear(@c.line);
+        c.line.fg_kind = 1;
+        c.line.fg_n = 2;
+        style_clear(@c.column);
+        style_clear(@c.match);
+        c.match.fg_kind = 1;
+        c.match.fg_n = 1;
+        c.match.bold = true;
+    };
+
+    def o_copy(byte* dst, int cap, byte* src) -> void
+    {
+        int i = 0;
+        if (cap <= 0) { return; };
+        while (src[i] !== (byte)0 & i < cap - 1)
+        {
+            dst[i] = src[i];
+            i++;
+        };
+        dst[i] = (byte)0;
+    };
+
+    def o_cat(byte* dst, int cap, byte* src) -> void
+    {
+        int n = w_slen(dst);
+        int i = 0;
+        while (src[i] !== (byte)0 & n + i < cap - 1)
+        {
+            dst[n + i] = src[i];
+            i++;
+        };
+        dst[n + i] = (byte)0;
+    };
+
+    def o_cat_int(byte* dst, int cap, int v) -> void
+    {
+        byte[32] tmp;
+        byte[32] outb;
+        int n = 0;
+        int k = 0;
+        int i;
+        int x = v;
+        if (x == 0)
+        {
+            tmp[0] = (byte)'0';
+            n = 1;
+        }
+        else
+        {
+            while (x > 0 & n < 31)
+            {
+                tmp[n] = (byte)((x % 10) + 48);
+                x = x / 10;
+                n++;
+            };
+        };
+        for (i = n - 1; i >= 0; i--)
+        {
+            outb[k] = tmp[i];
+            k++;
+        };
+        outb[k] = (byte)0;
+        o_cat(dst, cap, @outb[0]);
+    };
+
+    def o_step(byte* s, int* pos, int end, byte* dst, int cap) -> void
+    {
+        int p = *pos;
+        int n = 0;
+        while (p < end & n < cap - 1)
+        {
+            dst[n] = s[p];
+            n++;
+            p++;
+        };
+        dst[n] = (byte)0;
+        *pos = p;
+    };
+
+    def comp_digit(byte c) -> int
+    {
+        if (c >= (byte)'0' & c <= (byte)'9') { return (int)(c - (byte)'0'); };
+        if (c >= (byte)'a' & c <= (byte)'f') { return (int)(c - (byte)'a') + 10; };
+        if (c >= (byte)'A' & c <= (byte)'F') { return (int)(c - (byte)'A') + 10; };
+        return -1;
+    };
+
+    // Parses a decimal or 0x-prefixed hex component in s[start..end).
+    def parse_comp(byte* s, int start, int end, int* out) -> bool
+    {
+        int i = start;
+        int v = 0;
+        int d;
+        bool hex = false;
+        if (end <= start) { return false; };
+        if (end - start >= 2 & s[start] == (byte)'0' & (s[start + 1] == (byte)'x' | s[start + 1] == (byte)'X'))
+        {
+            hex = true;
+            i = start + 2;
+            if (i >= end) { return false; };
+        };
+        while (i < end)
+        {
+            d = comp_digit(s[i]);
+            if (d < 0) { return false; };
+            if (hex)
+            {
+                v = v * 16 + d;
+            }
+            else
+            {
+                if (d > 9) { return false; };
+                v = v * 10 + d;
+            };
+            if (v > 65535) { return false; };
+            i++;
+        };
+        *out = v;
+        return true;
+    };
+
+    def find_comma(byte* s, int len) -> int
+    {
+        int i;
+        for (i = 0; i < len; i++)
+        {
+            if (s[i] == (byte)',') { return i; };
+        };
+        return -1;
+    };
+
+    def color_name(byte* v, int len, int* n) -> bool
+    {
+        if (len == 5 & v[0] == (byte)'b' & v[1] == (byte)'l' & v[2] == (byte)'a' & v[3] == (byte)'c' & v[4] == (byte)'k') { *n = 0; return true; };
+        if (len == 4 & v[0] == (byte)'b' & v[1] == (byte)'l' & v[2] == (byte)'u' & v[3] == (byte)'e') { *n = 4; return true; };
+        if (len == 5 & v[0] == (byte)'g' & v[1] == (byte)'r' & v[2] == (byte)'e' & v[3] == (byte)'e' & v[4] == (byte)'n') { *n = 2; return true; };
+        if (len == 3 & v[0] == (byte)'r' & v[1] == (byte)'e' & v[2] == (byte)'d') { *n = 1; return true; };
+        if (len == 4 & v[0] == (byte)'c' & v[1] == (byte)'y' & v[2] == (byte)'a' & v[3] == (byte)'n') { *n = 6; return true; };
+        if (len == 7 & v[0] == (byte)'m' & v[1] == (byte)'a' & v[2] == (byte)'g' & v[3] == (byte)'e' & v[4] == (byte)'n' & v[5] == (byte)'t' & v[6] == (byte)'a') { *n = 5; return true; };
+        if (len == 6 & v[0] == (byte)'y' & v[1] == (byte)'e' & v[2] == (byte)'l' & v[3] == (byte)'l' & v[4] == (byte)'o' & v[5] == (byte)'w') { *n = 3; return true; };
+        if (len == 5 & v[0] == (byte)'w' & v[1] == (byte)'h' & v[2] == (byte)'i' & v[3] == (byte)'t' & v[4] == (byte)'e') { *n = 7; return true; };
+        return false;
+    };
+
+    def parse_color_value(byte* v, int* kind, int* n, int* p1, int* p2, int* p3, byte* err, int cap) -> bool
+    {
+        int len = w_slen(v);
+        int c1;
+        int c2;
+        int a;
+        int b;
+        int d;
+        int val;
+        *kind = 0;
+        *n = 0;
+        *p1 = 0;
+        *p2 = 0;
+        *p3 = 0;
+        c1 = find_comma(v, len);
+        if (c1 >= 0)
+        {
+            // RGB triple.
+            int p = c1 + 1;
+            c2 = -1;
+            while (p < len)
+            {
+                if (v[p] == (byte)',') { c2 = p; break; };
+                p++;
+            };
+            if (c2 < 0 | find_comma(v + c2 + 1, len - c2 - 1) >= 0)
+            {
+                o_copy(err, cap, "unrecognized RGB color triple, should be '[0-255],[0-255],[0-255]' (or a hex triple), but is '");
+                o_cat(err, cap, v);
+                o_cat(err, cap, "'");
+                return false;
+            };
+            if (!parse_comp(v, 0, c1, @a) | !parse_comp(v, c1 + 1, c2, @b) | !parse_comp(v, c2 + 1, len, @d) |
+                a > 255 | b > 255 | d > 255)
+            {
+                o_copy(err, cap, "unrecognized RGB color triple, should be '[0-255],[0-255],[0-255]' (or a hex triple), but is '");
+                o_cat(err, cap, v);
+                o_cat(err, cap, "'");
+                return false;
+            };
+            *kind = 3;
+            *p1 = a;
+            *p2 = b;
+            *p3 = d;
+            return true;
+        };
+        if ((len > 0 & v[0] >= (byte)'0' & v[0] <= (byte)'9') | (len >= 2 & v[0] == (byte)'0' & (v[1] == (byte)'x' | v[1] == (byte)'X')))
+        {
+            if (!parse_comp(v, 0, len, @val) | val > 255)
+            {
+                o_copy(err, cap, "unrecognized ansi256 color number, should be '[0-255]' (or a hex number), but is '");
+                o_cat(err, cap, v);
+                o_cat(err, cap, "'");
+                return false;
+            };
+            *kind = 2;
+            *p1 = val;
+            return true;
+        };
+        if (color_name(v, len, @val))
+        {
+            *kind = 1;
+            *n = val;
+            return true;
+        };
+        o_copy(err, cap, "unrecognized color name '");
+        o_cat(err, cap, v);
+        o_cat(err, cap, "'. Choose from: black, blue, green, red, cyan, magenta, yellow, white");
+        return false;
+    };
+
+    def spec_format_err(byte* spec, byte* err, int cap) -> void
+    {
+        o_copy(err, cap, "invalid color spec format: '");
+        o_cat(err, cap, spec);
+        o_cat(err, cap, "'. Valid format is '(path|line|column|match):(fg|bg|style):(value)'.");
+    };
+
+    def parse_one_spec(ColorConfig* c, byte* spec, byte* err, int cap) -> bool
+    {
+        int len = w_slen(spec);
+        int c1 = -1;
+        int c2 = -1;
+        int i;
+        byte[64] typ;
+        byte[64] attr;
+        int tpos = 0;
+        ColorStyle* st = (ColorStyle*)0;
+        for (i = 0; i < len; i++)
+        {
+            if (spec[i] == (byte)':' & c1 < 0) { c1 = i; }
+            elif (spec[i] == (byte)':' & c1 >= 0 & c2 < 0) { c2 = i; };
+        };
+        if (c1 < 0)
+        {
+            spec_format_err(spec, err, cap);
+            return false;
+        };
+        o_step(spec, @tpos, c1, @typ[0], 64);
+        if (w_slen(@typ[0]) == 4 & typ[0] == (byte)'p' & typ[1] == (byte)'a' & typ[2] == (byte)'t' & typ[3] == (byte)'h') { st = @c.path; }
+        elif (w_slen(@typ[0]) == 4 & typ[0] == (byte)'l' & typ[1] == (byte)'i' & typ[2] == (byte)'n' & typ[3] == (byte)'e') { st = @c.line; }
+        elif (w_slen(@typ[0]) == 6 & typ[0] == (byte)'c' & typ[1] == (byte)'o' & typ[2] == (byte)'l' & typ[3] == (byte)'u' & typ[4] == (byte)'m' & typ[5] == (byte)'n') { st = @c.column; }
+        elif (w_slen(@typ[0]) == 5 & typ[0] == (byte)'m' & typ[1] == (byte)'a' & typ[2] == (byte)'t' & typ[3] == (byte)'c' & typ[4] == (byte)'h') { st = @c.match; }
+        else
+        {
+            o_copy(err, cap, "unrecognized output type '");
+            o_cat(err, cap, @typ[0]);
+            o_cat(err, cap, "'. Choose from: path, line, column, match.");
+            return false;
+        };
+        // {type}:none
+        if (len - c1 - 1 == 4 & spec[c1 + 1] == (byte)'n' & spec[c1 + 2] == (byte)'o' & spec[c1 + 3] == (byte)'n' & spec[c1 + 4] == (byte)'e')
+        {
+            bool was_match = st == @c.match;
+            style_clear(st);
+            if (was_match) { st.present = false; };
+            return true;
+        };
+        if (c2 < 0)
+        {
+            spec_format_err(spec, err, cap);
+            return false;
+        };
+        tpos = c1 + 1;
+        o_step(spec, @tpos, c2, @attr[0], 64);
+        if (w_slen(@attr[0]) == 2 & attr[0] == (byte)'f' & attr[1] == (byte)'g')
+        {
+            int kind;
+            int n;
+            int p1;
+            int p2;
+            int p3;
+            byte[512] vbuf;
+            tpos = c2 + 1;
+            o_step(spec, @tpos, len, @vbuf[0], 512);
+            if (!parse_color_value(@vbuf[0], @kind, @n, @p1, @p2, @p3, err, cap)) { return false; };
+            st.fg_kind = kind;
+            st.fg_n = n;
+            st.fg_v = p1;
+            st.fg_r = p1;
+            st.fg_g = p2;
+            st.fg_b = p3;
+            st.present = true;
+            return true;
+        };
+        if (w_slen(@attr[0]) == 2 & attr[0] == (byte)'b' & attr[1] == (byte)'g')
+        {
+            int kind;
+            int n;
+            int p1;
+            int p2;
+            int p3;
+            byte[512] vbuf;
+            tpos = c2 + 1;
+            o_step(spec, @tpos, len, @vbuf[0], 512);
+            if (!parse_color_value(@vbuf[0], @kind, @n, @p1, @p2, @p3, err, cap)) { return false; };
+            st.bg_kind = kind;
+            st.bg_n = n;
+            st.bg_v = p1;
+            st.bg_r = p1;
+            st.bg_g = p2;
+            st.bg_b = p3;
+            st.present = true;
+            return true;
+        };
+        if (w_slen(@attr[0]) == 5 & attr[0] == (byte)'s' & attr[1] == (byte)'t' & attr[2] == (byte)'y' & attr[3] == (byte)'l' & attr[4] == (byte)'e')
+        {
+            byte[64] valb;
+            int vlen;
+            tpos = c2 + 1;
+            o_step(spec, @tpos, len, @valb[0], 64);
+            vlen = w_slen(@valb[0]);
+            if (vlen == 4 & valb[0] == (byte)'b' & valb[1] == (byte)'o' & valb[2] == (byte)'l' & valb[3] == (byte)'d') { st.bold = true; st.present = true; return true; };
+            if (vlen == 6 & valb[0] == (byte)'n' & valb[1] == (byte)'o' & valb[2] == (byte)'b' & valb[3] == (byte)'o' & valb[4] == (byte)'l' & valb[5] == (byte)'d') { st.bold = false; st.present = true; return true; };
+            if (vlen == 9 & valb[0] == (byte)'u' & valb[1] == (byte)'n' & valb[2] == (byte)'d' & valb[3] == (byte)'e' & valb[4] == (byte)'r' & valb[5] == (byte)'l' & valb[6] == (byte)'i' & valb[7] == (byte)'n' & valb[8] == (byte)'e') { st.underline = true; st.present = true; return true; };
+            if (vlen == 11 & valb[0] == (byte)'n' & valb[1] == (byte)'o' & valb[2] == (byte)'u' & valb[3] == (byte)'n' & valb[4] == (byte)'d' & valb[5] == (byte)'e' & valb[6] == (byte)'r' & valb[7] == (byte)'l' & valb[8] == (byte)'i' & valb[9] == (byte)'n' & valb[10] == (byte)'e') { st.underline = false; st.present = true; return true; };
+            if (vlen == 7 & valb[0] == (byte)'i' & valb[1] == (byte)'n' & valb[2] == (byte)'t' & valb[3] == (byte)'e' & valb[4] == (byte)'n' & valb[5] == (byte)'s' & valb[6] == (byte)'e') { st.intense = true; st.present = true; return true; };
+            if (vlen == 9 & valb[0] == (byte)'n' & valb[1] == (byte)'o' & valb[2] == (byte)'i' & valb[3] == (byte)'n' & valb[4] == (byte)'t' & valb[5] == (byte)'e' & valb[6] == (byte)'n' & valb[7] == (byte)'s' & valb[8] == (byte)'e') { st.intense = false; st.present = true; return true; };
+            o_copy(err, cap, "unrecognized style attribute '");
+            o_cat(err, cap, @valb[0]);
+            o_cat(err, cap, "'. Choose from: nobold, bold, nointense, intense, nounderline, underline.");
+            return false;
+        };
+        o_copy(err, cap, "unrecognized spec type '");
+        o_cat(err, cap, @attr[0]);
+        o_cat(err, cap, "'. Choose from: fg, bg, style, none.");
+        return false;
+    };
+
+    def colors_build(ColorConfig* c, byte** specs, int n, byte* err, int cap) -> bool
+    {
+        int i;
+        colors_init(c);
+        for (i = 0; i < n; i++)
+        {
+            if (!parse_one_spec(c, specs[i], err, cap)) { return false; };
+        };
+        return true;
+    };
+
+    // ------------------------------------------------------------------
+    // ANSI emission
+    // ------------------------------------------------------------------
+
+    def w_csi_fg(Writer* w, ColorStyle* s) -> void
+    {
+        if (s.fg_kind == 1)
+        {
+            if (s.intense)
+            {
+                w_puts(w, "\x1b[38;5;");
+                w_int(w, (i64)(s.fg_n + 8));
+                w_byte(w, (byte)'m');
+            }
+            else
+            {
+                w_puts(w, "\x1b[");
+                w_int(w, (i64)(30 + s.fg_n));
+                w_byte(w, (byte)'m');
+            };
+        }
+        elif (s.fg_kind == 2)
+        {
+            w_puts(w, "\x1b[38;5;");
+            w_int(w, (i64)s.fg_v);
+            w_byte(w, (byte)'m');
+        }
+        elif (s.fg_kind == 3)
+        {
+            w_puts(w, "\x1b[38;2;");
+            w_int(w, (i64)s.fg_r);
+            w_byte(w, (byte)';');
+            w_int(w, (i64)s.fg_g);
+            w_byte(w, (byte)';');
+            w_int(w, (i64)s.fg_b);
+            w_byte(w, (byte)'m');
+        };
+    };
+
+    def w_csi_bg(Writer* w, ColorStyle* s) -> void
+    {
+        if (s.bg_kind == 1)
+        {
+            if (s.intense)
+            {
+                w_puts(w, "\x1b[48;5;");
+                w_int(w, (i64)(s.bg_n + 8));
+                w_byte(w, (byte)'m');
+            }
+            else
+            {
+                w_puts(w, "\x1b[");
+                w_int(w, (i64)(40 + s.bg_n));
+                w_byte(w, (byte)'m');
+            };
+        }
+        elif (s.bg_kind == 2)
+        {
+            w_puts(w, "\x1b[48;5;");
+            w_int(w, (i64)s.bg_v);
+            w_byte(w, (byte)'m');
+        }
+        elif (s.bg_kind == 3)
+        {
+            w_puts(w, "\x1b[48;2;");
+            w_int(w, (i64)s.bg_r);
+            w_byte(w, (byte)';');
+            w_int(w, (i64)s.bg_g);
+            w_byte(w, (byte)';');
+            w_int(w, (i64)s.bg_b);
+            w_byte(w, (byte)'m');
+        };
+    };
+
+    // Emits the opening reset plus style attributes. Match callers check
+    // s.present first (match:none suppresses wrapping entirely); path/line/
+    // column always wrap, even with an empty style (reset-only).
+    def style_start(Writer* w, ColorStyle* s) -> void
+    {
+        w_puts(w, "\x1b[0m");
+        if (s.bold) { w_puts(w, "\x1b[1m"); };
+        if (s.underline) { w_puts(w, "\x1b[4m"); };
+        w_csi_fg(w, s);
+        w_csi_bg(w, s);
+    };
+
+    def style_end(Writer* w) -> void
+    {
+        w_puts(w, "\x1b[0m");
+    };
+
+    def trim_len(byte* s, int len) -> int
+    {
+        int i = 0;
+        byte c;
+        while (i < len)
+        {
+            c = s[i];
+            if (c == (byte)' ' | c == (byte)'\t' | c == (byte)'\r' | c == (byte)'\n' | c == (byte)11 | c == (byte)12)
+            {
+                i++;
+            }
+            else
+            {
+                break;
+            };
+        };
+        return i;
+    };
+};
+
+#endif;

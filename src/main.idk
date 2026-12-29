@@ -14,6 +14,12 @@ using rgsearch;
 using rgpat;
 using rgpcre;
 
+extern
+{
+    def !!
+        signal(int, void*) -> void*;
+};
+
 def regex_options_from_cli(Options* o, ReOptions* r) -> void
 {
     re_options_init(r);
@@ -160,6 +166,10 @@ def main(int argc, byte** argv) -> int
 {
     Options o;
     byte[512] err;
+
+    // Ignore SIGPIPE so a closed output pipe is reported as a write error
+    // (rg exits 1 silently instead of dying on the signal).
+    signal(13, (void*)1);
 
     if (!parse_cli(@o, argc, argv, @err[0], 512))
     {

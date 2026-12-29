@@ -1,0 +1,94 @@
+// Unit tests for step 10 output writer and color specification parser.
+
+#import <standard.idk>;
+#import "src/output/output.idk";
+
+using standard::io::console;
+using rgout;
+
+def has_sub(byte* s, byte* sub) -> bool
+{
+    int i = 0;
+    int j;
+    while (s[i] !== (byte)0)
+    {
+        j = 0;
+        while (sub[j] !== (byte)0 & s[i + j] == sub[j]) { j++; };
+        if (sub[j] == (byte)0) { return true; };
+        i++;
+    };
+    return false;
+};
+
+def main() -> int
+{
+    ColorConfig c;
+    byte[256] err;
+    Writer w;
+
+    // Defaults.
+    colors_init(@c);
+    if (c.path.fg_kind !== 1 | c.path.fg_n !== 5) { println("FAIL: default path"); return 1; };
+    if (c.line.fg_kind !== 1 | c.line.fg_n !== 2) { println("FAIL: default line"); return 1; };
+    if (c.match.fg_kind !== 1 | c.match.fg_n !== 1 | !c.match.bold) { println("FAIL: default match"); return 1; };
+    if (!c.column.present | c.column.fg_kind !== 0) { println("FAIL: default column"); return 1; };
+
+    // Iterative specs: fg keeps default bold; style and RGB bg add up.
+    if (!parse_one_spec(@c, "match:fg:blue\0", @err[0], 256)) { println("FAIL: parse fg"); return 1; };
+    if (c.match.fg_n !== 4 | !c.match.bold) { println("FAIL: fg blue"); return 1; };
+    if (!parse_one_spec(@c, "match:style:underline\0", @err[0], 256)) { println("FAIL: parse style"); return 1; };
+    if (!c.match.underline) { println("FAIL: underline"); return 1; };
+    if (!parse_one_spec(@c, "match:bg:0,128,255\0", @err[0], 256)) { println("FAIL: parse rgb"); return 1; };
+    if (c.match.bg_kind !== 3 | c.match.bg_g !== 128) { println("FAIL: rgb bg"); return 1; };
+    if (!parse_one_spec(@c, "match:style:nobold\0", @err[0], 256)) { println("FAIL: parse nobold"); return 1; };
+    if (c.match.bold) { println("FAIL: nobold"); return 1; };
+
+    // match:none clears and suppresses wrapping; path:none keeps wrapping.
+    colors_init(@c);
+    if (!parse_one_spec(@c, "match:none\0", @err[0], 256)) { println("FAIL: match none"); return 1; };
+    if (c.match.present | c.match.fg_kind !== 0 | c.match.bold) { println("FAIL: none state"); return 1; };
+    if (!parse_one_spec(@c, "path:none\0", @err[0], 256)) { println("FAIL: path none"); return 1; };
+    if (!c.path.present | c.path.fg_kind !== 0) { println("FAIL: path none state"); return 1; };
+
+    // Validation diagnostics.
+    if (parse_one_spec(@c, "match:fg:purple\0", @err[0], 256)) { println("FAIL: purple accepted"); return 1; };
+    if (!has_sub(@err[0], "unrecognized color name 'purple'")) { println("FAIL: purple err"); return 1; };
+    if (parse_one_spec(@c, "match:fgb:red\0", @err[0], 256)) { println("FAIL: bad attr accepted"); return 1; };
+    if (!has_sub(@err[0], "unrecognized spec type 'fgb'")) { println("FAIL: attr err"); return 1; };
+    if (parse_one_spec(@c, "bogus:fg:red\0", @err[0], 256)) { println("FAIL: bad type accepted"); return 1; };
+    if (!has_sub(@err[0], "unrecognized output type 'bogus'")) { println("FAIL: type err"); return 1; };
+    if (parse_one_spec(@c, "match:style:italic\0", @err[0], 256)) { println("FAIL: bad style accepted"); return 1; };
+    if (!has_sub(@err[0], "unrecognized style attribute 'italic'")) { println("FAIL: style err"); return 1; };
+    if (parse_one_spec(@c, "match:fg:0,1\0", @err[0], 256)) { println("FAIL: bad rgb accepted"); return 1; };
+    if (!has_sub(@err[0], "unrecognized RGB color triple")) { println("FAIL: rgb err"); return 1; };
+    if (parse_one_spec(@c, "match\0", @err[0], 256)) { println("FAIL: no format accepted"); return 1; };
+    if (!has_sub(@err[0], "invalid color spec format")) { println("FAIL: fmt err"); return 1; };
+
+    // Color auto/always/never choices.
+    if (!color_use("always\0", false, false)) { println("FAIL: always"); return 1; };
+    if (!color_use("ansi\0", false, false)) { println("FAIL: ansi"); return 1; };
+    if (color_use("never\0", true, false)) { println("FAIL: never"); return 1; };
+    if (color_use("auto\0", false, false)) { println("FAIL: auto non-tty"); return 1; };
+    if (color_use("auto\0", true, true)) { println("FAIL: auto json"); return 1; };
+
+    // Leading ASCII whitespace trimming.
+    if (trim_len("  \tfoo", 6) !== 3) { println("FAIL: trim tab"); return 1; };
+    if (trim_len("", 0) !== 0) { println("FAIL: trim empty"); return 1; };
+    if (trim_len("abc", 3) !== 0) { println("FAIL: trim none"); return 1; };
+
+    // Writer buffering and byte counter.
+    w_init(@w);
+    w.count_bytes = true;
+    w_byte(@w, (byte)'x');
+    w_bytes(@w, "yz", 2);
+    w_int(@w, (i64)-42);
+    if (w.len !== 6 | w.counted !== (i64)6) { println("FAIL: writer len/count"); return 1; };
+    if (w.buf[0] !== (byte)'x' | w.buf[3] !== (byte)'-' | w.buf[5] !== (byte)'2') { println("FAIL: writer bytes"); return 1; };
+    w.count_bytes = false;
+    w_byte(@w, (byte)'!');
+    if (w.counted !== (i64)6 | w.len !== 7) { println("FAIL: writer uncounted"); return 1; };
+    w_free(@w);
+
+    println("PASS: output_test");
+    return 0;
+};
