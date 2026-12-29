@@ -96,11 +96,13 @@ because `-z`/`--pre` fork children; tree ratios benefit from the worker pool.)
 
 ## Remaining performance gaps
 
-- `regex_big` is ~6x rg (gate 8x). The remaining cost is the Pike VM
-  verifying each matched candidate line (~7k lines); no DFA or byte-class
-  SIMD prefilter inside the VM yet. Literal/fixed big-file searches are
-  ~3-4x rg, limited by per-match line bookkeeping and output rendering rather
-  than scanning (`memmem`/`memchr` do the byte search).
+- `regex_big` is ~5.8x rg (gate 8x) after Phase 1 mmap input; the remaining
+  ~60 ms user time is the Pike VM verifying each matched candidate line
+  (~7k lines); no DFA or byte-class SIMD prefilter inside the VM yet
+  (Phase 2 of `doc/17-performance-improvements.md`).
+- Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
+  still read fully before searching; the 64 KiB streaming early-exit path is
+  deferred to Phase 4/6 of `doc/17-performance-improvements.md`.
 - `--stats`, `--json`, `-q`, `-z`/`--pre`, and `--sort*` intentionally run
   single-threaded; parallel JSON/stats aggregation and thread-safe process
   spawning are not implemented.

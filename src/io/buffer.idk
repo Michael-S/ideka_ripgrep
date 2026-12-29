@@ -36,7 +36,7 @@ extern
         memcpy(void*, void*, size_t) -> void*,
         malloc(size_t) -> void*,
         free(void*) -> void;
-};
+    };
 
 namespace rgbuf
 {
@@ -60,6 +60,20 @@ namespace rgbuf
         byte* buf;
         int len;
         int cap;
+        // Non-zero when the contents are a read-only file mapping rather than
+        // malloc'd storage. `buf` may point past the mapping start after a BOM
+        // offset; map_ptr/map_size always describe the original mapping.
+        void* map_ptr;
+        size_t map_size;
+    };
+
+    def bb_empty(ByteBuf* b) -> void
+    {
+        b.buf = (byte*)0;
+        b.len = 0;
+        b.cap = 0;
+        b.map_ptr = (void*)0;
+        b.map_size = (size_t)0;
     };
 
     def bb_init(ByteBuf* b, int initial_cap) -> bool
@@ -71,18 +85,29 @@ namespace rgbuf
         // caches) rather than the stdlib spin-locked allocator so parallel
         // search workers do not contend on the global heap lock.
         b.buf = (byte*)malloc((size_t)cap);
-        if (b.buf == (byte*)0) { b.cap = 0; b.len = 0; return false; };
+        if (b.buf == (byte*)0)
+        {
+            bb_empty(b);
+            return false;
+        };
         b.cap = cap;
         b.len = 0;
+        b.map_ptr = (void*)0;
+        b.map_size = (size_t)0;
         return true;
     };
 
     def bb_free(ByteBuf* b) -> void
     {
-        if (b.buf !== (byte*)0) { free((void*)b.buf); };
-        b.buf = (byte*)0;
-        b.len = 0;
-        b.cap = 0;
+        if (b.map_ptr !== (void*)0)
+        {
+            munmap((u64)b.map_ptr, b.map_size);
+        }
+        else if (b.buf !== (byte*)0)
+        {
+            free((void*)b.buf);
+        };
+        bb_empty(b);
     };
 
     def bb_clear(ByteBuf* b) -> void
@@ -90,10 +115,58 @@ namespace rgbuf
         b.len = 0;
     };
 
+    // Allocate exactly `need` bytes (used for pre-sizing a file read) instead
+    // of rounding up to a power of two.
+    def bb_reserve_exact(ByteBuf* b, int need) -> bool
+    {
+        byte* nb;
+        if (need <= b.cap) { return true; };
+        if (need > BUF_MAX_LINE | need < 0) { return false; };
+        nb = (byte*)malloc((size_t)need);
+        if (nb == (byte*)0) { return false; };
+        if (b.len > 0) { memcpy((void*)nb, (void*)b.buf, (size_t)b.len); };
+        if (b.map_ptr !== (void*)0)
+        {
+            munmap((u64)b.map_ptr, b.map_size);
+            b.map_ptr = (void*)0;
+            b.map_size = (size_t)0;
+        }
+        else if (b.buf !== (byte*)0)
+        {
+            free((void*)b.buf);
+        };
+        b.buf = nb;
+        b.cap = need;
+        return true;
+    };
+
     def bb_reserve(ByteBuf* b, int need) -> bool
     {
         int cap;
         byte* nb;
+        if (b.map_ptr !== (void*)0)
+        {
+            // Mapped storage is read-only; materialize an owned copy before
+            // any mutation. Preserve the old length exactly on conversion.
+            if (need > BUF_MAX_LINE | need < 0) { return false; };
+            cap = b.cap;
+            if (cap < 1) { cap = 1; };
+            while (cap < need)
+            {
+                if (cap > BUF_MAX_LINE / 2) { cap = BUF_MAX_LINE; break; };
+                cap = cap * 2;
+            };
+            if (cap < need) { return false; };
+            nb = (byte*)malloc((size_t)cap);
+            if (nb == (byte*)0) { return false; };
+            if (b.len > 0) { memcpy((void*)nb, (void*)b.buf, (size_t)b.len); };
+            munmap((u64)b.map_ptr, b.map_size);
+            b.map_ptr = (void*)0;
+            b.map_size = (size_t)0;
+            b.buf = nb;
+            b.cap = cap;
+            return true;
+        };
         if (need <= b.cap) { return true; };
         if (need > BUF_MAX_LINE | need < 0) { return false; };
         cap = b.cap;

@@ -49,6 +49,7 @@ extern
         getenv(byte*) -> byte*,
         gettimeofday(void*, void*) -> int,
         lseek(int, i64, int) -> i64,
+        madvise(void*, size_t, int) -> int,
         get_nprocs() -> int,
         malloc(size_t) -> void*,
         free(void*) -> void;
@@ -1651,7 +1652,11 @@ namespace rgsearch
         {
             if (lseek(fd, (i64)0, 0) == (i64)0)
             {
-                rgbuf::bb_reserve(out, out.len + (int)sz);
+                if (!rgbuf::bb_reserve_exact(out, out.len + (int)sz))
+                {
+                    close(fd);
+                    return false;
+                };
             };
         }
         else
@@ -1679,6 +1684,72 @@ namespace rgsearch
         };
         close(fd);
         return true;
+    };
+
+    // Try to map a regular file read-only. Returns 1 when mapped, 0 when the
+    // caller should fall back to read_file_all (non-regular file, empty,
+    // mmap failure, or policy says no), and -1 when open failed (errno left
+    // set for the caller's diagnostic).
+    // mode: 0 = auto (explicit small path set or large file), 1 = --mmap,
+    // 2 = --no-mmap.
+    def try_mmap_file(byte* path, ByteBuf* out, int mode, bool auto_explicit) -> int
+    {
+        int fd;
+        i64 sz;
+        u64 addr;
+        byte[256] st;
+        u32 modebits;
+        bool use;
+        if (mode == 2) { return 0; };
+        fd = open(path, 0, 0);
+        if (fd < 0) { return -1; };
+        if (fstat(fd, (void*)@st[0]) !== 0)
+        {
+            close(fd);
+            return 0;
+        };
+        modebits = *(u32*)(@st[0] + 24);
+        if ((modebits `& (u32)0xF000) !== (u32)0x8000)
+        {
+            close(fd);
+            return 0;
+        };
+        sz = lseek(fd, (i64)0, 2);
+        if (sz <= (i64)0 | sz > (i64)2147483640)
+        {
+            close(fd);
+            return 0;
+        };
+        use = false;
+        if (mode == 1) { use = true; }
+        else if (auto_explicit | sz >= (i64)1048576) { use = true; };
+        if (!use)
+        {
+            close(fd);
+            return 0;
+        };
+        addr = mmap((u64)0, (size_t)sz, 1, 2, fd, (i64)0);
+        close(fd);
+        if (addr == (u64)18446744073709551615) { return 0; };
+        madvise((void*)addr, (size_t)sz, 2);
+        out.buf = (byte*)addr;
+        out.len = (int)sz;
+        out.cap = (int)sz;
+        out.map_ptr = (void*)addr;
+        out.map_size = (size_t)sz;
+        return 1;
+    };
+
+    // Default encoding/BOM handling reads UTF-8 bytes without rewriting the
+    // file, so an mmap can be used. Explicit transcoding labels keep the
+    // owned-buffer path.
+    def encoding_allows_mmap(Options* o) -> bool
+    {
+        int eid;
+        if (o.encoding == (byte*)0) { return true; };
+        eid = enc_lookup(o.encoding);
+        if (eid < 0) { return true; };
+        return eid == ENC_AUTO | eid == ENC_NONE;
     };
 
     def has_nul_byte(byte* src, int len, i64* off_out) -> bool
@@ -1729,8 +1800,17 @@ namespace rgsearch
         {
             if (src_off > 0)
             {
-                for (i = 0; i + src_off < buf.len; i++) { buf.buf[i] = buf.buf[i + src_off]; };
-                buf.len = buf.len - src_off;
+                if (buf.map_ptr !== (void*)0)
+                {
+                    buf.buf = buf.buf + src_off;
+                    buf.len = buf.len - src_off;
+                    buf.cap = buf.len;
+                }
+                else
+                {
+                    for (i = 0; i + src_off < buf.len; i++) { buf.buf[i] = buf.buf[i + src_off]; };
+                    buf.len = buf.len - src_off;
+                };
             };
             return true;
         };
@@ -1752,6 +1832,8 @@ namespace rgsearch
         buf.buf = out.buf;
         buf.len = out.len;
         buf.cap = out.cap;
+        buf.map_ptr = (void*)0;
+        buf.map_size = (size_t)0;
         return true;
     };
 
@@ -3954,6 +4036,9 @@ namespace rgsearch
     {
         Options* o = st.o;
         ByteBuf buf;
+        int load_mm;
+        int mm_mode;
+        bool allow_mm;
         i64 bin_off;
         bool binary;
         bool text_mode;
@@ -3982,7 +4067,7 @@ namespace rgsearch
 
         t_file_start = now_ns();
         st.file_heading_printed = false;
-        if (!bb_init(@buf, 4096)) { st.errors = true; return; };
+        bb_empty(@buf);
         if (is_stdin)
         {
             if (!read_fd_all(0, @buf))
@@ -3995,12 +4080,34 @@ namespace rgsearch
         }
         else
         {
-            if (!read_file_all(path, @buf))
+            // Phase 17: map regular files when enabled/allowed, otherwise read
+            // them into an owned buffer. Compression/preprocessing and explicit
+            // transcoding need owned, mutable bytes.
+            mm_mode = o.mmap_mode;
+            allow_mm = mm_mode !== 2 & o.search_zip == false &
+                       o.pre == (byte*)0 & encoding_allows_mmap(o);
+            load_mm = 0;
+            if (allow_mm)
+            {
+                load_mm = try_mmap_file(path, @buf, mm_mode,
+                                        explicit_root & o.n_paths <= 10);
+            };
+            if (load_mm < 0)
             {
                 if (o.messages) { s_print_err(path); };
                 st.errors = true;
                 bb_free(@buf);
                 return;
+            };
+            if (load_mm == 0)
+            {
+                if (!read_file_all(path, @buf))
+                {
+                    if (o.messages) { s_print_err(path); };
+                    st.errors = true;
+                    bb_free(@buf);
+                    return;
+                };
             };
             // Step 12: --pre takes precedence over -z; both produce a
             // decoded byte stream in buf before encoding/binary handling.
@@ -4010,8 +4117,15 @@ namespace rgsearch
                 bb_free(@buf);
                 return;
             };
-            comp_status = comp_apply(path, o.pre, o.search_zip, @o.pre_globs[0],
-                                     o.n_pre_globs, @buf, @comp_err, @comp_spawn_errno);
+            if (buf.map_ptr == (void*)0)
+            {
+                comp_status = comp_apply(path, o.pre, o.search_zip, @o.pre_globs[0],
+                                         o.n_pre_globs, @buf, @comp_err, @comp_spawn_errno);
+            }
+            else
+            {
+                comp_status = COMP_NOOP;
+            };
             if (comp_status == COMP_START_FAILED)
             {
                 s_pre_start_error(path, o.pre, comp_spawn_errno);
@@ -4083,8 +4197,11 @@ namespace rgsearch
         // skip line construction and matching entirely. Invert mode is
         // excluded because non-matching lines become output. The empty line
         // store still flows through emission/count/json paths below.
+        // Phase 17: quiet mode (without stats/json) lets the sparse scanner
+        // stop at the first match, so an up-front whole-file literal scan would
+        // defeat the early exit for large mapped files.
         bool prefilter_skip = false;
-        if (!st.m.invert & !o.passthru)
+        if (!st.m.invert & !o.passthru & !(st.quiet & !o.stats & !o.json))
         {
             if (st.m.lit_fast)
             {

@@ -134,9 +134,67 @@ Acceptance:
   system time near zero.
 - `bash scripts/test.sh`; `python3 scripts/differential.py --suite all`;
   `python3 scripts/differential.py --binary dist/rg --suite all`;
-  targeted checks for `-q`, `-l`, `-m`, `--mmap`/`--no-mmap` if flags are
-  exposed (unless already accepted as no-op via the CLI matrix, in which case
+- targeted checks for `-q`, `-l`, `-m`, `--mmap`/`--no-mmap` if flags are
+  exposed (unless already accepted as a no-op via the CLI matrix, in which case
   document that behavior).
+
+#### Phase 1 completion record (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/io/buffer.idk`: `ByteBuf` now tracks an optional read-only mapping
+  (`map_ptr`/`map_size`) and `bb_free` unmaps it; added `bb_empty`,
+  `bb_reserve_exact` and mapped-buffer materialization in `bb_reserve`.
+- `src/search/search.idk`: added `try_mmap_file` (regular-file fstat check,
+  mmap + `madvise(MADV_SEQUENTIAL)`, auto/force/never mode) and
+  `encoding_allows_mmap`; `process_file` uses mmap when allowed and falls back
+  to the owned read path; `read_file_all` pre-sizes exactly instead of doubling.
+  Auto mmap applies to explicit regular file paths when `--paths <= 10` or to
+  files `>= 1 MiB`; `--mmap` forces mapping for eligible regular files and
+  `--no-mmap` disables it. Compression/preprocessing and explicit transcoding
+  labels still use owned buffers.
+- `src/search/search.idk`: UTF-8 BOM stripping on a mapped buffer is an offset
+  view instead of an in-place shift; the owned transcoding path still handles
+  UTF-16 and other encodings and releases the mapping after decoding.
+- `src/search/search.idk`: quiet mode skips the up-front whole-file prefilter
+  scan so the sparse literal/regex scanner can return at the first match.
+- `src/cli/cli.idk`: added `Options.mmap_mode` (0 auto, 1 `--mmap`, 2
+  `--no-mmap`); both flag spellings remain last-occurrence-wins.
+- `tests/integration/test_search.sh`: compares `--mmap`/`--no-mmap` against rg
+  for BOM, double-BOM, UTF-16, binary, empty, directory (sorted) and missing
+  path cases.
+
+Measured results (`bash scripts/bench.sh --reps 3`):
+
+| Workload | rg ms | before ms | after ms | before ratio | after ratio |
+|---|---:|---:|---:|---:|---:|
+| literal_big | 13 | 58 | 15 | 4.55x | 1.16x |
+| fixed_big | 15 | 60 | 22 | 2.80x | 1.47x |
+| regex_big | 12 | 107 | 74 | 8.55x | 5.77x |
+| binary_big (`-a`) | 8 | 21 | 10 | 2.60x | 1.20x |
+| compressed_tree | 25 | 77 | 73 | 3.20x | 2.89x |
+| literal_tree | 11 | 11 | 10 | 0.81x | 0.90x |
+| fixed_multi_tree | 17 | 11 | 12 | 0.88x | 0.73x |
+| regex_tree | 11 | 15 | 18 | 1.08x | 1.59x |
+| ignore_tree | 8 | 4 | 4 | 0.58x | 0.59x |
+
+`/usr/bin/time -v` on `-q needle_token bigfile.txt`: minor page faults fell
+from 8,666 to 659; regex_big user time is unchanged at ~60 ms (Phase 2), while
+its system time dropped to ~0 and the 8x gate now passes at 5.77x.
+
+Verification run:
+- `bash scripts/test.sh`: all unit tests, integration suites, release test,
+  parallel differential, manifest core 885/885 and compressed 40/40 passed.
+- `bash scripts/bench.sh --gate`: all workloads pass.
+- New mmap cases in `tests/integration/test_search.sh` pass byte-for-byte vs
+  `/usr/bin/rg` for both `--mmap` and `--no-mmap`.
+
+Deferred from this phase (explicit): the 64 KiB streaming line-buffer path for
+non-mmap inputs/stdin/compressed/preprocessed early-exit is not implemented;
+those inputs still read fully before searching. Regular files (the benchmark
+path and most invocations) now use mmap and get lazy faults/early exit; this
+streaming remainder can be scheduled with Phase 4/6.
 
 ## Phase 2 — Regex fast path: slot-less match, lazy DFA, UTF-8 byte classes
 
@@ -452,7 +510,7 @@ Acceptance for Phase 6:
 
 | Phase | Status | Main change | Expected benchmark impact |
 |---|---|---|---|
-| 1 | planned | mmap/input view + early-exit streaming + encoding offsets | literal/fixed/binary_big near 1-2x; regex_big drops ~35-40 ms |
+| 1 | done | mmap/input view + encoding offsets + exact reserve + quiet lazy scan (non-mmap streaming remainder deferred) | literal/fixed/binary_big near 1-1.5x; regex_big passes gate at 5.77x |
 | 2 | planned | slot-less regex fast path + lazy DFA + UTF-8 byte classes | regex_big user time ~60 ms -> few ms |
 | 3 | planned | richer literal extraction + AC/Teddy multi-literal + non-matching bytes | multi-pattern and complex regex prefilters |
 | 4 | planned | fast-line/invert/context streaming | invert/context/no-match large files |

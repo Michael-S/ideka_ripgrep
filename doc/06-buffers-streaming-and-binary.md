@@ -89,10 +89,12 @@ Provide the low-level I/O and memory layer for scanning files and streams.
 - Files: `src/io/buffer.idk`, `tests/unit/buffer_reader_test.idk`,
   `tests/unit/buffer_scan_driver.idk`, `tests/integration/test_buffers.sh`,
   `tests/corpus/buffer/`, `scripts/test.sh`.
-- Known gaps: buffered reads only by default; `--mmap`/`--no-mmap` are parsed
-  but mmap is not used (correctness does not depend on it). Line assembly
-  copies into a reusable buffer rather than returning zero-copy slices;
-  optimization belongs to step 14. Decompression and preprocessor hooks were
+- Known gaps: `--mmap`/`--no-mmap` and auto mmap were implemented in the
+  Phase 1 follow-up (`doc/17-performance-improvements.md`) using the extended
+  `ByteBuf` mapping fields; stdin/compressed/preprocessed inputs still use
+  owned buffers. Line assembly copies into a reusable buffer rather than
+  returning zero-copy slices; optimization belongs to step 14. Decompression
+  and preprocessor hooks were
   carried as interfaces (`ByteSource`/fd); step 12 implemented the
   decompression/preprocessor transform as a whole-buffer stage in
   `src/codec/compress.idk` rather than through `lr_init_source`, while the
