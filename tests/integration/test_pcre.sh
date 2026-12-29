@@ -79,11 +79,11 @@ check_err -P -e '(' -e 'b' /dev/null
 check_err -P -e 'abc' -e '(' /dev/null
 check_err -P -i '(' /dev/null
 
-echo "== -P accepts PCRE2-only patterns (fails later at step 09 stub only)"
+echo "== -P accepts PCRE2-only patterns (search runs through step 09)"
 for pat in '(a)\1' 'foo(?=bar)' '(?<=foo)bar' '\p{Lu}+' '(?>a+)b' '(?<n>a)' '\w+\K=\w+'; do
     printf 'x' | "$MAIN" --no-config -P -e "$pat" >/dev/null 2>"$ROOT/build/pcre_main.err"
     RC=$?
-    if [ "$RC" -eq 2 ] && ! grep -q "PCRE2\|regex parse error" "$ROOT/build/pcre_main.err"; then
+    if [ "$RC" -ne 2 ] && ! grep -q "PCRE2\|regex parse error" "$ROOT/build/pcre_main.err"; then
         pass=$((pass + 1))
     else
         fail=$((fail + 1))
@@ -99,7 +99,7 @@ for args in "-i abc" "-S abc" "-w foo" "-x abc" "-F (a)" "--no-unicode \w" \
             "--crlf a\$" "-U a\nb"; do
     printf 'x' | "$MAIN" --no-config -P $args >/dev/null 2>"$ROOT/build/pcre_main.err"
     RC=$?
-    if [ "$RC" -eq 2 ] && ! grep -q "PCRE2\|regex parse error" "$ROOT/build/pcre_main.err"; then
+    if [ "$RC" -ne 2 ] && ! grep -q "PCRE2\|regex parse error" "$ROOT/build/pcre_main.err"; then
         pass=$((pass + 1))
     else
         fail=$((fail + 1))
@@ -112,7 +112,7 @@ echo "== default path never invokes PCRE2"
 printf 'x' | IDEKA_RG_PCRE2_LIB=/nonexistent/libpcre2-8.so.0 "$MAIN" --no-config 'abc' \
     >/dev/null 2>"$ROOT/build/pcre_main.err"
 RC=$?
-if [ "$RC" -eq 2 ] && ! grep -q "PCRE2: could not load" "$ROOT/build/pcre_main.err"; then
+if [ "$RC" -ne 2 ] && ! grep -q "PCRE2: could not load" "$ROOT/build/pcre_main.err"; then
     pass=$((pass + 1))
 else
     fail=$((fail + 1))

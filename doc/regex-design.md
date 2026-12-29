@@ -120,8 +120,8 @@ error: <message>
 `rgcli` converts CLI flags to `ReOptions` (`src/main.idk`):
 `-i`/`-s`/`-S` map to case flags, `-w`, `-x`, `-F`, `--multiline-dotall`,
 `--no-unicode`, `--crlf`; `multiline` is true for ripgrep's line-oriented
-search default. The main binary compiles all patterns before the (step 09)
-search step so invalid patterns exit 2 with the diagnostic above.
+search default. The main binary compiles all patterns before search execution
+(step 09) so invalid patterns exit 2 with the diagnostic above.
 
 ## Empty-match iteration rules
 
@@ -241,7 +241,7 @@ add per-worker VM scratch.
   groups plus 15 invalid-pattern cases) and all pass.
 - CLI: `test_regex.sh` also checks `src/main.idk` exits 2 with a `regex parse
   error` / `error:` diagnostic on invalid patterns and accepts valid and
-  `-F` patterns before the step 09 search stub.
+  `-F` patterns with search execution wired in step 09 (`src/search/search.idk`).
 
 ## Known unsupported constructs / gaps
 

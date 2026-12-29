@@ -98,9 +98,9 @@ and implement a restricted interpreter, but do not silently skip the feature.
   `IDEKA_RG_PCRE2_LIB` optionally overrides the library path (used by tests).
 - Known gaps: `--auto-hybrid-regex` fallback to PCRE2 is not wired into
   `src/main.idk` yet (the PCRE2 engine API is ready for it); JIT max stack size
-  is left at PCRE2's default rather than rg's 10 MiB; search execution itself
-  still lives in step 09, so `-P` valid patterns currently compile and then hit
-  the step 09 stub.
+  is left at PCRE2's default rather than rg's 10 MiB. Search execution is now
+  provided by step 09 (`src/search/search.idk`), so `-P` patterns run through
+  the full search pipeline.
 - Files changed: `src/pattern/pcre.idk`, `src/main.idk`, `src/cli/cli.idk`,
   `tests/unit/pcre_test.idk`, `tests/unit/pcre_driver.idk`,
   `tests/integration/pcre_diff.py`, `tests/integration/test_pcre.sh`,

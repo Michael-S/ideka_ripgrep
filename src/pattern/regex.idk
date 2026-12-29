@@ -2497,8 +2497,8 @@ namespace rgpat
             bot = ast_new(p, NK_ASSERT);
             eot = ast_new(p, NK_ASSERT);
             if (bot < 0 | eot < 0) { return -1; };
-            p.nodes[bot].cp = AS_BOT;
-            p.nodes[eot].cp = AS_EOT;
+            p.nodes[bot].cp = AS_BOL;
+            p.nodes[eot].cp = AS_EOL;
             items[0] = bot;
             items[1] = root;
             items[2] = eot;

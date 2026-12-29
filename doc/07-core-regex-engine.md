@@ -130,7 +130,7 @@ PCRE2):
   `scripts/gen_unicode_tables.py` and should not be hand-edited.
 - Parser/compiler errors are formatted as `regex parse error:` with the
   `(?:PATTERN)` context line, caret and `error: <message>`, and `src/main.idk`
-  compiles every pattern before the step 09 search stub so invalid patterns
+  compiles every pattern before search execution (step 09) so invalid patterns
   exit 2 with the diagnostic.
 - No deviations from the planned scope were required; limits and the
   intentionally rejected constructs are recorded above and in

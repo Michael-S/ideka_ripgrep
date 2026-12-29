@@ -70,6 +70,7 @@ def span_count(byte* pat, byte* text, int want, byte* msg) -> int
     PcreProgram p;
     PcreOptions o;
     PcreMatch m;
+    PcreIter it;
     byte[512] err;
     int n = 0;
     opt_default(@o);

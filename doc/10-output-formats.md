@@ -6,7 +6,9 @@ Implement ripgrep-compatible output rendering for all modes.
 
 ## Starting state
 
-- Step 09 complete with formatter interface stub.
+- Step 09 complete; its default plain formatter lives in
+  `src/search/search.idk` (`emit_store_output` / `out_*` helpers) and is the
+  seam this step replaces with the writer abstraction.
 
 ## Required reading
 

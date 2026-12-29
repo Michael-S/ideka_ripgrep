@@ -47,11 +47,11 @@ for pat in "${INVALID[@]}"; do
     fi
 done
 
-echo "== valid patterns compile before the step 09 search stub"
+echo "== valid patterns compile and run the search pipeline"
 for pat in "a(b|c)*d" "\\w+ [0-9]{2,4}" "café"; do
     printf 'x' | "$MAIN" --no-config "$pat" >/dev/null 2>"$ROOT/build/regex_cli.err"
     RC=$?
-    if [ "$RC" -eq 2 ] && ! grep -q "regex parse error" "$ROOT/build/regex_cli.err"; then
+    if [ "$RC" -ne 2 ] && ! grep -q "regex parse error" "$ROOT/build/regex_cli.err"; then
         pass=$((pass + 1))
     else
         fail=$((fail + 1))
@@ -62,7 +62,7 @@ done
 # -F treats metacharacters as literals, so '(' is valid in fixed-string mode.
 printf 'x' | "$MAIN" --no-config -F '(' >/dev/null 2>"$ROOT/build/regex_cli.err"
 RC=$?
-if [ "$RC" -eq 2 ] && ! grep -q "regex parse error" "$ROOT/build/regex_cli.err"; then
+if [ "$RC" -ne 2 ] && ! grep -q "regex parse error" "$ROOT/build/regex_cli.err"; then
     pass=$((pass + 1))
 else
     fail=$((fail + 1))

@@ -1,0 +1,1526 @@
+// Search pipeline: matches files collected by the walker against the compiled
+// pattern, implements the step 09 search modes, context, multiline, binary
+// policy, exit codes, and the default plain output formatter. Step 10 extends
+// the formatter (colors/heading/count-vimgrep output details); the search
+// results here are already exposed as per-line records + match spans so the
+// formatter can be swapped without touching matching.
+//
+// The walker and ignore engine supply the exact file set (including --files
+// ordering, --sort, hidden/ignore/type/glob filters). Files are read into a
+// growable buffer once so binary detection, CRLF/--null-data handling and
+// multiline spans all see the same bytes; line-oriented search still uses
+// LineReader over that buffer.
+
+#ifndef IDEKA_RG_SEARCH
+#def IDEKA_RG_SEARCH 1;
+
+#import <standard.idk>;
+#import "src/cli/cli.idk";
+#import "src/walk/walker.idk";
+#import "src/io/buffer.idk";
+#import "src/pattern/regex.idk";
+#import "src/pattern/pcre.idk";
+
+using standard::io::console;
+using rgcli;
+using rgwalk;
+using rgbuf;
+using rgpat;
+using rgpcre;
+
+extern
+{
+    def !!
+        open(byte*, int, int) -> int,
+        read(int, void*, size_t) -> long,
+        close(int) -> int,
+        write(int, void*, size_t) -> long,
+        isatty(int) -> int,
+        dlsym(void*, byte*) -> void*;
+};
+
+namespace rgsearch
+{
+    #def SM_CHUNK 65536;
+
+    // Search modes (last mode flag wins, as in ripgrep).
+    #def MODE_NORMAL 0;
+    #def MODE_COUNT 1;
+    #def MODE_COUNT_MATCHES 2;
+    #def MODE_FILES_WITH 3;
+    #def MODE_FILES_WITHOUT 4;
+
+    struct Span
+    {
+        int start;
+        int end;
+    };
+
+    struct SpanList
+    {
+        Span* items;
+        int n;
+        int cap;
+    };
+
+    struct LineRec
+    {
+        byte* text;
+        int len;
+        int lineno;
+        i64 offset;
+        int raw_len;
+        i64 file_offset;
+        bool had_cr;
+        bool covered;
+        bool matched;
+        bool start_matched;
+        int start_matches;
+        int raw_matches;
+        int span_off;
+        int span_cnt;
+    };
+
+    struct LineStore
+    {
+        LineRec* lines;
+        int n;
+        int cap;
+        Span* spans;
+        int nspans;
+        int scap;
+    };
+
+    struct Matcher
+    {
+        bool is_pcre;
+        bool invert;
+        bool multiline;
+        bool null_data;
+        bool crlf;
+        bool unicode;
+        bool only_matching;
+        bool passthru;
+        bool stop_on_nonmatch;
+        int max_count;
+        ReProgram re;
+        PcreProgram pcre;
+    };
+
+    struct SearchState
+    {
+        Options* o;
+        Matcher m;
+        bool show_filename;
+        bool errors;
+        bool found;
+        bool quiet;
+        int mode;
+        int before;
+        int after;
+        bool separators_active;
+        bool any_group_printed;
+    };
+
+    // ------------------------------------------------------------------
+    // Small string / output helpers
+    // ------------------------------------------------------------------
+
+    def s_len(byte* s) -> int
+    {
+        int n = 0;
+        while (s[n] !== (byte)0) { n++; };
+        return n;
+    };
+
+    def s_eq(byte* a, byte* b) -> bool
+    {
+        int i = 0;
+        while (a[i] !== (byte)0 & a[i] == b[i]) { i++; };
+        return a[i] == b[i];
+    };
+
+    def s_write(byte* s, int n) -> void
+    {
+        if (n > 0) { write(1, (void*)s, (size_t)n); };
+    };
+
+    def s_puts(byte* s) -> void
+    {
+        s_write(s, s_len(s));
+    };
+
+    def s_write_bytes(byte* s, int n) -> void
+    {
+        if (n > 0) { write(1, (void*)s, (size_t)n); };
+    };
+
+    def s_int(i64 v) -> void
+    {
+        byte[32] tmp;
+        byte[32] out;
+        int n = 0;
+        int k = 0;
+        int i;
+        bool neg = false;
+        i64 x = v;
+        if (x < (i64)0) { neg = true; x = -x; };
+        if (x == (i64)0)
+        {
+            tmp[0] = (byte)'0';
+            n = 1;
+        }
+        else
+        {
+            while (x > (i64)0 & n < 31)
+            {
+                tmp[n] = (byte)((int)(x % (i64)10) + (int)48);
+                x = x / (i64)10;
+                n++;
+            };
+        };
+        if (neg) { out[k] = (byte)'-'; k++; };
+        for (i = n - 1; i >= 0; i--)
+        {
+            out[k] = tmp[i];
+            k++;
+        };
+        write(1, (void*)@out[0], (size_t)k);
+    };
+
+    def err_val() -> int
+    {
+        void* p = dlsym((void*)0, "__errno_location\0");
+        if (p == (void*)0) { return 0; };
+        def{}* ef() -> int* = (byte*)p;
+        int* q = ef();
+        if (q == (int*)0) { return 0; };
+        return *q;
+    };
+
+    def s_write_int_err(i64 v) -> void
+    {
+        byte[32] tmp;
+        int n = 0;
+        int i;
+        i64 x = v;
+        if (x < (i64)0) { write(2, "-", (size_t)1); x = -x; };
+        if (x == (i64)0)
+        {
+            write(2, "0", (size_t)1);
+            return;
+        };
+        while (x > (i64)0 & n < 31)
+        {
+            tmp[n] = (byte)((int)(x % (i64)10) + (int)48);
+            x = x / (i64)10;
+            n++;
+        };
+        for (i = n - 1; i >= 0; i--)
+        {
+            write(2, (void*)@tmp[i], (size_t)1);
+        };
+    };
+
+    def s_print_err(byte* path) -> void
+    {
+        byte[32] num;
+        byte* es;
+        int e = err_val();
+        if (e == 0) { e = 5; };
+        es = strerror(e);
+        if (es == (byte*)0) { es = "Unknown error\0"; };
+        write(2, "rg: ", (size_t)4);
+        s_write(path, s_len(path));
+        write(2, ": ", (size_t)2);
+        s_write(es, s_len(es));
+        write(2, " (os error ", (size_t)11);
+        s_write_int_err((i64)e);
+        write(2, ")\n", (size_t)2);
+    };
+
+    // ------------------------------------------------------------------
+    // Dynamic containers
+    // ------------------------------------------------------------------
+
+    def ls_init(LineStore* ls) -> void
+    {
+        ls.n = 0;
+        ls.cap = 0;
+        ls.lines = (LineRec*)0;
+        ls.nspans = 0;
+        ls.scap = 0;
+        ls.spans = (Span*)0;
+    };
+
+    def ls_free(LineStore* ls) -> void
+    {
+        int i;
+        for (i = 0; i < ls.n; i++)
+        {
+            if (ls.lines[i].text !== (byte*)0) { ffree((void*)ls.lines[i].text); };
+        };
+        if (ls.lines !== (LineRec*)0) { ffree((void*)ls.lines); };
+        if (ls.spans !== (Span*)0) { ffree((void*)ls.spans); };
+        ls.n = 0;
+        ls.cap = 0;
+        ls.lines = (LineRec*)0;
+        ls.nspans = 0;
+        ls.scap = 0;
+        ls.spans = (Span*)0;
+    };
+
+    def ls_truncate(LineStore* ls, int keep) -> void
+    {
+        int j;
+        if (keep < 0) { keep = 0; };
+        if (keep >= ls.n) { return; };
+        for (j = keep; j < ls.n; j++)
+        {
+            if (ls.lines[j].text !== (byte*)0) { ffree((void*)ls.lines[j].text); };
+        };
+        ls.n = keep;
+    };
+
+    def ls_add_line(LineStore* ls, byte* src, int len, int lineno, i64 buf_off, int raw_len, i64 file_off, bool had_cr) -> int
+    {
+        int idx;
+        byte* copy;
+        int i;
+        if (ls.n >= ls.cap)
+        {
+            int newcap = ls.cap * 2;
+            LineRec* nl;
+            if (newcap < 32) { newcap = 32; };
+            nl = (LineRec*)fmalloc((size_t)newcap * sizeof(LineRec));
+            for (i = 0; i < ls.n; i++)
+            {
+                nl[i].text = ls.lines[i].text;
+                nl[i].len = ls.lines[i].len;
+                nl[i].lineno = ls.lines[i].lineno;
+                nl[i].offset = ls.lines[i].offset;
+                nl[i].raw_len = ls.lines[i].raw_len;
+                nl[i].file_offset = ls.lines[i].file_offset;
+                nl[i].had_cr = ls.lines[i].had_cr;
+                nl[i].covered = ls.lines[i].covered;
+                nl[i].matched = ls.lines[i].matched;
+                nl[i].start_matched = ls.lines[i].start_matched;
+                nl[i].start_matches = ls.lines[i].start_matches;
+                nl[i].raw_matches = ls.lines[i].raw_matches;
+                nl[i].span_off = ls.lines[i].span_off;
+                nl[i].span_cnt = ls.lines[i].span_cnt;
+            };
+            if (ls.lines !== (LineRec*)0) { ffree((void*)ls.lines); };
+            ls.lines = nl;
+            ls.cap = newcap;
+        };
+        copy = (byte*)fmalloc((size_t)(len + 1));
+        for (i = 0; i < len; i++) { copy[i] = src[i]; };
+        copy[len] = (byte)0;
+        idx = ls.n;
+        ls.lines[idx].text = copy;
+        ls.lines[idx].len = len;
+        ls.lines[idx].lineno = lineno;
+        ls.lines[idx].offset = buf_off;
+        ls.lines[idx].raw_len = raw_len;
+        ls.lines[idx].file_offset = file_off;
+        ls.lines[idx].had_cr = had_cr;
+        ls.lines[idx].covered = false;
+        ls.lines[idx].matched = false;
+        ls.lines[idx].start_matched = false;
+        ls.lines[idx].start_matches = 0;
+        ls.lines[idx].raw_matches = 0;
+        ls.lines[idx].span_off = ls.nspans;
+        ls.lines[idx].span_cnt = 0;
+        ls.n = ls.n + 1;
+        return idx;
+    };
+
+    def ls_add_span(LineStore* ls, int s, int e) -> void
+    {
+        Span* ns;
+        int i;
+        if (ls.nspans >= ls.scap)
+        {
+            int newcap = ls.scap * 2;
+            if (newcap < 64) { newcap = 64; };
+            ns = (Span*)fmalloc((size_t)newcap * sizeof(Span));
+            for (i = 0; i < ls.nspans; i++)
+            {
+                ns[i].start = ls.spans[i].start;
+                ns[i].end = ls.spans[i].end;
+            };
+            if (ls.spans !== (Span*)0) { ffree((void*)ls.spans); };
+            ls.spans = ns;
+            ls.scap = newcap;
+        };
+        ls.spans[ls.nspans].start = s;
+        ls.spans[ls.nspans].end = e;
+        ls.nspans = ls.nspans + 1;
+    };
+
+    def sl_init(SpanList* l) -> void
+    {
+        l.n = 0;
+        l.cap = 0;
+        l.items = (Span*)0;
+    };
+
+    def sl_free(SpanList* l) -> void
+    {
+        if (l.items !== (Span*)0) { ffree((void*)l.items); };
+        l.items = (Span*)0;
+        l.n = 0;
+        l.cap = 0;
+    };
+
+    def sl_push(SpanList* l, int s, int e) -> void
+    {
+        Span* ni;
+        int i;
+        if (l.n >= l.cap)
+        {
+            int newcap = l.cap * 2;
+            if (newcap < 64) { newcap = 64; };
+            ni = (Span*)fmalloc((size_t)newcap * sizeof(Span));
+            for (i = 0; i < l.n; i++)
+            {
+                ni[i].start = l.items[i].start;
+                ni[i].end = l.items[i].end;
+            };
+            if (l.items !== (Span*)0) { ffree((void*)l.items); };
+            l.items = ni;
+            l.cap = newcap;
+        };
+        l.items[l.n].start = s;
+        l.items[l.n].end = e;
+        l.n = l.n + 1;
+    };
+
+    // ------------------------------------------------------------------
+    // Matcher: compile and iterate
+    // ------------------------------------------------------------------
+
+    def mat_regex_opts(Options* o, ReOptions* r) -> void
+    {
+        re_options_init(r);
+        r.case_insensitive = o.case_mode == 2;
+        r.smart_case = o.case_mode == 3;
+        r.word = o.word_regexp;
+        r.line_regexp = o.line_regexp;
+        r.fixed_strings = o.fixed_strings;
+        r.multiline = true;
+        r.dotall = o.multiline_dotall;
+        r.unicode = o.unicode;
+        r.crlf = o.crlf;
+    };
+
+    def mat_pcre_opts(Options* o, PcreOptions* p) -> void
+    {
+        pcre_options_init(p);
+        p.case_insensitive = o.case_mode == 2;
+        p.smart_case = o.case_mode == 3;
+        p.word = o.word_regexp;
+        p.line_regexp = o.line_regexp;
+        p.fixed_strings = o.fixed_strings;
+        p.multiline = true;
+        p.dotall = o.multiline & o.multiline_dotall;
+        p.unicode = o.unicode;
+        p.crlf = o.crlf;
+    };
+
+    def mat_is_special(byte c) -> bool
+    {
+        if (c == (byte)'\\' | c == (byte)'.' | c == (byte)'+' | c == (byte)'*' | c == (byte)'?') { return true; };
+        if (c == (byte)'(' | c == (byte)')' | c == (byte)'|' | c == (byte)'[' | c == (byte)']') { return true; };
+        if (c == (byte)'{' | c == (byte)'}' | c == (byte)'^' | c == (byte)'$') { return true; };
+        return false;
+    };
+
+    def mat_compile(Matcher* m, Options* o, byte* err, int cap) -> bool
+    {
+        ReOptions ro;
+        PcreOptions po;
+        int i;
+        int j;
+        int n = o.n_patterns;
+        m.is_pcre = o.pcre2;
+        m.invert = o.invert_match;
+        m.multiline = o.multiline & !o.stop_on_nonmatch;
+        m.null_data = o.null_data;
+        m.crlf = o.crlf;
+        m.unicode = o.unicode;
+        m.only_matching = o.only_matching;
+        m.passthru = o.passthru;
+        m.stop_on_nonmatch = o.stop_on_nonmatch;
+        m.max_count = o.max_count;
+        if (o.pcre2)
+        {
+            mat_pcre_opts(o, @po);
+            return pcre_compile_many(@m.pcre, @o.patterns[0], n, @po, err, cap);
+        };
+        mat_regex_opts(o, @ro);
+        if (n == 1)
+        {
+            return re_compile(@m.re, o.patterns[0], s_len(o.patterns[0]), @ro, err, cap);
+        };
+        // Multiple patterns are ORed in one alternation, like grep-regex.
+        // Fixed strings are escaped first so the engine parses the joined
+        // alternation with fixed_strings disabled.
+        ByteBuf combined;
+        if (!bb_init(@combined, 64)) { return false; };
+        for (i = 0; i < n; i++)
+        {
+            byte* p = o.patterns[i];
+            if (i > 0) { bb_append_byte(@combined, (byte)'|'); };
+            bb_append(@combined, "(?:\0", 3);
+            if (o.fixed_strings)
+            {
+                for (j = 0; p[j] !== (byte)0; j++)
+                {
+                    if (mat_is_special(p[j])) { bb_append_byte(@combined, (byte)'\\'); };
+                    bb_append_byte(@combined, p[j]);
+                };
+            }
+            else
+            {
+                bb_append(@combined, p, s_len(p));
+            };
+            bb_append_byte(@combined, (byte)')');
+        };
+        ro.fixed_strings = false;
+        bool ok = re_compile(@m.re, combined.buf, combined.len, @ro, err, cap);
+        bb_free(@combined);
+        return ok;
+    };
+
+    def mat_find_at(Matcher* m, byte* hay, int len, int start, Span* out) -> bool
+    {
+        if (m.is_pcre)
+        {
+            PcreMatch pm;
+            if (!pcre_find_at(@m.pcre, hay, len, start, @pm)) { return false; };
+            out.start = pm.start;
+            out.end = pm.end;
+            return true;
+        };
+        ReMatch rm;
+        if (!re_find_at(@m.re, hay, len, start, @rm)) { return false; };
+        out.start = rm.start;
+        out.end = rm.end;
+        return true;
+    };
+
+    // Mirrors the grep-pcre2 Matches iterator (Rust regex find_iter behaves
+    // the same for the cases we need): empty matches advance one byte, an
+    // empty match immediately after a previous match is suppressed, and an
+    // empty match at the very end of the haystack is yielded.
+    def mat_next(Matcher* m, byte* hay, int len, int* pos, int* last_end, bool* done, Span* out) -> bool
+    {
+        Span sp;
+        int me;
+        while (true)
+        {
+            if (*done) { return false; };
+            if (*pos > len) { *done = true; return false; };
+            if (!mat_find_at(m, hay, len, *pos, @sp)) { *done = true; return false; };
+            if (sp.start == sp.end)
+            {
+                me = sp.end;
+                *pos = me + 1;
+                if (me == *last_end) { continue; };
+                *last_end = me;
+                out.start = sp.start;
+                out.end = sp.end;
+                return true;
+            };
+            *last_end = sp.end;
+            *pos = sp.end;
+            out.start = sp.start;
+            out.end = sp.end;
+            return true;
+        };
+        return false;
+    };
+
+    def mat_free(Matcher* m) -> void
+    {
+        if (m.is_pcre) { pcre_free(@m.pcre); }
+        else { re_free(@m.re); };
+    };
+
+    // ------------------------------------------------------------------
+    // Reading input and building line records
+    // ------------------------------------------------------------------
+
+    def read_fd_all(int fd, ByteBuf* out) -> bool
+    {
+        byte[SM_CHUNK] chunk;
+        long n;
+        while (true)
+        {
+            n = read(fd, (void*)@chunk[0], (size_t)SM_CHUNK);
+            if (n < (long)0) { return false; };
+            if (n == (long)0) { return true; };
+            if (!bb_append(out, @chunk[0], (int)n)) { return false; };
+        };
+        return true;
+    };
+
+    def read_file_all(byte* path, ByteBuf* out) -> bool
+    {
+        int fd = open(path, 0, 0);
+        if (fd < 0) { return false; };
+        bool ok = read_fd_all(fd, out);
+        close(fd);
+        return ok;
+    };
+
+    def has_nul_byte(byte* src, int len, i64* off_out) -> bool
+    {
+        int i;
+        for (i = 0; i < len; i++)
+        {
+            if (src[i] == (byte)0)
+            {
+                *off_out = (i64)i;
+                return true;
+            };
+        };
+        return false;
+    };
+
+    def build_lines_from_reader(LineStore* ls, byte* src, int len, Options* o) -> void
+    {
+        LineReader r;
+        int lineno = 1;
+        int st;
+        if (!lr_init_mem(@r, src, (i64)len, o.null_data, o.crlf, BIN_TEXT)) { return; };
+        while (true)
+        {
+            st = lr_next(@r);
+            if (st !== 1) { break; };
+            ls_add_line(ls, r.line.buf, r.line.len, lineno, r.offset, (int)r.raw_len, r.offset, r.had_cr);
+            lineno++;
+        };
+        lr_close(@r);
+    };
+
+    def build_lines_manual(LineStore* ls, byte* src, int len, Options* o) -> void
+    {
+        int start = 0;
+        int lineno = 1;
+        byte delim;
+        if (len <= 0) { return; };
+        if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
+        while (start < len)
+        {
+            int end = start;
+            int raw_len;
+            int content_len;
+            bool had_cr = false;
+            while (end < len & src[end] !== delim) { end++; };
+            if (end < len) { raw_len = end - start + 1; }
+            else { raw_len = end - start; };
+            content_len = end - start;
+            if (o.crlf & !o.null_data & content_len > 0 & src[start + content_len - 1] == (byte)'\r')
+            {
+                content_len = content_len - 1;
+                had_cr = true;
+            };
+            ls_add_line(ls, src + start, content_len, lineno, (i64)start, raw_len, (i64)start, had_cr);
+            start = start + raw_len;
+            lineno++;
+        };
+    };
+
+    def scan_line(Matcher* m, LineStore* ls, int idx) -> void
+    {
+        int pos = 0;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        int raw = 0;
+        bool covered = false;
+        int soff;
+        int scnt = 0;
+        byte* text = ls.lines[idx].text;
+        int len = ls.lines[idx].len;
+        soff = ls.nspans;
+        while (mat_next(m, text, len, @pos, @last_end, @done, @sp))
+        {
+            raw++;
+            covered = true;
+            ls_add_span(ls, sp.start, sp.end);
+            scnt++;
+        };
+        ls.lines[idx].covered = covered;
+        ls.lines[idx].raw_matches = raw;
+        ls.lines[idx].span_off = soff;
+        ls.lines[idx].span_cnt = scnt;
+        if (m.invert)
+        {
+            ls.lines[idx].matched = !covered;
+            if (!covered)
+            {
+                ls.lines[idx].span_off = ls.nspans;
+                ls.lines[idx].span_cnt = 0;
+                ls_add_span(ls, 0, len);
+                ls.lines[idx].span_cnt = 1;
+                ls.lines[idx].raw_matches = 1;
+            }
+            else
+            {
+                ls.lines[idx].raw_matches = 0;
+            };
+        }
+        else
+        {
+            ls.lines[idx].matched = covered;
+        };
+        ls.lines[idx].start_matched = ls.lines[idx].matched;
+    };
+
+    // Scans the whole buffer for matches, marks line coverage and records
+    // per-line span segments. Returns the total match count (including empty
+    // matches except a trailing empty match at EOF, matching rg's multiline
+    // --count-matches) and sets *multi_span when any match crossed a newline.
+    def scan_multiline(Matcher* m, LineStore* ls, byte* src, int len, bool* multi_span) -> int
+    {
+        int pos = 0;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        SpanList glob;
+        int matches = 0;
+        int i;
+        int gi;
+        *multi_span = false;
+        sl_init(@glob);
+        while (mat_next(m, src, len, @pos, @last_end, @done, @sp))
+        {
+            // Empty match at the end of the buffer is not counted by rg's
+            // multiline count-matches (verified: 20 bytes -> 20 empty matches).
+            if (sp.start == sp.end & sp.start == len) { continue; };
+            matches++;
+            sl_push(@glob, sp.start, sp.end);
+            if (sp.start !== sp.end)
+            {
+                int start_line = -1;
+                int end_line = -1;
+                for (i = 0; i < ls.n; i++)
+                {
+                    i64 lo = ls.lines[i].offset;
+                    i64 hi = lo + (i64)ls.lines[i].raw_len;
+                    if (start_line < 0 & (i64)sp.start >= lo & (i64)sp.start < hi) { start_line = i; };
+                    if (end_line < 0 & (i64)(sp.end - 1) >= lo & (i64)(sp.end - 1) < hi) { end_line = i; };
+                };
+                if (start_line >= 0 & end_line >= 0 & start_line !== end_line) { *multi_span = true; };
+            };
+        };
+        // Per-line span segments are appended line by line so each line's
+        // spans stay contiguous in ls.spans.
+        for (i = 0; i < ls.n; i++)
+        {
+            i64 lo = ls.lines[i].offset;
+            i64 hi = lo + (i64)ls.lines[i].raw_len;
+            bool cov = false;
+            bool sm = false;
+            int smc = 0;
+            int off = ls.nspans;
+            int cnt = 0;
+            for (gi = 0; gi < glob.n; gi++)
+            {
+                int gs = glob.items[gi].start;
+                int ge = glob.items[gi].end;
+                if (gs == ge)
+                {
+                    if ((i64)gs >= lo & (i64)gs < hi)
+                    {
+                        int loc = gs - (int)lo;
+                        if (loc > ls.lines[i].len) { loc = ls.lines[i].len; };
+                        cov = true;
+                        sm = true;
+                        smc++;
+                        ls_add_span(ls, loc, loc);
+                        cnt++;
+                    };
+                    continue;
+                };
+                if (lo < (i64)ge & hi > (i64)gs)
+                {
+                    int ls0 = gs - (int)lo;
+                    int le0 = ge - (int)lo;
+                    cov = true;
+                    if ((i64)gs >= lo & (i64)gs < hi) { sm = true; smc++; };
+                    if (ls0 < 0) { ls0 = 0; };
+                    if (le0 > ls.lines[i].len) { le0 = ls.lines[i].len; };
+                    if (ls0 > ls.lines[i].len) { ls0 = ls.lines[i].len; };
+                    if (le0 < ls0) { le0 = ls0; };
+                    ls_add_span(ls, ls0, le0);
+                    cnt++;
+                };
+            };
+            ls.lines[i].covered = cov;
+            ls.lines[i].start_matched = sm;
+            ls.lines[i].start_matches = smc;
+            ls.lines[i].span_off = off;
+            ls.lines[i].span_cnt = cnt;
+        };
+        sl_free(@glob);
+        if (m.invert)
+        {
+            for (i = 0; i < ls.n; i++)
+            {
+                ls.lines[i].matched = !ls.lines[i].covered;
+                ls.lines[i].start_matched = ls.lines[i].matched;
+                if (ls.lines[i].matched)
+                {
+                    ls.lines[i].span_off = ls.nspans;
+                    ls.lines[i].span_cnt = 0;
+                    ls_add_span(ls, 0, ls.lines[i].len);
+                    ls.lines[i].span_cnt = 1;
+                }
+                else
+                {
+                    ls.lines[i].span_cnt = 0;
+                };
+            };
+        }
+        else
+        {
+            for (i = 0; i < ls.n; i++)
+            {
+                ls.lines[i].matched = ls.lines[i].covered;
+            };
+        };
+        return matches;
+    };
+
+    // ------------------------------------------------------------------
+    // Output helpers (default plain formatter; step 10 extends this)
+    // ------------------------------------------------------------------
+
+    def out_term(Options* o, bool had_cr) -> void
+    {
+        if (o.null_data)
+        {
+            write(1, "\0", (size_t)1);
+            return;
+        };
+        if (o.crlf & had_cr)
+        {
+            write(1, "\r\n", (size_t)2);
+            return;
+        };
+        write(1, "\n", (size_t)1);
+    };
+
+    def out_simple_term(Options* o) -> void
+    {
+        if (o.null_data) { write(1, "\0", (size_t)1); }
+        else { write(1, "\n", (size_t)1); };
+    };
+
+    def out_sep(Options* o, bool is_match) -> void
+    {
+        byte* s;
+        if (is_match) { s = o.field_match_separator; }
+        else { s = o.field_context_separator; };
+        if (s == (byte*)0) { s = ":\0"; };
+        s_puts(s);
+    };
+
+    def out_prefix(Options* o, bool show_filename, byte* path, int lineno, bool is_match, bool use_lineno) -> void
+    {
+        bool wrote = false;
+        if (show_filename)
+        {
+            s_puts(path);
+            wrote = true;
+        };
+        if (use_lineno)
+        {
+            if (wrote) { out_sep(o, is_match); };
+            s_int((i64)lineno);
+            wrote = true;
+        };
+        if (wrote) { out_sep(o, is_match); };
+    };
+
+    def out_full_line(Options* o, bool show_filename, byte* path, LineRec* ln, bool is_match, bool use_lineno) -> void
+    {
+        int pos;
+        int chars;
+        byte b;
+        if (o.max_columns > 0 & ln.len >= o.max_columns)
+        {
+            if (!o.max_columns_preview)
+            {
+                out_prefix(o, show_filename, path, ln.lineno, is_match, use_lineno);
+                if (is_match) { s_puts("[Omitted long matching line]"); }
+                else { s_puts("[Omitted long context line]"); };
+                out_term(o, ln.had_cr);
+                return;
+            };
+            out_prefix(o, show_filename, path, ln.lineno, is_match, use_lineno);
+            // Preview truncates to max_columns Unicode characters (rg's
+            // max-columns check is bytes, its preview is chars).
+            chars = 0;
+            pos = 0;
+            while (pos < ln.len)
+            {
+                b = ln.text[pos];
+                if ((b `& (byte)0xC0) !== (byte)0x80)
+                {
+                    chars++;
+                    if (chars > o.max_columns) { break; };
+                };
+                write(1, (void*)(ln.text + pos), (size_t)1);
+                pos++;
+            };
+            s_puts(" [... omitted end of long line]");
+            out_term(o, ln.had_cr);
+            return;
+        };
+        out_prefix(o, show_filename, path, ln.lineno, is_match, use_lineno);
+        s_write_bytes(ln.text, ln.len);
+        out_term(o, ln.had_cr);
+    };
+
+    // Writes at most maxchars Unicode characters (UTF-8 codepoints) from src.
+    def out_write_chars(byte* src, int len, int maxchars) -> void
+    {
+        int pos = 0;
+        int chars = 0;
+        byte b;
+        while (pos < len)
+        {
+            b = src[pos];
+            if ((b `& (byte)0xC0) !== (byte)0x80)
+            {
+                chars++;
+                if (chars > maxchars) { break; };
+            };
+            write(1, (void*)(src + pos), (size_t)1);
+            pos++;
+        };
+    };
+
+    def out_match_spans(Options* o, bool show_filename, byte* path, LineStore* ls, LineRec* ln, bool use_lineno) -> bool
+    {
+        int i;
+        bool emitted = false;
+        for (i = 0; i < ln.span_cnt; i++)
+        {
+            int si = ln.span_off + i;
+            int s0;
+            int e0;
+            int slen;
+            if (si >= ls.nspans) { continue; };
+            s0 = ls.spans[si].start;
+            e0 = ls.spans[si].end;
+            if (s0 < 0) { s0 = 0; };
+            if (e0 > ln.len) { e0 = ln.len; };
+            if (s0 > e0) { continue; };
+            slen = e0 - s0;
+            if (o.max_columns > 0)
+            {
+                bool omit = false;
+                if (o.invert_match) { omit = slen >= o.max_columns; }
+                else { omit = slen > o.max_columns; };
+                if (omit)
+                {
+                    out_prefix(o, show_filename, path, ln.lineno, true, use_lineno);
+                    if (!o.max_columns_preview)
+                    {
+                        s_puts("[Omitted long matching line]");
+                    }
+                    elif (o.invert_match)
+                    {
+                        out_write_chars(ln.text + s0, slen, o.max_columns);
+                        s_puts(" [... omitted end of long line]");
+                    }
+                    else
+                    {
+                        out_write_chars(ln.text + s0, slen, o.max_columns);
+                        s_puts(" [... 0 more matches]");
+                    };
+                    out_term(o, ln.had_cr);
+                    emitted = true;
+                    continue;
+                };
+            };
+            out_prefix(o, show_filename, path, ln.lineno, true, use_lineno);
+            s_write_bytes(ln.text + s0, slen);
+            out_term(o, ln.had_cr);
+            emitted = true;
+        };
+        return emitted;
+    };
+
+    def line_will_emit(Options* o, LineStore* ls, LineRec* ln, bool is_match) -> bool
+    {
+        if (o.only_matching & is_match)
+        {
+            return ln.span_cnt > 0;
+        };
+        return true;
+    };
+
+    def emit_line(Options* o, bool show_filename, byte* path, LineStore* ls, LineRec* ln, bool is_match, bool use_lineno) -> bool
+    {
+        if (o.only_matching & is_match)
+        {
+            return out_match_spans(o, show_filename, path, ls, ln, use_lineno);
+        };
+        out_full_line(o, show_filename, path, ln, is_match, use_lineno);
+        return true;
+    };
+
+    def emit_separator(SearchState* st) -> void
+    {
+        Options* o = st.o;
+        if (o.context_separator == (byte*)0) { return; };
+        s_puts(o.context_separator);
+        out_simple_term(o);
+    };
+
+    struct Group
+    {
+        int start;
+        int end;
+    };
+
+    def emit_store_output(SearchState* st, byte* path, LineStore* ls) -> void
+    {
+        Options* o = st.o;
+        bool use_lineno = o.line_number;
+        bool show = st.show_filename;
+        int i;
+        if (ls.n == 0) { return; };
+        if (o.passthru)
+        {
+            // Passthru prints every line; no context separators. Matched lines
+            // use the match separator (and -o excerpts), the rest the context
+            // separator.
+            for (i = 0; i < ls.n; i++)
+            {
+                bool ism = ls.lines[i].matched;
+                if (line_will_emit(o, ls, @ls.lines[i], ism))
+                {
+                    emit_line(o, show, path, ls, @ls.lines[i], ism, use_lineno);
+                    st.any_group_printed = true;
+                };
+            };
+            return;
+        };
+        if (st.before > 0 | st.after > 0)
+        {
+            Group* groups;
+            int ng = 0;
+            int gcap = 16;
+            int cur;
+            groups = (Group*)fmalloc((size_t)gcap * sizeof(Group));
+            for (i = 0; i < ls.n; i++)
+            {
+                if (!ls.lines[i].matched) { continue; };
+                int gs = i - st.before;
+                int ge = i + st.after;
+                if (gs < 0) { gs = 0; };
+                if (ge >= ls.n) { ge = ls.n - 1; };
+                if (ng == 0)
+                {
+                    groups[0].start = gs;
+                    groups[0].end = ge;
+                    ng = 1;
+                }
+                elif (gs <= groups[ng - 1].end + 1)
+                {
+                    if (ge > groups[ng - 1].end) { groups[ng - 1].end = ge; };
+                }
+                else
+                {
+                    if (ng >= gcap)
+                    {
+                        int newcap = gcap * 2;
+                        Group* ngr = (Group*)fmalloc((size_t)newcap * sizeof(Group));
+                        int k;
+                        for (k = 0; k < ng; k++)
+                        {
+                            ngr[k].start = groups[k].start;
+                            ngr[k].end = groups[k].end;
+                        };
+                        ffree((void*)groups);
+                        groups = ngr;
+                        gcap = newcap;
+                    };
+                    groups[ng].start = gs;
+                    groups[ng].end = ge;
+                    ng++;
+                };
+            };
+            for (cur = 0; cur < ng; cur++)
+            {
+                bool any = false;
+                int j;
+                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                {
+                    bool ism = ls.lines[j].matched;
+                    if (line_will_emit(o, ls, @ls.lines[j], ism)) { any = true; break; };
+                };
+                if (!any) { continue; };
+                if (st.any_group_printed & st.separators_active) { emit_separator(st); };
+                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                {
+                    bool ism = ls.lines[j].matched;
+                    if (line_will_emit(o, ls, @ls.lines[j], ism))
+                    {
+                        emit_line(o, show, path, ls, @ls.lines[j], ism, use_lineno);
+                    };
+                };
+                st.any_group_printed = true;
+            };
+            if (groups !== (Group*)0) { ffree((void*)groups); };
+            return;
+        };
+        // Plain matching-line output (no context/passthru).
+        for (i = 0; i < ls.n; i++)
+        {
+            if (!ls.lines[i].matched) { continue; };
+            if (line_will_emit(o, ls, @ls.lines[i], true))
+            {
+                emit_line(o, show, path, ls, @ls.lines[i], true, use_lineno);
+                st.any_group_printed = true;
+            };
+        };
+    };
+
+    def emit_count(SearchState* st, byte* path, int count) -> void
+    {
+        Options* o = st.o;
+        if (st.show_filename)
+        {
+            s_puts(path);
+            out_sep(o, true);
+        };
+        s_int((i64)count);
+        out_simple_term(o);
+    };
+
+    def emit_path_line(SearchState* st, byte* path) -> void
+    {
+        s_puts(path);
+        if (st.o.null | st.o.null_data) { write(1, "\0", (size_t)1); }
+        else { write(1, "\n", (size_t)1); };
+    };
+
+    def emit_binary_message(SearchState* st, byte* path, i64 offset) -> void
+    {
+        byte[256] msg;
+        if (st.show_filename)
+        {
+            s_puts(path);
+            s_puts(": ");
+        };
+        rgbuf::bin_message(offset, @msg[0], 256);
+        s_puts(@msg[0]);
+        write(1, "\n", (size_t)1);
+    };
+
+    // ------------------------------------------------------------------
+    // Per-file search
+    // ------------------------------------------------------------------
+
+    def file_max_zero(SearchState* st, byte* path, bool discovered_binary_skip) -> void
+    {
+        Options* o = st.o;
+        if (discovered_binary_skip)
+        {
+            if (st.mode == MODE_FILES_WITHOUT) { st.found = true; };
+            return;
+        };
+        if (st.mode == MODE_COUNT | st.mode == MODE_COUNT_MATCHES)
+        {
+            if (!st.quiet & o.include_zero) { emit_count(st, path, 0); };
+        }
+        elif (st.mode == MODE_FILES_WITHOUT)
+        {
+            if (!st.quiet) { emit_path_line(st, path); };
+            st.found = true;
+        };
+    };
+
+    // Applies -m/--max-count in multiline mode. rg's multiline searcher stops
+    // per matching line for single-line matches, but when a match crosses a
+    // newline it keeps each contiguous run of matched lines up to the count
+    // (verified against rg 14.1.0: tB/tC/adj probes).
+    def classify_multiline_max(SearchState* st, LineStore* ls, bool multi_span) -> void
+    {
+        int i;
+        int seen = 0;
+        int runs = 0;
+        bool in_run = false;
+        int cutoff = -1;
+        if (st.m.max_count < 0) { return; };
+        if (!multi_span)
+        {
+            for (i = 0; i < ls.n; i++)
+            {
+                if (ls.lines[i].matched)
+                {
+                    seen++;
+                    if (seen > st.m.max_count)
+                    {
+                        ls.lines[i].matched = false;
+                        ls.lines[i].start_matched = false;
+                    };
+                };
+            };
+            return;
+        };
+        for (i = 0; i < ls.n; i++)
+        {
+            if (ls.lines[i].matched)
+            {
+                if (!in_run)
+                {
+                    runs++;
+                    in_run = true;
+                    if (runs > st.m.max_count & cutoff < 0) { cutoff = i; };
+                };
+            }
+            else
+            {
+                in_run = false;
+            };
+        };
+        if (cutoff >= 0)
+        {
+            for (i = cutoff; i < ls.n; i++)
+            {
+                ls.lines[i].matched = false;
+                ls.lines[i].start_matched = false;
+            };
+        };
+    };
+
+    def count_multiline_matches(LineStore* ls) -> int
+    {
+        int i;
+        int n = 0;
+        for (i = 0; i < ls.n; i++)
+        {
+            if (ls.lines[i].matched) { n = n + ls.lines[i].start_matches; };
+        };
+        return n;
+    };
+
+    def process_file(SearchState* st, byte* path, bool explicit_root, bool is_stdin) -> void
+    {
+        Options* o = st.o;
+        ByteBuf buf;
+        i64 bin_off;
+        bool binary;
+        bool text_mode;
+        bool skip_discovered_binary;
+        LineStore ls;
+        bool multi_span = false;
+        int total_matches = 0;
+        int count_lines = 0;
+        int count_matches = 0;
+        bool file_match = false;
+        int i;
+        int matched_seen = 0;
+        bool reached_max = false;
+        int forced_left = 0;
+        bool stop_read = false;
+        int keep_n = 0;
+
+        if (!bb_init(@buf, 4096)) { st.errors = true; return; };
+        if (is_stdin)
+        {
+            if (!read_fd_all(0, @buf))
+            {
+                if (o.messages) { s_print_err(path); };
+                st.errors = true;
+                bb_free(@buf);
+                return;
+            };
+        }
+        else
+        {
+            if (!read_file_all(path, @buf))
+            {
+                if (o.messages) { s_print_err(path); };
+                st.errors = true;
+                bb_free(@buf);
+                return;
+            };
+        };
+
+        text_mode = o.text | o.null_data;
+        binary = false;
+        bin_off = (i64)0;
+        if (!text_mode) { binary = has_nul_byte(buf.buf, buf.len, @bin_off); };
+        if (o.max_count == 0)
+        {
+            // -m 0 suppresses every search result (rg exits 1 with no output
+            // in all modes, including --include-zero and --files-without-match).
+            bb_free(@buf);
+            return;
+        };
+        skip_discovered_binary = binary & !explicit_root & !o.binary & !text_mode;
+        if (skip_discovered_binary)
+        {
+            file_max_zero(st, path, true);
+            bb_free(@buf);
+            return;
+        };
+
+        ls_init(@ls);
+        if (st.m.multiline)
+        {
+            build_lines_manual(@ls, buf.buf, buf.len, o);
+            total_matches = scan_multiline(@st.m, @ls, buf.buf, buf.len, @multi_span);
+            classify_multiline_max(st, @ls, multi_span);
+            count_matches = count_multiline_matches(@ls);
+            for (i = 0; i < ls.n; i++)
+            {
+                if (ls.lines[i].matched)
+                {
+                    file_match = true;
+                    if (ls.lines[i].start_matched) { count_lines++; };
+                };
+            };
+            if (st.m.invert & (st.mode == MODE_COUNT | st.mode == MODE_COUNT_MATCHES |
+                               st.mode == MODE_FILES_WITH | st.mode == MODE_FILES_WITHOUT))
+            {
+                // ripgrep 14.1.0 reports no matches for --multiline with
+                // --invert-match in count/files modes; mirror that.
+                file_match = false;
+                count_lines = 0;
+                count_matches = 0;
+            };
+        }
+        else
+        {
+            build_lines_from_reader(@ls, buf.buf, buf.len, o);
+            keep_n = ls.n;
+            for (i = 0; i < ls.n; i++)
+            {
+                if (stop_read) { break; };
+                if (forced_left > 0)
+                {
+                    // After max-count, one more after-context window is still
+                    // scanned/classified, then scanning stops.
+                    scan_line(@st.m, @ls, i);
+                    keep_n = i + 1;
+                    forced_left--;
+                    if (forced_left == 0) { stop_read = true; };
+                    continue;
+                };
+                scan_line(@st.m, @ls, i);
+                if (st.m.stop_on_nonmatch & !ls.lines[i].covered & matched_seen > 0)
+                {
+                    // Stop scanning this file at the first line the pattern
+                    // does not match (that line is not part of the result).
+                    keep_n = i;
+                    stop_read = true;
+                    break;
+                };
+                keep_n = i + 1;
+                if (ls.lines[i].matched)
+                {
+                    matched_seen++;
+                    if (st.m.max_count >= 0 & matched_seen >= st.m.max_count)
+                    {
+                        reached_max = true;
+                        if (!st.m.passthru & st.mode == MODE_NORMAL & st.after > 0)
+                        {
+                            forced_left = st.after;
+                        }
+                        else
+                        {
+                            stop_read = true;
+                            break;
+                        };
+                    };
+                };
+                if (st.quiet & ls.lines[i].matched) { stop_read = true; break; };
+            };
+            ls_truncate(@ls, keep_n);
+            for (i = 0; i < ls.n; i++)
+            {
+                if (ls.lines[i].matched)
+                {
+                    file_match = true;
+                    count_lines++;
+                    count_matches = count_matches + ls.lines[i].raw_matches;
+                };
+            };
+        };
+
+        // Binary files in the default print modes report a single message
+        // instead of their matching lines.
+        if (binary & !text_mode & st.mode == MODE_NORMAL)
+        {
+            if (file_match)
+            {
+                if (!st.quiet) { emit_binary_message(st, path, bin_off); };
+                st.found = true;
+            };
+            ls_free(@ls);
+            bb_free(@buf);
+            return;
+        };
+
+        if (st.mode == MODE_COUNT)
+        {
+            if (count_lines > 0) { st.found = true; };
+            if (!st.quiet & (count_lines > 0 | o.include_zero)) { emit_count(st, path, count_lines); };
+        }
+        elif (st.mode == MODE_COUNT_MATCHES)
+        {
+            if (count_matches > 0) { st.found = true; };
+            if (!st.quiet & (count_matches > 0 | o.include_zero)) { emit_count(st, path, count_matches); };
+        }
+        elif (st.mode == MODE_FILES_WITH)
+        {
+            if (file_match)
+            {
+                st.found = true;
+                if (!st.quiet) { emit_path_line(st, path); };
+            };
+        }
+        elif (st.mode == MODE_FILES_WITHOUT)
+        {
+            if (!file_match)
+            {
+                st.found = true;
+                if (!st.quiet) { emit_path_line(st, path); };
+            };
+        }
+        else
+        {
+            if (file_match) { st.found = true; };
+            if (!st.quiet) { emit_store_output(st, path, @ls); };
+        };
+
+        ls_free(@ls);
+        bb_free(@buf);
+    };
+
+    // ------------------------------------------------------------------
+    // Entry point
+    // ------------------------------------------------------------------
+
+    def init_state(SearchState* st, Options* o, Matcher* m) -> void
+    {
+        st.o = o;
+        st.m = *m;
+        st.errors = false;
+        st.found = false;
+        st.quiet = o.quiet;
+        st.mode = o.search_mode;
+        st.any_group_printed = false;
+        if (o.before_context_set) { st.before = o.before_context; }
+        else { st.before = o.context; };
+        if (o.after_context_set) { st.after = o.after_context; }
+        else { st.after = o.context; };
+        if (st.before < 0) { st.before = 0; };
+        if (st.after < 0) { st.after = 0; };
+        st.separators_active = (st.before > 0 | st.after > 0) & !o.passthru;
+    };
+
+    def run_search(Options* o) -> int
+    {
+        Matcher m;
+        SearchState st;
+        PathEntry* entries;
+        PathList pl;
+        int n_entries = 0;
+        byte[512] err;
+        bool walk_errors = false;
+        int i;
+        bool auto_show;
+        bool ok_compile;
+        int wrc;
+
+        ok_compile = mat_compile(@m, o, @err[0], 512);
+        if (!ok_compile)
+        {
+            rgcli::print_error(@err[0]);
+            return 2;
+        };
+
+        pathlist_init(@pl);
+        if (o.paths_defaulted & isatty(0) == 0)
+        {
+            // No path given and stdin is not a terminal: search stdin.
+            pl.items[0].path = (byte*)fmalloc((size_t)8);
+            pl.items[0].path[0] = (byte)'<'; pl.items[0].path[1] = (byte)'s';
+            pl.items[0].path[2] = (byte)'t'; pl.items[0].path[3] = (byte)'d';
+            pl.items[0].path[4] = (byte)'i'; pl.items[0].path[5] = (byte)'n';
+            pl.items[0].path[6] = (byte)'>'; pl.items[0].path[7] = (byte)0;
+            pl.items[0].explicit_root = true;
+            pl.items[0].is_stdin = true;
+            pl.n = 1;
+        }
+        else
+        {
+            wrc = rgwalk::walk_collect(o, @pl, @err[0], 512);
+            if (wrc == 2)
+            {
+                // Sort/type validation failure must not search anything; path
+                // errors are reported but remaining files are still searched.
+                if (pl.n == 0)
+                {
+                    pathlist_free(@pl);
+                    mat_free(@m);
+                    return 2;
+                };
+                walk_errors = true;
+            };
+        };
+
+        entries = pl.items;
+        n_entries = pl.n;
+
+        auto_show = false;
+        if (o.n_paths > 1) { auto_show = true; };
+        if (n_entries > 1) { auto_show = true; }
+        elif (n_entries == 1 & !entries[0].explicit_root) { auto_show = true; };
+
+        init_state(@st, o, @m);
+        st.errors = walk_errors;
+        if (o.filename_mode == 1) { st.show_filename = true; }
+        elif (o.filename_mode == 2) { st.show_filename = false; }
+        else { st.show_filename = auto_show; };
+        // -l and --files-without-match always name the file.
+        if (st.mode == MODE_FILES_WITH | st.mode == MODE_FILES_WITHOUT)
+        {
+            if (o.filename_mode !== 2) { st.show_filename = true; };
+        };
+        if (st.mode == MODE_COUNT | st.mode == MODE_COUNT_MATCHES)
+        {
+            // count uses the normal auto/forced filename rule
+        };
+
+        for (i = 0; i < n_entries; i++)
+        {
+            if (st.quiet & st.found) { break; };
+            process_file(@st, entries[i].path, entries[i].explicit_root, entries[i].is_stdin);
+        };
+
+        pathlist_free(@pl);
+        mat_free(@m);
+
+        if (st.quiet & st.found) { return 0; };
+        if (st.errors) { return 2; };
+        if (st.found) { return 0; };
+        return 1;
+    };
+};
+
+#endif;

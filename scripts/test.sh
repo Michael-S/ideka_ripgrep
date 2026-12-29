@@ -27,5 +27,6 @@ bash "$ROOT/tests/integration/test_ignore.sh"
 bash "$ROOT/tests/integration/test_buffers.sh"
 bash "$ROOT/tests/integration/test_regex.sh"
 bash "$ROOT/tests/integration/test_pcre.sh"
+bash "$ROOT/tests/integration/test_search.sh"
 
 echo "All tests passed."

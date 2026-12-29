@@ -85,8 +85,7 @@ some feature handlers are stubbed. Parsing must be compatible in these areas:
   stored in `Options`; actual behavior lands in owning steps (search in 09,
   files/type-list in 04, PCRE2 version output in 08, `--generate` output in
   16). `--type-list` and `--files` were wired in step 04 (see
-  `doc/04-filesystem-traversal.md`); `--pcre2-version` still prints a
-  placeholder and invoking a normal search exits 2 with "search pipeline is not
-  implemented yet (step 09)". Step 04 also extended `Options` with ordered glob
+  `doc/04-filesystem-traversal.md`); `--pcre2-version` is wired in step 08, and
+  normal searches now run the step 09 search pipeline. Step 04 also extended `Options` with ordered glob
   and type-operation lists, `paths_defaulted`, and last-wins `--sort`/`--sortr`/
   `--sort-files` state; see step 04's Implementation notes.

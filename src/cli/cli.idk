@@ -66,6 +66,10 @@ namespace rgcli
         int before_context;
         int case_mode;
         int context;
+        int search_mode;
+        int filename_mode;
+        bool before_context_set;
+        bool after_context_set;
         int max_columns;
         int max_count;
         int max_depth;
@@ -453,6 +457,10 @@ namespace rgcli
         o.before_context = 0;
         o.case_mode = 0;
         o.context = 0;
+        o.search_mode = 0;
+        o.filename_mode = 0;
+        o.before_context_set = false;
+        o.after_context_set = false;
         o.max_columns = -1;
         o.max_count = -1;
         o.max_depth = -1;
@@ -834,13 +842,13 @@ namespace rgcli
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
             if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
-            o.after_context = iv; return true;
+            o.after_context = iv; o.after_context_set = true; o.passthru = false; return true;
         };
         if (c_eq(name, "before-context\0"))
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
             if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
-            o.before_context = iv; return true;
+            o.before_context = iv; o.before_context_set = true; o.passthru = false; return true;
         };
         if (c_eq(name, "block-buffered\0"))
         {
@@ -872,7 +880,7 @@ namespace rgcli
         {
             if (!need_val(val, has_val, toks, n, ip, @v, err, errcap)) { return false; };
             if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
-            o.context = iv; return true;
+            o.context = iv; o.passthru = false; return true;
         };
         if (c_eq(name, "context-separator\0"))
         {
@@ -998,7 +1006,7 @@ namespace rgcli
         if (c_eq(name, "with-filename\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.with_filename = true; return true;
+            o.with_filename = true; o.filename_mode = 1; return true;
         };
         if (c_eq(name, "sort-files\0"))
         {
@@ -1008,22 +1016,22 @@ namespace rgcli
         if (c_eq(name, "count\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.count = true; return true;
+            o.count = true; o.search_mode = 1; return true;
         };
         if (c_eq(name, "count-matches\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.count_matches = true; return true;
+            o.count_matches = true; o.search_mode = 2; return true;
         };
         if (c_eq(name, "files-with-matches\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.files_with_matches = true; return true;
+            o.files_with_matches = true; o.search_mode = 3; return true;
         };
         if (c_eq(name, "files-without-match\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.files_without_match = true; return true;
+            o.files_without_match = true; o.search_mode = 4; return true;
         };
         if (c_eq(name, "json\0"))
         {
@@ -1098,7 +1106,7 @@ namespace rgcli
         if (c_eq(name, "no-filename\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.with_filename = false; return true;
+            o.with_filename = false; o.filename_mode = 2; return true;
         };
         if (c_eq(name, "no-line-number\0"))
         {
@@ -1108,7 +1116,7 @@ namespace rgcli
         if (c_eq(name, "no-context-separator\0"))
         {
             if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-            o.context_separator = c_dupe("--\0"); return true;
+            o.context_separator = (byte*)0; return true;
         };
         if (c_eq(name, "maxdepth\0"))
         {
@@ -1374,7 +1382,7 @@ namespace rgcli
             if (c_eq(pos, "with-filename\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-                o.with_filename = false; return true;
+                o.with_filename = false; o.filename_mode = 2; return true;
             };
             if (c_eq(pos, "sort-files\0"))
             {
@@ -1384,22 +1392,22 @@ namespace rgcli
             if (c_eq(pos, "count\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-                o.count = false; return true;
+                o.count = false; if (o.search_mode == 1) { o.search_mode = 0; }; return true;
             };
             if (c_eq(pos, "count-matches\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-                o.count_matches = false; return true;
+                o.count_matches = false; if (o.search_mode == 2) { o.search_mode = 0; }; return true;
             };
             if (c_eq(pos, "files-with-matches\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-                o.files_with_matches = false; return true;
+                o.files_with_matches = false; if (o.search_mode == 3) { o.search_mode = 0; }; return true;
             };
             if (c_eq(pos, "files-without-match\0"))
             {
                 if (has_val) { set_err(err, errcap, "flag does not take a value"); return false; };
-                o.files_without_match = false; return true;
+                o.files_without_match = false; if (o.search_mode == 4) { o.search_mode = 0; }; return true;
             };
             if (c_eq(pos, "json\0"))
             {
@@ -1640,7 +1648,7 @@ namespace rgcli
                     v = toks[*ip];
                 };
                 if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
-                o.after_context = iv; return true;
+                o.after_context = iv; o.after_context_set = true; o.passthru = false; return true;
             };
             if (c == (byte)'B')
             {
@@ -1652,7 +1660,7 @@ namespace rgcli
                     v = toks[*ip];
                 };
                 if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
-                o.before_context = iv; return true;
+                o.before_context = iv; o.before_context_set = true; o.passthru = false; return true;
             };
             if (c == (byte)'b')
             {
@@ -1668,7 +1676,7 @@ namespace rgcli
                     v = toks[*ip];
                 };
                 if (!parse_int(v, @iv)) { set_err(err, errcap, "invalid number"); return false; };
-                o.context = iv; return true;
+                o.context = iv; o.passthru = false; return true;
             };
             if (c == (byte)'h')
             {
@@ -1719,15 +1727,15 @@ namespace rgcli
             };
             if (c == (byte)'H')
             {
-                o.with_filename = true; j++; continue;
+                o.with_filename = true; o.filename_mode = 1; j++; continue;
             };
             if (c == (byte)'c')
             {
-                o.count = true; j++; continue;
+                o.count = true; o.search_mode = 1; j++; continue;
             };
             if (c == (byte)'l')
             {
-                o.files_with_matches = true; j++; continue;
+                o.files_with_matches = true; o.search_mode = 3; j++; continue;
             };
             if (c == (byte)'V')
             {
@@ -1735,7 +1743,7 @@ namespace rgcli
             };
             if (c == (byte)'I')
             {
-                o.with_filename = false; j++; continue;
+                o.with_filename = false; o.filename_mode = 2; j++; continue;
             };
             if (c == (byte)'N')
             {
@@ -1906,7 +1914,7 @@ namespace rgcli
             {
                 if (o.n_positionals == 0)
                 {
-                    set_err(err, errcap, "requires at least one pattern");
+                    set_err(err, errcap, "ripgrep requires at least one pattern to execute a search");
                     return false;
                 };
                 if (!add_pattern(o, o.positionals[0])) { set_err(err, errcap, "too many patterns"); return false; };

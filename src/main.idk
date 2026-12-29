@@ -3,12 +3,14 @@
 #import <standard.idk>;
 #import "src/cli/cli.idk";
 #import "src/walk/walker.idk";
+#import "src/search/search.idk";
 #import "src/pattern/regex.idk";
 #import "src/pattern/pcre.idk";
 
 using standard::io::console;
 using rgcli;
 using rgwalk;
+using rgsearch;
 using rgpat;
 using rgpcre;
 
@@ -44,6 +46,76 @@ def pcre_options_from_cli(Options* o, PcreOptions* p) -> void
     p.crlf = o.crlf;
 };
 
+def hexv(byte c) -> int
+{
+    if (c >= (byte)'0' & c <= (byte)'9') { return (int)(c - (byte)'0'); };
+    if (c >= (byte)'a' & c <= (byte)'f') { return (int)(c - (byte)'a') + 10; };
+    if (c >= (byte)'A' & c <= (byte)'F') { return (int)(c - (byte)'A') + 10; };
+    return -1;
+};
+
+def lit_newline_err(byte* err, int cap, bool is_cr) -> void
+{
+    c_copy(err, cap, "the literal \"");
+    if (is_cr) { c_cat(err, cap, "\\r"); }
+    else { c_cat(err, cap, "\\n"); };
+    c_cat(err, cap, "\" is not allowed in a regex\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).\nWhen multiline mode is enabled, new line characters can be matched.");
+};
+
+// ripgrep's default regex engine rejects literal newline matches unless -U
+// (and literal CR when --crlf changes the line terminator). This mirrors the
+// exact diagnostic so invalid pattern invocations exit 2 like rg.
+def validate_literal_newlines(Options* o, byte* pat, byte* err, int cap) -> bool
+{
+    int i = 0;
+    byte ch;
+    if (o.pcre2 | o.multiline) { return true; };
+    while (pat[i] !== (byte)0)
+    {
+        ch = pat[i];
+        if (ch == (byte)'\n')
+        {
+            lit_newline_err(err, cap, false);
+            return false;
+        };
+        if (ch == (byte)'\r' & o.crlf)
+        {
+            lit_newline_err(err, cap, true);
+            return false;
+        };
+        if (!o.fixed_strings & ch == (byte)'\\')
+        {
+            byte nx = pat[i + 1];
+            if (nx == (byte)'n')
+            {
+                lit_newline_err(err, cap, false);
+                return false;
+            };
+            if (nx == (byte)'r' & o.crlf)
+            {
+                lit_newline_err(err, cap, true);
+                return false;
+            };
+            if (nx == (byte)'x')
+            {
+                int h1 = hexv(pat[i + 2]);
+                int h2 = hexv(pat[i + 3]);
+                if (h1 >= 0 & h2 >= 0)
+                {
+                    int v = h1 * 16 + h2;
+                    if (v == 10) { lit_newline_err(err, cap, false); return false; };
+                    if (v == 13 & o.crlf) { lit_newline_err(err, cap, true); return false; };
+                    i = i + 4;
+                    continue;
+                };
+            };
+            if (nx !== (byte)0) { i = i + 2; continue; };
+        };
+        i++;
+    };
+    return true;
+};
+
 // Compile every pattern before searching so invalid regexes exit 2 with a
 // diagnostic, exactly like rg. Search execution itself arrives in step 09.
 // The default engine never touches PCRE2; -P/--pcre2 selects rgpcre instead.
@@ -69,6 +141,11 @@ def validate_patterns(Options* o) -> bool
     regex_options_from_cli(o, @ro);
     for (i = 0; i < o.n_patterns; i++)
     {
+        if (!validate_literal_newlines(o, o.patterns[i], @err[0], 1024))
+        {
+            print_error(@err[0]);
+            return false;
+        };
         if (!re_compile(@prog, o.patterns[i], c_len(o.patterns[i]), @ro, @err[0], 1024))
         {
             print_error(@err[0]);
@@ -133,6 +210,5 @@ def main(int argc, byte** argv) -> int
         return 2;
     };
 
-    print_error("search pipeline is not implemented yet (step 09)");
-    return 2;
+    return rgsearch::run_search(@o);
 };
