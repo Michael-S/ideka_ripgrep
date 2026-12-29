@@ -1,0 +1,463 @@
+# Follow-up Performance Improvement Plan
+
+This document is a follow-up to step 14 (`14-performance-and-parallelism.md`)
+based on an inspection of ripgrep's source (~/Documents/projects/ripgrep, version
+16.0.0) and its dependencies (memchr 2.8.3, aho-corasick 1.1.5,
+regex-automata 0.4.19, regex-syntax 0.8.12, bstr 1.14.0), and on measurements
+of the current IDEKA binary against `/usr/bin/rg` 14.1.0.
+
+It is not a new feature-parity step. Observable CLI behavior, exit codes and
+output bytes must remain identical to the existing implementation and the
+differential oracle. The only target is performance, plus preserving the
+already-documented intentional differences.
+
+## Measured starting point
+
+`bash scripts/bench.sh --reps 1` on the current tree:
+
+| Workload | rg ms | ideka ms | ratio | Note |
+|---|---:|---:|---:|---|
+| literal_big (35 MiB) | 12 | 58 | 4.55x | user ~0 ms, system ~30 ms |
+| fixed_big (`-F`) | 21 | 60 | 2.80x | same read/page-fault cost |
+| regex_big (35 MiB) | 12 | 107 | 8.55x | ~60 ms user + ~40 ms system; gate fails |
+| binary_big (`-a`, 20 MiB) | 8 | 21 | 2.60x | full-file read cost |
+| compressed_tree (`-z`) | 24 | 77 | 3.20x | single-threaded |
+| tree workloads | 14 | 11-15 | 0.8-1.1x | already good |
+
+Targeted measurements on `bigfile.txt` (400k lines, 7,421 matching lines):
+
+- `-q needle_token`, `-l`, `-c` and a no-match search are all 34-45 ms, showing
+  the whole-file read is paid before any matching or early exit.
+- `/usr/bin/time -v`: ideka has 8,666 vs rg 311 minor page faults, and
+  User 0.00 s / System 0.03 s on literal search. rg uses an mmap of the file.
+- regex search: User 0.06 s / System 0.04 s. The user time is the Pike VM
+  scanning each candidate line from offset 0; the system time is the same
+  full-file read/copy.
+
+## Global constraints for every phase
+
+- Keep the existing Pike VM and PCRE2 paths as reference/fallback engines until
+  the new paths pass the full differential suites.
+- Every phase ends with `bash scripts/test.sh` passing, including:
+  - `regex_diff.py` (3039 checks), `pcre_diff.py` (4398), `search_diff.py`
+    (367), `output_diff.py` (232), `encoding_diff.py` (501),
+    `compress_diff.py` (580), `replace_diff.py` (66), `json_diff.py` (104),
+    `parallel_diff.py` (236), `test_release.py`;
+  - manifest core 885/885 and compressed 40/40, and the slow/perf manifests;
+  - `bash scripts/bench.sh --gate`.
+- Do not change output ordering, binary-policy behavior, encoding behavior, or
+  error text. If a faster path needs to skip work, it must be provably
+  equivalent to the slow path on the same inputs (record only safe skips).
+- Add focused unit/differential tests for every new code path and boundary
+  condition (see per-phase acceptance below).
+- Record before/after measurements in `doc/performance.md` and a completion
+  note in this file.
+- Prefer one phase per commit; keep each commit compiling and testable.
+
+## Phase 1 — mmap input and lazy/early-exit I/O (highest priority)
+
+Reference in ripgrep:
+- `crates/core/flags/hiargs.rs:239-259` — default mmap mode is Auto only when
+  there are at most 10 explicit paths and all are regular files; otherwise
+  streaming read.
+- `crates/searcher/src/searcher/mmap.rs` — `mmap` the file and advise
+  `MADV_SEQUENTIAL`; fallback on failure.
+- `crates/searcher/src/searcher/mod.rs:704+` — search directly over the mapped
+  slice.
+- `crates/searcher/src/line_buffer.rs:6` and
+  `crates/searcher/src/searcher/glue.rs:119-171` — 64 KiB streaming line
+  buffer, binary detection over the initial 64 KiB, and `BinaryDetection::Quit`
+  stops reading at the first NUL; early match modes can stop without reading
+  the rest.
+
+Current code:
+- `src/search/search.idk:1641` `read_file_all` always `lseek`s and `read()`s
+  the entire file into a `malloc` `ByteBuf`. `bb_reserve` doubles capacity from
+  4096, so a 35 MiB file allocates a 64 MiB buffer and touches every anonymous
+  page.
+- `src/search/search.idk:1700` `apply_encoding` can mutate the buffer in place.
+- `src/search/search.idk:1684` `has_nul_byte` only runs after the full read.
+- `src/search/search.idk:4060` binary detection happens after the full read.
+- `-q`/`-l`/`-m` still read the whole file before `process_file` can stop.
+
+Implementation steps:
+1. Add a read-only input view abstraction (`InputView`: pointer, length,
+   file-owned mmap or owned `ByteBuf`, plus a leading BOM/content offset).
+   Keep `ByteBuf` for owned/transcoded data. Search code consumes the view
+   without assuming it can be mutated.
+2. Add `mmap`/`munmap`/`madvise` externs and an mmap open path for regular
+   files:
+   - use mmap when searching explicit regular file arguments and on the
+     file-count heuristic matching rg (<= 10 explicit paths), or when a single
+     file is large enough for mmap to beat buffered reads;
+   - fall back to `read_file_all` on mmap failure, non-regular files, stdin,
+     `-z`/`--pre` input, or when encoding produces new bytes;
+   - advise `MADV_SEQUENTIAL` on success.
+3. Encoding: in the default/auto case, a UTF-8 BOM is handled as an offset into
+   the mmap instead of shifting 35 MiB in place. Explicit transcoding keeps the
+   existing allocated-buffer path.
+4. Binary detection: scan the first 64 KiB immediately to match rg's early
+   quit behavior, then retain the existing full-range behavior where required
+   for output offsets. On the streaming path stop reading on the first NUL when
+   the binary policy is Quit.
+5. Add a 64 KiB streaming line-buffer path for non-mmap files and early-exit
+   modes (`-q`, `-l`, `-m 1`, `--files-without-match` only needs full scan) so
+   `-q`/`-l` do not read the rest of a huge file after a hit. Streaming must
+   preserve line continuation and CRLF/`--null-data` semantics.
+6. Avoid over-allocation in the non-mmap fallback: reserve the exact file size
+   (or read in a bounded 64 KiB loop) instead of doubling to a power of two.
+7. Make sure `--encoding` transcoding, `-z`/`--pre`, stdin, and `--json`
+   continue to use owned buffers without sharing mmap memory with the worker
+   pool after unmap.
+
+Files likely touched:
+- `src/search/search.idk` (`read_file_all`, `read_fd_all`, `process_file`,
+  `has_nul_byte`, `apply_encoding`, `sparse_collect_*`, line building),
+- `src/io/buffer.idk` (reserve/append and optional view helpers),
+- `src/codec/encoding.idk` (offset-based BOM handling),
+- `src/walk/walker.idk` if the walker supplies file metadata for the heuristic.
+
+Risks:
+- `mmap` of a file truncated during search can SIGBUS; this is the same
+  tradeoff rg accepts for `--mmap`/auto. Keep an option/fallback to buffered
+  reads and never mmap stdin or generated streams.
+- Thread safety: mapped slices are read-only and shareable across workers;
+  unmap only after all workers are joined.
+- Encoding BOM offsets must be reflected in reported byte offsets (`-b`,
+  `--json` offsets, binary offsets) exactly like the current stripped buffer.
+
+Acceptance:
+- `bash scripts/bench.sh --reps 3`: literal_big/fixed_big/binary_big ratios
+  near 1-2x; regex_big loses the ~30-40 ms system cost and passes the existing
+  8x gate; no tree workload regresses beyond noise.
+- `/usr/bin/time -v` on `bigfile.txt` shows the page-fault count near rg's and
+  system time near zero.
+- `bash scripts/test.sh`; `python3 scripts/differential.py --suite all`;
+  `python3 scripts/differential.py --binary dist/rg --suite all`;
+  targeted checks for `-q`, `-l`, `-m`, `--mmap`/`--no-mmap` if flags are
+  exposed (unless already accepted as no-op via the CLI matrix, in which case
+  document that behavior).
+
+## Phase 2 — Regex fast path: slot-less match, lazy DFA, UTF-8 byte classes
+
+Reference in ripgrep:
+- `crates/regex/src/config.rs:247-263` configures regex-automata's meta engine:
+  bounded DFA (1 MiB / 1000 states), 1 GiB hybrid cache, 10 MiB one-pass DFA.
+  The meta engine selects between literal prefilters, lazy/hybrid DFA,
+  one-pass DFA, bounded backtracker and Pike VM.
+- `crates/regex/src/matcher.rs:491-509` `find_candidate_line` uses
+  `search_half` (match existence/end) when captures are not needed, and
+  `shortest_match` for confirmed matches.
+- `regex-syntax` compiles Unicode classes into UTF-8 byte-sequence ranges
+  (`Utf8Sequences`), so byte DFAs do not decode UTF-8 per position.
+
+Current code:
+- `src/pattern/regex.idk:2884` `re_find_at` always maintains 128-slot capture
+  arrays, copies them into `ReMatch`, and starts a new Pike VM thread at every
+  byte position.
+- `src/pattern/regex.idk:2649-2710` `vm_add_thread_rec` copies all slots for
+  every thread; `vm_char_match` decodes UTF-8 and searches class ranges on
+  every thread step.
+- `src/search/search.idk:3884` `sparse_collect_req` calls `scan_line` (and
+  thus full capture matching) on every candidate line, always from offset 0.
+
+Implementation steps:
+1. Immediate low-risk fast paths (can land before the DFA):
+   - Add `re_has_match`/`re_find_span` paths that do not initialize or copy
+     capture slots; cap working slot arrays to `2 * (ngroups + 1)` instead of
+     `RE_MAX_SLOTS`.
+   - Eliminate the per-call 128-slot zeroing/copy loops when the caller only
+     needs `start`/`end`.
+   - When `req_lit` is an exact prefix literal (e.g. `needle_` extracted at
+     the start of the pattern), start the line scan at the literal occurrence
+     rather than scanning from line start; reject candidates that cannot
+     contain the literal first.
+   - In `sparse_collect_req`, when the required literal is the whole pattern or
+     otherwise confirms the match (plain literal path already does this), avoid
+     re-running the VM per line.
+2. Add byte equivalence classes and a lazily determinized/hybrid DFA:
+   - Compute byte classes from the instruction set (char/class byte ranges,
+     `any`, assertions) and encode transitions over class indices.
+   - Build DFA states on demand from the existing NFA instruction list with
+     leftmost-first priority; cache state/transition rows up to a bounded
+     state/memory limit (fallback to the Pike VM on overflow).
+   - Include start states for line/CRLF/`--null-data` anchors and assertions;
+     fall back to the Pike VM for unsupported assertions, captures, or
+     multiline edge cases.
+   - For match spans/captures, keep the Pike VM or use a one-pass/reverse
+     traversal; do not force capture extraction in the plain line-match path.
+3. Compile Unicode character classes into UTF-8 byte-range transitions for
+   the DFA so byte scanning does not call `utf8_decode`/binary-search ranges
+   per character. Preserve invalid-UTF-8 and non-Unicode (`--no-unicode`)
+   behavior with differential coverage.
+4. Add byte-level prefilters inside the matcher (see Phase 3 for literal
+   extraction): single literal via memmem/memchr; multi-literal via an
+   Aho-Corasick/Teddy-style matcher; verify candidate lines with the DFA.
+5. Apply the same candidate/confirmed line strategy as rg's
+   `find_by_line_fast` (`crates/searcher/src/searcher/core.rs:463-530`):
+   find candidate position in the remaining buffer, locate the line with
+   `memchr`/`memrchr`, verify only that line, and advance past it.
+
+Files likely touched:
+- `src/pattern/regex.idk` (new DFA state cache, byte classes, slot-less API,
+  UTF-8 class compilation),
+- `src/search/search.idk` (`Matcher` wrapper, `sparse_collect_req`,
+  `scan_line`, `mat_find_at`/`mat_next` fast paths),
+- new unit tests in `tests/unit/` and differential test additions.
+
+Risks:
+- Leftmost-first semantics and empty-match handling must remain byte-identical;
+  test against `regex_diff.py` and the manifest regex/multiline suites after
+  every change.
+- DFA cache memory must be bounded per worker (especially with parallel
+  search); reuse per-worker caches and clear them on pattern/free.
+- Unicode classes and CRLF anchors are the most likely source of subtle
+  mismatches; keep the Pike VM fallback gate tested.
+
+Acceptance:
+- `regex_diff.py` 3039/3039, `pcre_diff.py` 4398/4398, manifest regex/
+  multiline/search suites all pass, including `--no-unicode`, CRLF,
+  `--null-data`, `-U`, `-w`, `-x`, `-i`, `-S`, `-F`, empty matches.
+- `time -v` on regex_big: user time drops from ~60 ms to a few ms (target
+  regex_big ratio well under 3x); `scripts/bench.sh --gate` passes comfortably.
+- Add a regression micro-benchmark for candidate-heavy regexes and Unicode
+  classes in `doc/performance.md`.
+
+## Phase 3 — Literal extraction, multi-literal engine, non-matching-byte analysis
+
+Reference in ripgrep:
+- `crates/regex/src/literal.rs:44-124` `InnerLiterals` (skips extraction when
+  the engine is already accelerated; builds a fast candidate regex from
+  extracted literals), `138-168` extractor limits (64 literals, 100-byte
+  literals, class/repeat limits), `553-590` good/really-good/poisonous
+  heuristics, `587-625` sequence choice.
+- `regex-syntax` literal sequences track exact vs inexact literals, prefixes
+  and suffixes, alternation unions, bounded repetition expansion and small
+  character-class expansion.
+- `crates/regex/src/non_matching.rs`: computes the set of bytes that can never
+  appear in a match; the searcher uses it to keep the fast line path.
+- Dependencies: `memchr::memmem::Finder` (precomputed search), aho-corasick
+  Teddy/nibble-SIMD prefilter and packed/contiguous automata for larger literal
+  sets, `memchr`/`memchr2`/`memchr3`/`memrchr`.
+
+Current code:
+- `src/search/search.idk:695` `extract_req_lit` only handles top-level literal
+  byte runs and bails on groups, alternation, counted/hex escapes and
+  non-ASCII.
+- `src/search/search.idk:938` `mat_lit_find` loops over every literal and calls
+  glibc `memmem` over the whole remaining buffer for each; with k patterns each
+  find is O(k * remaining) and repeated per match.
+- `src/search/search.idk:883` `mat_setup_fast` selects single/multi literal
+  mode only for simple ASCII plain/fixed patterns.
+
+Implementation steps:
+1. Replace `extract_req_lit` with a small HIR/sequence-based extractor:
+   - track exact vs inexact literals and prefix/suffix positions;
+   - handle concatenation (cross products with limits), alternation (union up
+     to 64 literals), bounded repetitions, small Unicode/byte classes (with a
+     configurable limit), groups/captures, and escaped bytes;
+   - discard sequences containing empty or "poisonous" frequent single-byte
+     literals, using a byte-frequency rank table similar to
+     `regex_syntax::hir::literal::rank`;
+   - keep the conservative rejection rules where an incorrect literal would
+     be unsound (never emit a literal that is not truly required).
+2. Add a multi-literal matcher:
+   - for 1 literal: precomputed `memmem::Finder`-equivalent or glibc memmem
+     with the same `lit_fast` semantics, called from the saved cursor;
+   - for 2-4 short literals: Teddy-style SIMD nibble filter (or a port of
+     memchr/aho-corasick's prefilter) plus verification, preserving
+     leftmost-first tie-breaking;
+   - for larger sets: Aho-Corasick automaton (contiguous NFA/DFA with failure
+     links) so all literals are searched in one pass;
+   - cache the compiled automaton per Matcher and reuse it across workers if
+     read-only; otherwise build once per worker.
+3. Add `non_matching_bytes`-style analysis (a 256-bit ByteSet) from the regex
+   AST/compiled program for the searcher to decide when the line terminator
+   cannot be matched, enabling the fast line path for more cases (anchored or
+   multiline patterns) without changing results.
+4. Keep the existing prefilter skip at the file level, but make it use the new
+   literal set and avoid scanning the same file twice for multi-literal
+   patterns (one pass over the buffer for the presence check / first match).
+5. Add unit tests for extraction correctness (required literal must occur in
+   every match) and differential cases for alternations, groups, bounded
+   repeats, classes, escapes, case folding and `--no-unicode`.
+
+Files likely touched:
+- `src/search/search.idk` (`extract_req_lit`, `mat_setup_fast`,
+  `mat_lit_find`, prefilter checks),
+- `src/pattern/regex.idk` or a new `src/pattern/literal.idk` for literal
+  sequence extraction/matcher state,
+- unit tests and `tests/differential/manifest.jsonl`.
+
+Risks:
+- Any extraction bug can falsely skip matching files. Keep the extractor
+  conservative, add a debug assertion/test mode that compares prefilter
+  decisions against running the full regex, and gate with the full differential
+  suite.
+- Multi-literal leftmost-first semantics must match regex alternation
+  (`-e a -e ab` ordering and non-overlapping matches).
+
+Acceptance:
+- Full `bash scripts/test.sh` and `python3 scripts/differential.py --suite all`.
+- New extraction/multi-literal unit tests pass.
+- Add or extend a large-file multi-pattern benchmark (e.g. `-F -e ... -e ...`
+  and regex alternation on `bigfile.txt`) and record before/after in
+  `doc/performance.md`.
+- Existing fixed/literal tree and big-file benchmarks do not regress.
+
+## Phase 4 — Searcher fast-line, invert and context architecture
+
+Reference in ripgrep:
+- `crates/searcher/src/searcher/core.rs:361-410` fast line-by-line loop;
+  `411-462` fast invert emits whole non-matching ranges around matches;
+  `463-530` candidate/confirmed line finder.
+- `crates/searcher/src/lines.rs` line locate/count/preceding with SIMD memchr.
+- `crates/searcher/src/line_buffer.rs` streaming with bounded retained context.
+
+Current code:
+- `src/search/search.idk:3779-3955` `sparse_eligible` handles only default
+  no-context/no-invert literal and required-literal searches.
+- `src/search/search.idk:4159-4165` all other line modes build all line records
+  (`build_lines_manual`/`build_lines_from_reader`) and call `scan_line` per line.
+  Invert and no-match scans therefore run the matcher 400k times and allocate a
+  LineStore for every line.
+
+Implementation steps:
+1. Generalize the sparse/whole-buffer path to invert mode:
+   - locate matched lines using the fast candidate/confirmed finder;
+   - emit the complementary line ranges in bulk for `-v`, `--files-without-match`
+     and count/invert modes without per-line matcher calls.
+2. Generalize context (`-A/-B/-C`), `--passthru`, and `-m` behavior:
+   - keep only the needed before-context lines in a small circular/line-offset
+     buffer instead of a full LineStore;
+   - when `-m`/`--stop-on-nonmatch`/`-q` reaches its limit, stop scanning at
+     the earliest valid point while still producing required after-context and
+     summary/exit status.
+3. For modes that still need a line range (JSON events, replacement), build
+   line records lazily from offsets rather than materializing every line.
+4. Keep multiline search (`-U`) using the whole-buffer path; use
+   `non_matching_bytes` from Phase 3 to keep line-mode fast paths where valid.
+5. Make `--stats` and `--json` able to use the same search core; leave their
+   parallel aggregation to Phase 5.
+
+Files likely touched:
+- `src/search/search.idk` (line store, sparse/scanner loops, emission paths
+  around lines 3400-4300),
+- possibly `src/io/buffer.idk` for line offset helpers.
+
+Risks:
+- Context separators (`--`), heading boundaries and line numbers are sensitive
+  to exact line-boundary semantics; differential output tests are the oracle.
+- Do not change the order of events or the handling of `-m 0`/`-m N` and
+  `--include-zero`.
+
+Acceptance:
+- `search_diff.py` 367/367, `output_diff.py` 232/232, `parallel_diff.py`
+  236/236, manifest search/output/walk/context cases, `json_diff.py` 104/104,
+  `replace_diff.py` 66/66.
+- Add a large-file invert/no-match benchmark and a context benchmark; record
+  results in `doc/performance.md`.
+
+## Phase 5 — Parallelism for currently single-threaded modes
+
+Reference in ripgrep:
+- `crates/ignore/src/walk.rs:1497+` uses crossbeam-deque work stealing with
+  per-thread visitors.
+- `crates/core/search.rs` constructs per-worker matchers/printers; compressed
+  searches, JSON and summary modes run inside the parallel walker.
+- `crates/printer` uses per-thread buffered printers and emits as work
+  completes (with ordering applied only when requested).
+
+Current code:
+- `src/search/search.idk:4922-4925` disables parallel workers for `-q`,
+  `--json`, `--sort`, `--stats`, `-z` and `--pre`.
+- Ordered flush in `src/search/search.idk:4415+` forces results to be emitted
+  in walker order; a slow early file blocks later workers.
+- `-z`/`--pre` avoid worker threads because decompressor spawning uses
+  fork/exec in a multithreaded process.
+
+Implementation steps:
+1. Replace unsafe fork-in-thread decompression with `posix_spawn`/`posix_spawnp`
+   (or dedicated helper processes) and allow `-z`/`--pre` in worker threads.
+   Preserve stderr error-box ordering and exit-code behavior; serialize only
+   the diagnostic writes if needed.
+2. Implement per-worker aggregation for `--stats` and `-q`:
+   - thread-safe counters (atomic or mutex-protected small structs) updated per
+     file, merged in the flusher;
+   - quiet mode stops issuing new jobs once a match is found while allowing
+     already-running workers to finish/join.
+3. Parallel JSON: buffer each file's JSON events in the existing per-worker
+   Writer, then merge in the flusher in file order (preserving current
+   deterministic output) or emit under a mutex; keep elapsed/timing fields
+   compatible with existing normalization.
+4. `--sort`: keep deterministic sorted output by assigning each file its sorted
+   index, searching in parallel into per-worker buffers, and flushing in sorted
+   index order (bounded reorder buffer), rather than running serially.
+5. Reduce head-of-line blocking in the ordered flusher: keep a bounded reorder
+   buffer of completed file results and flush the longest contiguous prefix
+   as soon as it is ready; cap memory per worker and fall back to serial
+   flushing when the window is exhausted.
+6. Preserve existing documented deterministic ordering unless a flag explicitly
+   asks for nondeterministic order; compare against `rg -j1` as before.
+
+Files likely touched:
+- `src/search/search.idk` (worker pool, queue, flusher, stats/json/sort/
+  quiet guards),
+- `src/codec/compress.idk` (spawn mechanism and error propagation),
+- `src/main.idk`/CLI if any internal flags are added.
+
+Risks:
+- Process spawning from multiple threads, SIGPIPE/broken-pipe handling, signal
+  masks, and child reaping must remain correct; run under stress with failing
+  preprocessors and broken pipes.
+- JSON output order and `elapsed`/`stats` timing fields must match manifest
+  normalization rules and existing schema tests.
+
+Acceptance:
+- `compress_diff.py` 580/580, `json_diff.py` 104/104, `parallel_diff.py`
+  236/236, manifest compressed/slow/perf suites, `test_release.py`.
+- `scripts/bench.sh --reps 3`: compressed_tree improves substantially (target
+  within ~1.5-2x of rg); big-file single-file workloads unchanged except for
+  Phase 1/2 gains; `scripts/bench.sh --gate` passes.
+
+## Phase 6 — Small hot-path cleanups
+
+These are lower-risk follow-ups after the structural phases:
+
+1. Binary detection: check the first NUL while mmap/streaming read is in
+   progress and stop early for Quit mode; keep exact binary byte offset and
+   message behavior for all modes (`--text`, `--null-data`, `-a`, JSON).
+2. Allocation: in `bb_reserve`/`read_file_all`, avoid power-of-two
+   over-allocation for known file sizes; release buffers promptly on all early
+   returns.
+3. Output writer (`src/output/output.idk:78-125`): reserve once per rendered
+   line, append separators/numbers via a single stack buffer/memcpy instead of
+   `w_byte` per digit, and avoid repeated `w_slen` calls for constant strings.
+4. Regex VM fallback: make `vm_add_thread_rec` iterative or at least avoid
+   copying all slots when captures are unused; reuse thread lists across
+   matches/lines per worker; cap lists to actual program size rather than
+   repeated growth.
+5. Reduce per-match boundary work where safe: cache the current line's
+   newline offset while scanning adjacent matches on the same line; use a
+   single `memchr` scan for line-number counting over a batch of matches instead
+   of one call per match.
+6. Add periodic allocations/upper-bound checks so the new DFA/automaton caches
+   cannot grow without bound under adversarial patterns.
+
+Acceptance for Phase 6:
+- Existing unit/differential suites and `scripts/bench.sh --gate` continue to
+  pass; record any measurable gains in `doc/performance.md`.
+
+## Tracking
+
+| Phase | Status | Main change | Expected benchmark impact |
+|---|---|---|---|
+| 1 | planned | mmap/input view + early-exit streaming + encoding offsets | literal/fixed/binary_big near 1-2x; regex_big drops ~35-40 ms |
+| 2 | planned | slot-less regex fast path + lazy DFA + UTF-8 byte classes | regex_big user time ~60 ms -> few ms |
+| 3 | planned | richer literal extraction + AC/Teddy multi-literal + non-matching bytes | multi-pattern and complex regex prefilters |
+| 4 | planned | fast-line/invert/context streaming | invert/context/no-match large files |
+| 5 | planned | parallel -z/--pre/json/stats/quiet/sort, posix_spawn | compressed_tree and tree workloads |
+| 6 | planned | binary early exit, allocation, writer, VM cleanup | incremental |
+
+Use this table and the completion records at the end of each phase to track
+progress; update `doc/00-index.md` progress notes when phases land.
