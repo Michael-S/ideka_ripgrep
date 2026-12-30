@@ -166,6 +166,9 @@ namespace rgsearch
         Span* spans;
         int nspans;
         int scap;
+        // Phase 4: sparse context store (records carry absolute line numbers
+        // with gaps between context groups).
+        bool sparse_ctx;
     };
 
     // Phase 3 Aho-Corasick automaton over the active literal set (fixed
@@ -523,6 +526,7 @@ namespace rgsearch
         ls.nspans = 0;
         ls.scap = 0;
         ls.spans = (Span*)0;
+        ls.sparse_ctx = false;
     };
 
     // LineRec.text entries are non-owning views into the file buffer (or a
@@ -537,6 +541,7 @@ namespace rgsearch
         ls.nspans = 0;
         ls.scap = 0;
         ls.spans = (Span*)0;
+        ls.sparse_ctx = false;
     };
 
     def ls_truncate(LineStore* ls, int keep) -> void
@@ -2275,32 +2280,38 @@ namespace rgsearch
         build_lines_manual(ls, src, len, o);
     };
 
+    def line_bounds(byte* src, int len, int start, Options* o, int* raw_len, int* content_len, bool* had_cr) -> void
+    {
+        byte delim;
+        int d;
+        int end;
+        if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
+        d = rgbuf::mem_find_byte(src + start, len - start, delim);
+        if (d >= 0) { end = start + d; } else { end = len; };
+        if (end < len) { *raw_len = end - start + 1; }
+        else { *raw_len = end - start; };
+        *content_len = end - start;
+        *had_cr = false;
+        if (o.crlf & !o.null_data & *content_len > 0 & src[start + *content_len - 1] == (byte)'\r')
+        {
+            *content_len = *content_len - 1;
+            *had_cr = true;
+        };
+    };
+
     def build_lines_manual(LineStore* ls, byte* src, int len, Options* o) -> void
     {
         int start = 0;
         int lineno = 1;
-        byte delim;
         int idx;
-        int end;
         if (len <= 0) { return; };
-        if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
         while (start < len)
         {
             int raw_len;
             int content_len;
-            bool had_cr = false;
-            idx = rgbuf::mem_find_byte(src + start, len - start, delim);
-            if (idx >= 0) { end = start + idx; }
-            else { end = len; };
-            if (end < len) { raw_len = end - start + 1; }
-            else { raw_len = end - start; };
-            content_len = end - start;
-            if (o.crlf & !o.null_data & content_len > 0 & src[start + content_len - 1] == (byte)'\r')
-            {
-                content_len = content_len - 1;
-                had_cr = true;
-            };
-            ls_add_line(ls, src + start, content_len, lineno, (i64)start, raw_len, (i64)start, had_cr);
+            bool had_cr;
+            line_bounds(src, len, start, o, @raw_len, @content_len, @had_cr);
+            idx = ls_add_line(ls, src + start, content_len, lineno, (i64)start, raw_len, (i64)start, had_cr);
             start = start + raw_len;
             lineno++;
         };
@@ -3192,6 +3203,77 @@ namespace rgsearch
             int gcap = 16;
             int cur;
             groups = (Group*)fmalloc((size_t)gcap * sizeof(Group));
+            if (ls.sparse_ctx)
+            {
+                // Phase 4 sparse context store: records carry absolute line
+                // numbers and gaps between groups, so group windows in line
+                // number space.
+                for (i = 0; i < ls.n; i++)
+                {
+                    if (!ls.lines[i].matched) { continue; };
+                    int gs = ls.lines[i].lineno - st.before;
+                    int ge = ls.lines[i].lineno + st.after;
+                    if (gs < 1) { gs = 1; };
+                    if (ng == 0)
+                    {
+                        groups[0].start = gs;
+                        groups[0].end = ge;
+                        ng = 1;
+                    }
+                    elif (gs <= groups[ng - 1].end + 1)
+                    {
+                        if (ge > groups[ng - 1].end) { groups[ng - 1].end = ge; };
+                    }
+                    else
+                    {
+                        if (ng >= gcap)
+                        {
+                            int newcap = gcap * 2;
+                            Group* ngr = (Group*)fmalloc((size_t)newcap * sizeof(Group));
+                            int k;
+                            for (k = 0; k < ng; k++)
+                            {
+                                ngr[k].start = groups[k].start;
+                                ngr[k].end = groups[k].end;
+                            };
+                            ffree((void*)groups);
+                            groups = ngr;
+                            gcap = newcap;
+                        };
+                        groups[ng].start = gs;
+                        groups[ng].end = ge;
+                        ng++;
+                    };
+                };
+                int rptr = 0;
+                for (cur = 0; cur < ng; cur++)
+                {
+                    bool any = false;
+                    int j;
+                    int gstart;
+                    int gend;
+                    while (rptr < ls.n & ls.lines[rptr].lineno < groups[cur].start) { rptr++; };
+                    gstart = rptr;
+                    while (rptr < ls.n & ls.lines[rptr].lineno <= groups[cur].end) { rptr++; };
+                    gend = rptr;
+                    for (j = gstart; j < gend; j++)
+                    {
+                        if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched)) { any = true; break; };
+                    };
+                    if (!any) { continue; };
+                    if (st.any_group_printed & st.separators_active) { emit_separator(st); };
+                    for (j = gstart; j < gend; j++)
+                    {
+                        if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched))
+                        {
+                            emit_record(st, path, ls, @ls.lines[j], ls.lines[j].matched);
+                        };
+                    };
+                    st.any_group_printed = true;
+                };
+                if (groups !== (Group*)0) { ffree((void*)groups); };
+                return;
+            };
             for (i = 0; i < ls.n; i++)
             {
                 if (!ls.lines[i].matched) { continue; };
@@ -4345,7 +4427,7 @@ namespace rgsearch
     // Literal patterns have no metacharacters and cannot cross the record
     // delimiter in line mode, so whole-buffer non-overlapping literal matches
     // grouped by line are identical to per-line matching.
-    def sparse_collect_lit(SearchState* st, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    def sparse_collect_lit(SearchState* st, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm, int max_lines, bool quiet_stop, bool force_lineno) -> void
     {
         int pos = 0;
         int last_end = -1;
@@ -4370,7 +4452,7 @@ namespace rgsearch
         int e0;
         int clen;
         bool need_ln;
-        need_ln = st.line_number | st.vimgrep | st.column_on;
+        need_ln = st.line_number | st.vimgrep | st.column_on | force_lineno;
         if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
         while (mat_next(@st.m, src, len, @pos, @last_end, @done, @sp))
         {
@@ -4378,7 +4460,7 @@ namespace rgsearch
             if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
             if (lstart !== cur_lstart)
             {
-                if (st.m.max_count >= 0 & matched_lines >= st.m.max_count) { break; };
+                if (max_lines >= 0 & matched_lines >= max_lines) { break; };
                 d = rgbuf::mem_find_byte(src + sp.start, len - sp.start, delim);
                 if (d >= 0) { delim_idx = sp.start + d; } else { delim_idx = len; };
                 raw_len = delim_idx - lstart;
@@ -4413,7 +4495,7 @@ namespace rgsearch
             ls_add_span(ls, s0, e0, (i64)sp.start);
             ls.lines[cur_idx].raw_matches++;
             ls.lines[cur_idx].span_cnt++;
-            if (st.quiet & !o.stats & !o.json) { break; };
+            if (quiet_stop & st.quiet & !o.stats & !o.json) { break; };
         };
         for (i = 0; i < ls.n; i++) { cm_total = cm_total + ls.lines[i].raw_matches; };
         *cl = ls.n;
@@ -4424,7 +4506,7 @@ namespace rgsearch
     // Required-literal scan for regex patterns: locate candidate lines via the
     // required literal, then run the normal per-line matcher only on those
     // lines. Unmatched candidate lines are rolled back from the LineStore.
-    def sparse_collect_req(SearchState* st, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    def sparse_collect_req(SearchState* st, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm, int max_lines, bool quiet_stop, bool force_lineno) -> void
     {
         int search_pos = 0;
         byte delim;
@@ -4446,11 +4528,11 @@ namespace rgsearch
         int old_spans;
         int idx;
         bool need_ln;
-        need_ln = st.line_number | st.vimgrep | st.column_on;
+        need_ln = st.line_number | st.vimgrep | st.column_on | force_lineno;
         if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
         while (search_pos < len)
         {
-            if (st.m.max_count >= 0 & matched_lines >= st.m.max_count) { break; };
+            if (max_lines >= 0 & matched_lines >= max_lines) { break; };
             if (!mat_cand_find(@st.m, src, len, search_pos, @p, @plen_hit)) { break; };
             r = rgbuf::mem_rfind_byte(src, p, delim);
             if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
@@ -4483,7 +4565,7 @@ namespace rgsearch
             if (ls.lines[idx].matched)
             {
                 matched_lines++;
-                if (st.quiet & !o.stats & !o.json) { search_pos = next_search; break; };
+                if (quiet_stop & st.quiet & !o.stats & !o.json) { search_pos = next_search; break; };
             }
             else
             {
@@ -4496,6 +4578,216 @@ namespace rgsearch
         *cl = ls.n;
         *cm = cm_total;
         *fm = ls.n > 0;
+    };
+
+    // Runs the sparse literal/candidate collector into `tmp` in non-invert
+    // mode (so matched records are the pattern-matching lines).
+    def sparse_collect_matched(SearchState* st, LineStore* tmp, byte* src, int len, Options* o, int max_lines, bool quiet_stop, bool force_lineno) -> void
+    {
+        bool saved_inv = st.m.invert;
+        bool fm = false;
+        int cl = 0;
+        int cm = 0;
+        st.m.invert = false;
+        if (st.m.lit_fast | (!st.m.cand_valid & mat_whole_safe(st, o)))
+        {
+            sparse_collect_lit(st, tmp, src, len, o, @fm, @cl, @cm, max_lines, quiet_stop, force_lineno);
+        }
+        else
+        {
+            sparse_collect_req(st, tmp, src, len, o, @fm, @cl, @cm, max_lines, quiet_stop, force_lineno);
+        };
+        st.m.invert = saved_inv;
+    };
+
+    def sparse_invert_eligible(SearchState* st, Options* o) -> bool
+    {
+        if (!st.m.invert) { return false; };
+        if (st.m.multiline) { return false; };
+        if (st.before > 0 | st.after > 0) { return false; };
+        if (o.passthru) { return false; };
+        if (o.json) { return false; };
+        if (o.replace !== (byte*)0) { return false; };
+        if (o.stop_on_nonmatch | st.m.stop_on_nonmatch) { return false; };
+        if (st.m.lit_fast) { return true; };
+        if (st.m.cand_valid) { return true; };
+        return false;
+    };
+
+    def sparse_context_eligible(SearchState* st, Options* o) -> bool
+    {
+        if (st.m.invert) { return false; };
+        if (st.m.multiline) { return false; };
+        if (!(st.before > 0 | st.after > 0)) { return false; };
+        if (o.passthru) { return false; };
+        if (o.json) { return false; };
+        if (o.replace !== (byte*)0) { return false; };
+        if (o.stop_on_nonmatch | st.m.stop_on_nonmatch) { return false; };
+        if (st.m.max_count >= 0) { return false; };
+        if (st.quiet) { return false; };
+        if (st.m.lit_fast) { return true; };
+        if (st.m.cand_valid) { return true; };
+        return false;
+    };
+
+    // Phase 4: invert mode over whole-buffer matched lines. Builds the
+    // complement (non-matching) lines only, or just counts them when no line
+    // records are needed (count/files modes, quiet output).
+    def sparse_invert_collect(SearchState* st, LineStore* tmp, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm, bool build_lines) -> void
+    {
+        int out_count = 0;
+        int cur_off = 0;
+        int lineno = 1;
+        int mi = 0;
+        int raw_len;
+        int content_len;
+        bool had_cr;
+        int ridx;
+        bool stop = false;
+        bool is_matched;
+        int maxl = st.m.max_count;
+        bool quiet_break = st.quiet & !o.stats & !o.json;
+        while (cur_off < len & !stop)
+        {
+            line_bounds(src, len, cur_off, o, @raw_len, @content_len, @had_cr);
+            is_matched = false;
+            if (mi < tmp.n & (int)tmp.lines[mi].file_offset == cur_off)
+            {
+                is_matched = true;
+                mi++;
+            };
+            if (!is_matched)
+            {
+                out_count++;
+                if (build_lines)
+                {
+                    ridx = ls_add_line(ls, src + cur_off, content_len, lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
+                    ls.lines[ridx].covered = false;
+                    ls.lines[ridx].matched = true;
+                    ls.lines[ridx].start_matched = true;
+                    ls.lines[ridx].raw_matches = 1;
+                    ls_add_span(ls, 0, content_len, (i64)cur_off);
+                    ls.lines[ridx].span_cnt = 1;
+                };
+                if (maxl >= 0 & out_count >= maxl) { stop = true; };
+                if (quiet_break) { stop = true; };
+            };
+            cur_off = cur_off + raw_len;
+            lineno++;
+        };
+        *cl = out_count;
+        *cm = out_count;
+        *fm = out_count > 0;
+    };
+
+    // Phase 4: sparse context store. Only matched lines and their -A/-B/-C
+    // context lines are materialized (records carry absolute line numbers and
+    // emit_store_output groups them by line number).
+    def sparse_context_collect(SearchState* st, LineStore* tmp, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    {
+        Group* ranges;
+        int ng = 0;
+        int gcap = 16;
+        int i;
+        int gs;
+        int ge;
+        int cur_off = 0;
+        int lineno = 1;
+        int ri = 0;
+        int mi = 0;
+        int raw_len;
+        int content_len;
+        bool had_cr;
+        int idx;
+        int k;
+        int soff;
+        int si;
+        int lc = 0;
+        int mc = 0;
+        bool is_matched;
+        ls.sparse_ctx = true;
+        if (tmp.n == 0)
+        {
+            *cl = 0;
+            *cm = 0;
+            *fm = false;
+            return;
+        };
+        ranges = (Group*)malloc((size_t)gcap * sizeof(Group));
+        for (i = 0; i < tmp.n; i++)
+        {
+            gs = tmp.lines[i].lineno - st.before;
+            if (gs < 1) { gs = 1; };
+            ge = tmp.lines[i].lineno + st.after;
+            if (ng == 0)
+            {
+                ranges[0].start = gs;
+                ranges[0].end = ge;
+                ng = 1;
+            }
+            elif (gs <= ranges[ng - 1].end + 1)
+            {
+                if (ge > ranges[ng - 1].end) { ranges[ng - 1].end = ge; };
+            }
+            else
+            {
+                if (ng >= gcap)
+                {
+                    int newcap = gcap * 2;
+                    Group* nr = (Group*)malloc((size_t)newcap * sizeof(Group));
+                    for (k = 0; k < ng; k++)
+                    {
+                        nr[k].start = ranges[k].start;
+                        nr[k].end = ranges[k].end;
+                    };
+                    free((void*)ranges);
+                    ranges = nr;
+                    gcap = newcap;
+                };
+                ranges[ng].start = gs;
+                ranges[ng].end = ge;
+                ng++;
+            };
+        };
+        while (cur_off < len & ri < ng)
+        {
+            line_bounds(src, len, cur_off, o, @raw_len, @content_len, @had_cr);
+            while (ri < ng & lineno > ranges[ri].end) { ri++; };
+            if (ri >= ng) { break; };
+            if (lineno >= ranges[ri].start)
+            {
+                idx = ls_add_line(ls, src + cur_off, content_len, lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
+                is_matched = false;
+                if (mi < tmp.n & (int)tmp.lines[mi].file_offset == cur_off)
+                {
+                    is_matched = true;
+                    ls.lines[idx].covered = tmp.lines[mi].covered;
+                    ls.lines[idx].matched = tmp.lines[mi].matched;
+                    ls.lines[idx].start_matched = tmp.lines[mi].start_matched;
+                    ls.lines[idx].start_matches = tmp.lines[mi].start_matches;
+                    ls.lines[idx].raw_matches = tmp.lines[mi].raw_matches;
+                    soff = ls.nspans;
+                    for (k = 0; k < tmp.lines[mi].span_cnt; k++)
+                    {
+                        si = tmp.lines[mi].span_off + k;
+                        if (si < tmp.nspans)
+                        {
+                            ls_add_span(ls, tmp.spans[si].start, tmp.spans[si].end, tmp.spans[si].global_off);
+                        };
+                    };
+                    ls.lines[idx].span_off = soff;
+                    ls.lines[idx].span_cnt = ls.nspans - soff;
+                    mi++;
+                };
+                if (ls.lines[idx].matched) { lc++; mc = mc + ls.lines[idx].raw_matches; };
+            };
+            cur_off = cur_off + raw_len;
+            lineno++;
+        };
+        free((void*)ranges);
+        *cl = lc;
+        *cm = mc;
+        *fm = lc > 0;
     };
 
     def process_file(SearchState* st, byte* path, bool explicit_root, bool is_stdin) -> void
@@ -4668,7 +4960,13 @@ namespace rgsearch
         // defeat the early exit for large mapped files.
         bool prefilter_skip = false;
         bool will_sparse = false;
-        will_sparse = sparse_eligible(st, o);
+        bool will_sparse_normal = false;
+        bool will_sparse_invert = false;
+        bool will_sparse_ctx = false;
+        will_sparse_normal = sparse_eligible(st, o);
+        will_sparse_invert = !will_sparse_normal & sparse_invert_eligible(st, o);
+        will_sparse_ctx = !will_sparse_normal & !will_sparse_invert & sparse_context_eligible(st, o);
+        will_sparse = will_sparse_normal | will_sparse_invert | will_sparse_ctx;
         if (!will_sparse & !st.m.invert & !o.passthru & !(st.quiet & !o.stats & !o.json))
         {
             if (st.m.lit_fast)
@@ -4695,16 +4993,35 @@ namespace rgsearch
         };
         if (!prefilter_skip)
         {
-        if (will_sparse)
+        if (will_sparse_normal)
         {
             if (st.m.lit_fast | (!st.m.cand_valid & mat_whole_safe(st, o)))
             {
-                sparse_collect_lit(st, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                sparse_collect_lit(st, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
+                                   st.m.max_count, true, false);
             }
             else
             {
-                sparse_collect_req(st, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                sparse_collect_req(st, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
+                                   st.m.max_count, true, false);
             };
+        }
+        else if (will_sparse_invert)
+        {
+            LineStore tmp;
+            bool build_lines = (st.mode == MODE_NORMAL) & !st.quiet;
+            ls_init(@tmp);
+            sparse_collect_matched(st, @tmp, buf.buf, buf.len, o, -1, false, false);
+            sparse_invert_collect(st, @tmp, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches, build_lines);
+            ls_free(@tmp);
+        }
+        else if (will_sparse_ctx)
+        {
+            LineStore tmp;
+            ls_init(@tmp);
+            sparse_collect_matched(st, @tmp, buf.buf, buf.len, o, -1, false, true);
+            sparse_context_collect(st, @tmp, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+            ls_free(@tmp);
         }
         else if (st.m.multiline)
         {
@@ -4732,32 +5049,44 @@ namespace rgsearch
         }
         else
         {
-            build_lines_from_reader(@ls, buf.buf, buf.len, o);
-            keep_n = ls.n;
-            for (i = 0; i < ls.n; i++)
+            // Phase 4: build line records lazily so -m, -q, --stop-on-nonmatch
+            // and --after-context stop descriptor construction at the same
+            // point scanning stops instead of materializing the whole file.
+            int cur_off = 0;
+            int lineno = 1;
+            int idx;
+            int raw_len;
+            int content_len;
+            bool had_cr;
+            keep_n = 0;
+            while (cur_off < buf.len & !stop_read)
             {
-                if (stop_read) { break; };
+                line_bounds(buf.buf, buf.len, cur_off, o, @raw_len, @content_len, @had_cr);
+                idx = ls_add_line(@ls, buf.buf + cur_off, content_len, lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
+                cur_off = cur_off + raw_len;
+                lineno++;
                 if (forced_left > 0)
                 {
                     // After max-count, one more after-context window is still
                     // scanned/classified, then scanning stops.
-                    scan_line(@st.m, @ls, i);
-                    keep_n = i + 1;
+                    scan_line(@st.m, @ls, idx);
+                    keep_n = ls.n;
                     forced_left--;
                     if (forced_left == 0) { stop_read = true; };
                     continue;
                 };
-                scan_line(@st.m, @ls, i);
-                if (st.m.stop_on_nonmatch & !ls.lines[i].covered & matched_seen > 0)
+                scan_line(@st.m, @ls, idx);
+                if (st.m.stop_on_nonmatch & !ls.lines[idx].covered & matched_seen > 0)
                 {
                     // Stop scanning this file at the first line the pattern
                     // does not match (that line is not part of the result).
-                    keep_n = i;
+                    keep_n = idx;
+                    ls.n = idx;
                     stop_read = true;
                     break;
                 };
-                keep_n = i + 1;
-                if (ls.lines[i].matched)
+                keep_n = ls.n;
+                if (ls.lines[idx].matched)
                 {
                     matched_seen++;
                     if (st.m.max_count >= 0 & matched_seen >= st.m.max_count)
@@ -4766,7 +5095,7 @@ namespace rgsearch
                         if (!hit_max)
                         {
                             hit_max = true;
-                            max_limit_bytes = ls.lines[i].file_offset + (i64)ls.lines[i].raw_len;
+                            max_limit_bytes = ls.lines[idx].file_offset + (i64)ls.lines[idx].raw_len;
                         };
                         if (!st.m.passthru & st.mode == MODE_NORMAL & st.after > 0)
                         {
@@ -4779,7 +5108,7 @@ namespace rgsearch
                         };
                     };
                 };
-                if (st.quiet & ls.lines[i].matched & !o.stats & !o.json) { stop_read = true; break; };
+                if (st.quiet & ls.lines[idx].matched & !o.stats & !o.json) { stop_read = true; break; };
             };
             ls_truncate(@ls, keep_n);
             for (i = 0; i < ls.n; i++)
@@ -4838,7 +5167,7 @@ namespace rgsearch
                 if (json_matched_lines > 0) { st.j_files_with = st.j_files_with + 1; };
             };
         };
-        st.stat_matches = st.stat_matches + (i64)count_matches;
+        if (!st.m.invert) { st.stat_matches = st.stat_matches + (i64)count_matches; };
         st.stat_lines = st.stat_lines + (i64)count_lines;
         if (file_match) { st.stat_files_with = st.stat_files_with + 1; };
         st.w.count_bytes = st.mode == MODE_NORMAL & !o.json;

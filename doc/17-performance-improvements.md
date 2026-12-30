@@ -576,6 +576,76 @@ Acceptance:
 - Add a large-file invert/no-match benchmark and a context benchmark; record
   results in `doc/performance.md`.
 
+#### Phase 4 completion record (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/search/search.idk`: added sparse invert collection. Invert line mode
+  (no context/passthru/JSON/replacement/multiline/stop-on-nonmatch) now finds
+  matching lines with the whole-buffer literal/candidate scanner in non-invert
+  mode, then builds only the complementary non-matching lines (or just counts
+  them for count/files modes and quiet output). This avoids running the matcher
+  per line and skips LineStore allocation for count/files modes; `-m`/`-q`
+  stop the complement walk at the same point as the sequential loop.
+- `src/search/search.idk`: added a sparse context store (`LineStore.sparse_ctx`)
+  for `-A/-B/-C` without invert/multiline/passthru/JSON/replacement/`-m`/quiet.
+  Only matched lines and their context windows are materialized; records carry
+  absolute line numbers and `emit_store_output` groups/emits them by line
+  number with a single-pass record cursor (separator and heading behavior
+  unchanged). Spans/global offsets are copied from the matched-line scan.
+- `src/search/search.idk`: the remaining line-mode path builds line records
+  lazily one line at a time, stopping descriptor construction as soon as
+  `-m`, `-q`, `--stop-on-nonmatch` or forced after-context ends the scan.
+  Extracted `line_bounds` and reused it in `build_lines_manual`, the lazy loop,
+  invert complement walk, and sparse context walk.
+- `src/search/search.idk`: `--stats` match counts now report 0 for invert mode
+  (matching rg 14.1.0; `--count-matches -v` still reports the inverted line
+  count).
+- `tests/differential/manifest.jsonl`: added 33 `phase4_*` core cases covering
+  literal/fixed/regex sparse invert (`-v`, `-c`, `--count-matches`, `-o`,
+  `-b`, `-m 1`, `-l`, `--files-without-match`, `-q`, `--stats`), sparse
+  context (`-C1`, `-A/-B` edges, `-o`, `-b --column`, custom separator,
+  `-m 1`, `--stats`, `--json`), CRLF, `--null-data`, empty file/no trailing
+  newline, and `--passthru`.
+- `scripts/bench.sh`: added `invert_big`, `invert_count_big`, `context_big`,
+  and `nomatch_big` large-file workloads.
+
+Measured results (`bash scripts/bench.sh --reps 3`; before = Phase 3 tree
+`8a83dce` built in a scratch worktree):
+
+| Workload | rg ms | Phase 3 ms | after ms | after ratio | Phase 3 RSS KiB | after RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| invert_big (`-v` 35 MiB) | 54 | 232 | 208 | 3.83x | 162984 | 162484 |
+| invert_count_big (`-v -c`) | 29 | 108 | 23 | 0.79x | 70796 | 37252 |
+| context_big (`-C1 -n`) | 17 | 106 | 48 | 2.79x | 65288 | 42024 |
+| nomatch_big (no match) | 10 | 11 | 16 | 1.49x | 36548 | 36552 |
+
+Existing workloads stayed within noise (`literal_big` 1.02x, `fixed_big`
+1.05x, `regex_big` 1.76x, `regex_alt_big` 1.46x, `compressed_tree` 3.79x);
+`bash scripts/bench.sh --reps 3 --gate` passes all workloads.
+
+Verification run:
+- `bash scripts/test.sh`: all unit/integration suites, release test, parallel
+  differential, manifest core 954/954 (+33) and compressed 40/40 passed.
+- `python3 scripts/differential.py --suite all`: 1009/1009 passed;
+  `--binary "$PWD/dist/rg" --suite all`: 1009/1009 passed after rebuilding the
+  release artifact.
+- `scripts/bench.sh --reps 3 --gate` passes all 16 workloads.
+
+Deferred/fallback decisions from this phase (explicit):
+- Sparse context is gated off for `-m`, `-q`, `--stop-on-nonmatch`,
+  `--passthru`, JSON, replacement, invert and multiline; those combinations
+  still use the lazy whole-file line path (or the existing multiline path).
+- JSON events and replacement output still start from materialized line
+  records rather than offset-lazy records; only the line-mode scan path is
+  lazy. `--stats` benefits from the same sparse/lazy search core, but parallel
+  aggregation remains Phase 5.
+- Normal `-v` output still materializes a LineRec per output line (and the
+  per-file output Writer buffers it); count/files invert modes avoid the line
+  store entirely. The 64 KiB streaming path for non-mmap early-exit inputs
+  remains deferred to Phase 6.
+
 ## Phase 5 — Parallelism for currently single-threaded modes
 
 Reference in ripgrep:
@@ -673,7 +743,7 @@ Acceptance for Phase 6:
 | 1 | done | mmap/input view + encoding offsets + exact reserve + quiet lazy scan (non-mmap streaming remainder deferred) | literal/fixed/binary_big near 1-1.5x; regex_big passes gate at 5.77x |
 | 2 | done | slot-less regex span path + lazy byte DFA with UTF-8 byte classes, prefix-literal scan start; VM fallback for assertions/folded chars/wide classes | regex_big user time 0.06 s -> 0.02 s, ratio 74 ms -> 25 ms (2.2x; observed 2.2-3.4x) |
 | 3 | done | AST literal extraction (prefix/middle/alternation/small classes), AC >=16 literals + memmem cursor, non-matching-byte whole-buffer sparse path, one-pass prefilters | fixed_sel_big 100->62 ms, regex_alt_big 480->58 ms (RSS 65->40 MiB), regex_mid_big 27->29 ms |
-| 4 | planned | fast-line/invert/context streaming | invert/context/no-match large files |
+| 4 | done | sparse invert + sparse context (line-number grouping) + lazy line-record loop for -m/-q/--stop-on-nonmatch; invert stats matches fixed | invert_count_big 108->23 ms (RSS 71->37 MiB), context_big 106->48 ms (RSS 65->42 MiB) |
 | 5 | planned | parallel -z/--pre/json/stats/quiet/sort, posix_spawn | compressed_tree and tree workloads |
 | 6 | planned | binary early exit, allocation, writer, VM cleanup | incremental |
 

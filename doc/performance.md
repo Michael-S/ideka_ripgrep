@@ -167,6 +167,39 @@ workloads stayed within noise (`regex_big` 23 ms / 1.19x, `fixed_big` 21 ms /
 1.48x, `compressed_tree` 55 ms / 2.47x), and `bash scripts/bench.sh --gate`
 passes.
 
+## Phase 4 follow-up (doc/17) — sparse invert, sparse context, lazy line records
+
+Implemented the Phase 4 searcher architecture changes:
+
+- `search.idk` now collects invert matches with the whole-buffer
+  literal/candidate scanner in non-invert mode and materializes only the
+  complementary non-matching lines, or just counts them for count/files/quiet
+  modes (no per-line matcher calls, no LineStore for count/files modes).
+- Sparse context (`LineStore.sparse_ctx`) materializes only matched lines and
+  their `-A/-B/-C` windows; records carry absolute line numbers and the context
+  emitter groups/emits them in line-number space with a single-pass record
+  cursor. Gated off for `-m`, `-q`, `--stop-on-nonmatch`, `--passthru`, JSON,
+  replacement, invert and multiline.
+- The fallback line-mode path now builds line records lazily one line at a
+  time, so `-m`, `-q`, `--stop-on-nonmatch` and forced after-context stop
+  descriptor construction at the point scanning stops.
+- `--stats` reports 0 match count in invert mode (matching rg).
+- `scripts/bench.sh` adds `invert_big`, `invert_count_big`, `context_big` and
+  `nomatch_big`.
+
+Results (`bash scripts/bench.sh --reps 3`; before = Phase 3 tree `8a83dce`):
+
+| Workload | rg ms | before ms | after ms | after ratio | before RSS KiB | after RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| invert_big (`-v` 35 MiB) | 54 | 232 | 208 | 3.83x | 162984 | 162484 |
+| invert_count_big (`-v -c`) | 29 | 108 | 23 | 0.79x | 70796 | 37252 |
+| context_big (`-C1 -n`) | 17 | 106 | 48 | 2.79x | 65288 | 42024 |
+| nomatch_big (no match) | 10 | 11 | 16 | 1.49x | 36548 | 36552 |
+
+Existing workloads stayed within noise and `bash scripts/bench.sh --gate`
+passes all 16 workloads. Normal `-v` output still materializes a LineRec per
+output line (and the per-file Writer buffers it), so its RSS is unchanged.
+
 ## Regex regression micro-benchmark
 
 `bash scripts/regex_microbench.sh --reps 3` generates a deterministic ~3.2 MiB
@@ -187,8 +220,10 @@ UTF-8 fixture under `build/bench/micro/unicode.txt` and compares:
 - The DFA falls back to the slot-less VM for assertions (`^`/`$`/`\b`) and
   Unicode case-folded literals; capture extraction still uses the Pike VM.
 - Literal extraction, the multi-literal engine and non-matching-byte
-  analysis (Phase 3) are implemented; invert / context / no-match streaming
-  (Phase 4) remains pending.
+  analysis (Phase 3) are implemented; sparse invert/context and lazy line
+  records (Phase 4) are implemented. Normal `-v` output still stores one line
+  record per output line, and JSON/replacement paths still build whole-file
+  line stores.
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.
