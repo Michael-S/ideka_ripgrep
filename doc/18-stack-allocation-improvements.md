@@ -365,6 +365,87 @@ Acceptance:
 - `bash scripts/test.sh`; `python3 scripts/differential.py --suite all`;
   `bash scripts/bench.sh --reps 3 --gate`.
 
+#### Phase 3 completion record (done)
+
+Status: implemented.
+
+What changed:
+- `src/io/buffer.idk`: added `bb_prepare_reuse`, which resets a `ByteBuf`
+  for reuse while keeping an owned heap allocation and only grows (via
+  `bb_reserve_exact`) when the new requirement exceeds capacity. Borrowed
+  views are released through the existing `bb_reset_reuse` path.
+- `src/search/search.idk`:
+  - `RIntervalList` gained `RInterval[8]` inline storage, `MList` gained
+    `MRec[16] inline_items` + `int[64] inline_slots`, and `ChunkList` gained
+    `Chunk[16] inline_items`, each with an ownership flag and heap spill.
+    Added `ril_reset`/`ml_reset`/`cl_reset` to clear counts while keeping
+    spilled arrays.
+  - New `GroupList` (`Group[32]` inline, heap spill past 32) and
+    `gl_init`/`gl_add`/`gl_free` helpers replace the per-file group arrays in
+    `emit_store_output`, `emit_store_output_ml_replaced`, `json_select_lines`,
+    `emit_json_file` and `sparse_context_collect`. Spilled group storage uses
+    `fmalloc`/`ffree` uniformly (the old `sparse_context_collect` path used
+    libc `malloc`/`free`); the common inline path performs no allocation.
+  - Per-worker `SearchState` now owns `repl_buf`, `repl_iv`, `ex_buf`,
+    `ml_scratch`, `cl_scratch`, `line_chunk_scratch`/`line_chunk_cap`,
+    initialized and freed once per worker by `init_state_scratch`/
+    `free_state_scratch` (not in per-file `init_state`). `st_line_chunk`
+    grows the line->chunk map scratch only when a file has more lines than
+    before.
+  - `build_line_replaced` and `build_chunk_replaced` reset/reuse their output
+    buffer and interval list (`bb_prepare_reuse`, `ril_reset`);
+    `emit_full_line_replaced`, vimgrep replacement, `emit_excerpt_replaced`,
+    `emit_ml_chunk_replaced`, `emit_store_output_ml_replaced` and the JSON
+    multiline branch use the per-worker scratch instead of per-line/per-file
+    `bb_init`/`ril_init`/`ml_init`/`cl_init` + frees.
+- Tests:
+  - `tests/unit/buffer_reader_test.idk`: `bb_prepare_reuse` retention of
+    storage, growth, and borrowed-to-owned conversion.
+  - `tests/unit/replace_json_test.idk`: `check_sbo_lists` exercises
+    inline-to-heap spill, reset-keeps-heap and free for `RIntervalList`,
+    `MList` (items and slots), `ChunkList` and `GroupList` (including group
+    merging).
+  - `tests/integration/test_search.sh`: generated `--no-mmap` differential
+    cases for >8 replacement highlights per line (color, `-o -r`,
+    `--vimgrep -r`), >32 context groups (plain and regex path), and
+    multiline files with >16 matches/chunks (plain, `-U -r`, `-U -C1`,
+    `-U -o -r`, `-U --vimgrep -r`).
+  - `tests/integration/json_diff.py`: six JSON cases over the new many-group,
+    many-multiline-match and many-replacement-interval fixtures.
+
+Measured libc malloc/free pairs (`LD_PRELOAD` counter, bench fixtures, same
+host; baseline = commit `cfa8d7a`, Phase 2):
+
+| Workload | before pairs | after pairs |
+|---|---:|---:|
+| `-j1 -C1 -n needle_token tree` | 289 | 49 |
+| `-j1 -r FOO needle_token tree` | 1,850 | 57 |
+| `-j1 needle_token tree` | 48 | 48 |
+| `-j1 --json needle_token tree` | 52 | 52 |
+| `-j1 -r FOO needle_token bigfile.txt` | 7,477 | 60 |
+| `-j1 -o -r FOO needle_token bigfile.txt` | 7,473 | 53 |
+| `-j1 --color=always -r FOO needle_token bigfile.txt` | 7,477 | 60 |
+
+Requested bytes for big files are essentially unchanged (`-r` 57.76 -> 57.27
+MiB; `-v` 201.14 MiB, dominated by the `Writer` output buffer). Colored
+replacement lines now build their highlight intervals inline instead of
+calling `fmalloc` per line. Wall times stay within shared-host noise:
+alternating medians on the fixtures were `-r tree` ~19.5 -> ~18.8 ms,
+`-o -r bigfile` ~100 -> ~97 ms, `-r bigfile` ~98.5 ms on both; `-C1 tree`
+~12-13 ms before and ~11.5-12 ms after over more repetitions.
+
+Verification:
+- `bash scripts/test.sh`: all unit suites, integration suites (search 367/367,
+  replace 66/66, json 110/110), `test_release.py`, `parallel_diff.py`
+  236/236, manifest core 954/954 and compressed 40/40.
+- `python3 scripts/differential.py --suite all`: 1009/1009 passed
+  (core=954, compressed=40, perf=7, slow=8).
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 workloads pass gates.
+
+Known gaps: Phases 4-5 remain planned. The `LineReader.rbuf` streaming buffer
+and cross-thread `Writer`/`ParResult` buffers are still not pooled (documented
+in Phase 5 non-goals).
+
 ## Phase 4 — Walker/ignore path and name arenas
 
 ### Changes

@@ -187,6 +187,16 @@ namespace rgbuf
         return true;
     };
 
+    // Clears a reusable buffer and ensures capacity for at least `need` bytes
+    // without releasing existing owned storage. Used by per-line/per-excerpt
+    // scratch buffers so repeated output builds do not allocate per line.
+    def bb_prepare_reuse(ByteBuf* b, int need) -> bool
+    {
+        bb_reset_reuse(b);
+        if (need <= b.cap) { return true; };
+        return bb_reserve_exact(b, need);
+    };
+
     def bb_reserve(ByteBuf* b, int need) -> bool
     {
         int cap;

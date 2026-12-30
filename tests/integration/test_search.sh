@@ -80,4 +80,35 @@ for mmflag in --no-mmap; do
     done
 done
 
+# Phase 3 (doc/18): inline-to-heap spill boundaries for replacement intervals
+# (>8 highlights per line), context groups (>32 groups), and multiline
+# match/chunk containers (>16 matches and chunks), plus per-line scratch reuse.
+python3 - "$MM_TMP" <<'PY'
+import os, sys
+d = sys.argv[1]
+def w(name, data):
+    with open(os.path.join(d, name), "wb") as f:
+        f.write(data)
+w("repl_many.txt", b"needle x " * 12 + b"\n" + b"needle y needle z\n")
+w("ctx_many.txt", b"".join(b"needle\n\n\n\n" for _ in range(40)))
+w("ml_many.txt", b"".join(b"alpha\nbeta\n" for _ in range(40)))
+w("ml_many_ctx.txt", b"".join(b"alpha\nbeta\ngamma\n\ndelta\n" for _ in range(20)))
+PY
+for f in repl_many.txt; do
+    compare_mm "repl color $f" --no-mmap --color=always -r FOO needle "$MM_TMP/$f"
+    compare_mm "repl only $f" --no-mmap -o -r '[${0}]' needle "$MM_TMP/$f"
+    compare_mm "repl vimgrep $f" --no-mmap --vimgrep -r FOO needle "$MM_TMP/$f"
+done
+for f in ctx_many.txt; do
+    compare_mm "ctx plain $f" --no-mmap -C1 -n needle "$MM_TMP/$f"
+    compare_mm "ctx regex $f" --no-mmap -C1 -n 'n[e]edle' "$MM_TMP/$f"
+done
+for f in ml_many.txt ml_many_ctx.txt; do
+    compare_mm "ml plain $f" --no-mmap -U -n alpha "$MM_TMP/$f"
+    compare_mm "ml repl $f" --no-mmap -U -r X alpha "$MM_TMP/$f"
+    compare_mm "ml ctx $f" --no-mmap -U -C1 -n alpha "$MM_TMP/$f"
+done
+compare_mm "ml repl only" --no-mmap -U -o -r '[${0}]' alpha "$MM_TMP/ml_many.txt"
+compare_mm "ml repl vimgrep" --no-mmap -U --vimgrep -r X alpha "$MM_TMP/ml_many.txt"
+
 echo "PASS: test_search"

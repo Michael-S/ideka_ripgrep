@@ -217,6 +217,25 @@ def main() -> int
     if (b.buf[0] !== (byte)'h' | b.buf[4] !== (byte)'o') { return fail("borrow exact bytes"); };
     bb_free(@b);
 
+    // Phase 3 (doc/18): bb_prepare_reuse clears while keeping owned storage.
+    if (!bb_init(@b, 4)) { return fail("prep init"); };
+    if (!bb_append(@b, "abcd\0", 4)) { return fail("prep append"); };
+    int prep_cap = b.cap;
+    byte* prep_ptr = b.buf;
+    if (!bb_prepare_reuse(@b, 4)) { return fail("prep reuse"); };
+    if (b.len !== 0 | b.cap !== prep_cap | b.buf !== prep_ptr) { return fail("prep reuse state"); };
+    if (!bb_prepare_reuse(@b, prep_cap + 16)) { return fail("prep grow"); };
+    if (b.len !== 0 | b.cap < prep_cap + 16) { return fail("prep grow state"); };
+    if (!bb_append(@b, "xy\0", 2) | b.buf[0] !== (byte)'x') { return fail("prep bytes"); };
+    bb_free(@b);
+    // Borrowed scratch is released and converted to owned on reuse.
+    bb_init_borrowed(@b, @small_storage[0], 8);
+    bb_append(@b, "zz\0", 2);
+    if (!bb_prepare_reuse(@b, 6)) { return fail("prep borrowed"); };
+    if (b.borrowed !== false | b.len !== 0 | b.cap < 6) { return fail("prep borrowed state"); };
+    if (small_storage[0] !== (byte)'z') { return fail("prep borrowed source"); };
+    bb_free(@b);
+
     // Raw byte search helpers
     byte* hay = "xxabzab\0";
     if (mem_find_byte(hay, 6, (byte)'b') !== 3) { return fail("mem_find_byte"); };

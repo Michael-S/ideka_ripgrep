@@ -59,6 +59,14 @@ with open(os.path.join(TMP, "ml2.txt"), "wb") as f:
     f.write(b"pre alpha\nbeta post\ngap\nfoo end\n")
 with open(os.path.join(TMP, "m4.txt"), "wb") as f:
     f.write(b"AA\nBB\n")
+# Phase 3 (doc/18) spill cases: many context groups, many multiline matches
+# and many replacement highlight intervals.
+with open(os.path.join(TMP, "ctx_many.txt"), "wb") as f:
+    f.write(b"".join(b"foo\n\n\n\n" for _ in range(40)))
+with open(os.path.join(TMP, "ml_many.txt"), "wb") as f:
+    f.write(b"".join(b"alpha\nbeta\n" for _ in range(40)))
+with open(os.path.join(TMP, "repl_many.txt"), "wb") as f:
+    f.write((b"foo x " * 12) + b"\n")
 with open(os.path.join(TMP, "ab.txt"), "wb") as f:
     f.write(b"ab\n")
 with open(os.path.join(TMP, "u16.txt"), "wb") as f:
@@ -195,6 +203,12 @@ for args in [
     ["--json", "-m", "2", "-U", "a.*a", "ml2.txt"],
     ["--json", "-U", "-m", "1", "alpha\\nbeta", "ml.txt"],
     ["--json", "-m", "2", "-U", "a", "ml.txt"],
+    ["--json", "-C1", "foo", "ctx_many.txt"],
+    ["--json", "-U", "alpha", "ml_many.txt"],
+    ["--json", "-U", "-r", "X", "alpha", "ml_many.txt"],
+    ["--json", "-U", "-C1", "alpha", "ml_many.txt"],
+    ["--json", "-r", "Q", "foo", "repl_many.txt"],
+    ["--json", "-o", "-r", "Q", "foo", "repl_many.txt"],
 ]:
     add(args, cwd=TMP)
 

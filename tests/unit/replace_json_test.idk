@@ -63,6 +63,63 @@ def check_expand(byte* rep, byte* expected) -> bool
     return ok;
 };
 
+def check_sbo_lists() -> bool
+{
+    RIntervalList ril;
+    MList ml;
+    ChunkList cl;
+    GroupList gl;
+    int i;
+    int k;
+    int[6] slotbuf;
+    // RIntervalList: 8 inline entries, spill on the 9th push.
+    ril_init(@ril);
+    if (ril.items_heap) { println("FAIL ril inline flag"); return false; };
+    for (i = 0; i < 10; i++) { ril_push_merge(@ril, i * 2, i * 2 + 1); };
+    if (ril.n !== 10 | ril.items_heap == false) { println("FAIL ril spill"); return false; };
+    if (ril.items[0].start !== 0 | ril.items[9].end !== 19) { println("FAIL ril spill contents"); return false; };
+    ril_reset(@ril);
+    if (ril.n !== 0 | ril.items_heap == false) { println("FAIL ril reset kept heap"); return false; };
+    ril_push_merge(@ril, 100, 101);
+    if (ril.n !== 1 | ril.items[0].start !== 100) { println("FAIL ril reuse"); return false; };
+    ril_free(@ril);
+    if (ril.items_heap | ril.items !== @ril.inline_items[0]) { println("FAIL ril free"); return false; };
+    // MList: 16 inline items and 64 inline slot ints; spill both.
+    ml_init(@ml);
+    if (ml.items_heap | ml.slots_heap) { println("FAIL ml inline flags"); return false; };
+    for (i = 0; i < 20; i++)
+    {
+        for (k = 0; k < 6; k++) { slotbuf[k] = i * 10 + k; };
+        ml_push(@ml, i * 10, i * 10 + 3, @slotbuf[0], 6);
+    };
+    if (ml.n !== 20 | ml.items_heap == false | ml.slots_heap == false) { println("FAIL ml spill"); return false; };
+    if (ml.items[0].gs !== 0 | ml.items[19].ge !== 193) { println("FAIL ml spill contents"); return false; };
+    if (ml.slots[19 * 6 + 5] !== 195) { println("FAIL ml slots spill"); return false; };
+    ml_reset(@ml);
+    if (ml.n !== 0 | ml.items_heap == false | ml.slots_heap == false) { println("FAIL ml reset kept heap"); return false; };
+    ml_free(@ml);
+    // ChunkList: 16 inline chunks, spill on the 17th.
+    cl_init(@cl);
+    if (cl.items_heap) { println("FAIL cl inline flag"); return false; };
+    for (i = 0; i < 20; i++) { cl_push(@cl, i, i, i, i, false, false); };
+    if (cl.n !== 20 | cl.items_heap == false) { println("FAIL cl spill"); return false; };
+    if (cl.items[0].line_s !== 0 | cl.items[19].line_e !== 19) { println("FAIL cl spill contents"); return false; };
+    cl_reset(@cl);
+    if (cl.n !== 0 | cl.items_heap == false) { println("FAIL cl reset kept heap"); return false; };
+    cl_free(@cl);
+    // GroupList: 32 inline groups, merge adjacent, spill past 32.
+    gl_init(@gl);
+    gl_add(@gl, 0, 2);
+    gl_add(@gl, 3, 5);
+    if (gl.n !== 1 | gl.items[0].end !== 5) { println("FAIL gl merge"); return false; };
+    for (i = 1; i < 40; i++) { gl_add(@gl, i * 4 + 10, i * 4 + 11); };
+    if (gl.n !== 40 | gl.spilled == false) { println("FAIL gl spill"); return false; };
+    if (gl.items[39].end !== 167) { println("FAIL gl spill contents"); return false; };
+    gl_free(@gl);
+    if (gl.spilled) { println("FAIL gl free"); return false; };
+    return true;
+};
+
 def main() -> int
 {
     byte[3] valid1;
@@ -111,6 +168,8 @@ def main() -> int
     w_timing_human(@w, (i64)723642);
     if (!eq_bytes(w.buf, w.len, "0.000724s")) { println("FAIL timing2"); return 1; };
     w_free(@w);
+
+    if (!check_sbo_lists()) { return 1; };
 
     println("replace_json_test: OK");
     return 0;

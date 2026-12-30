@@ -291,6 +291,41 @@ noise, as expected for these incremental cleanups.
   `bash scripts/bench.sh --reps 3 --gate` passes all 16 workloads
   (`literal_tree` 1.04x, `regex_tree` 0.95x, `ignore_tree` 0.51x).
 
+## Phase 9 follow-up (doc/18) — context/invert groups, replacement and JSON/multiline scratch
+
+- `src/io/buffer.idk`: `bb_prepare_reuse` clears a `ByteBuf` while keeping
+  owned storage and grows only when needed.
+- `src/search/search.idk`: inline storage with heap spill for
+  `RIntervalList` (`RInterval[8]`), `MList` (`MRec[16]`, `int[64]` slots) and
+  `ChunkList` (`Chunk[16]`); new `GroupList` (`Group[32]` inline) replaces the
+  per-file `fmalloc`/`malloc` group arrays in `emit_store_output`,
+  `emit_store_output_ml_replaced`, `json_select_lines`, `emit_json_file` and
+  `sparse_context_collect`.
+- Per-worker `SearchState` scratch (`repl_buf`, `repl_iv`, `ex_buf`,
+  `ml_scratch`, `cl_scratch`, `line_chunk_scratch`) is initialized/freed once
+  per worker (`init_state_scratch`/`free_state_scratch`) and reused across
+  files; replacement output, `-o` excerpts, vimgrep replacement, multiline
+  replacement and JSON multiline output no longer allocate per line/file.
+- `LD_PRELOAD` libc malloc/free pair counts (fixtures on this host):
+  `-j1 -C1 -n needle_token tree` 289 -> 49; `-j1 -r FOO needle_token tree`
+  1850 -> 57; `-j1 -r FOO needle_token bigfile.txt` 7477 -> 60;
+  `-j1 -o -r FOO needle_token bigfile.txt` 7473 -> 53;
+  `-j1 --color=always -r FOO needle_token bigfile.txt` 7477 -> 60.
+  Default `tree`, `--json tree` and `-v tree` were already on scratch paths
+  and stay at 48/52/58 pairs. Highlight intervals now fit inline in the common
+  case, so colored replacement lines also stop taking the global `fmalloc`
+  lock per line.
+- Requested bytes are essentially unchanged for big files (`-r bigfile`
+  57.76 -> 57.27 MiB; `-v` 201.14 MiB dominated by the `Writer` output
+  buffer); wall times stay within shared-host noise (e.g. `-r tree` median
+  ~19.5 -> ~18.8 ms, `-o -r bigfile` ~100 -> ~97 ms, `-r bigfile` ~98.5 ms
+  both).
+- No output behavior changes: `bash scripts/test.sh` passes, `python3
+  scripts/differential.py --suite all` passes 1009/1009 and `bash
+  scripts/bench.sh --reps 3 --gate` passes all 16 workloads (sample ratios:
+  `literal_tree` 0.75x, `regex_tree` 1.17x, `ignore_tree` 0.91x,
+  `compressed_tree` 0.84x).
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3

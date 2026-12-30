@@ -101,11 +101,17 @@ namespace rgsearch
         int end;
     };
 
+    #def RIL_INLINE 8;
+
     struct RIntervalList
     {
         RInterval* items;
         int n;
         int cap;
+        // Phase 3 (doc/18): small inline storage avoids a heap allocation for
+        // the common case (one or a few colored replacement spans per line).
+        bool items_heap;
+        RInterval[8] inline_items;
     };
 
     // A match with optional capture slots, used by JSON and multiline
@@ -117,6 +123,9 @@ namespace rgsearch
         int slot_off;
     };
 
+    #def ML_INLINE_ITEMS 16;
+    #def ML_INLINE_SLOTS 64;
+
     struct MList
     {
         MRec* items;
@@ -125,6 +134,11 @@ namespace rgsearch
         int* slots;
         int scap;
         int ngroups;
+        // Phase 3 (doc/18): inline initial capacity with heap spill.
+        bool items_heap;
+        bool slots_heap;
+        MRec[16] inline_items;
+        int[64] inline_slots;
     };
 
     // A group of matches that share one output record / JSON event in
@@ -139,11 +153,16 @@ namespace rgsearch
         bool multi;
     };
 
+    #def CL_INLINE_ITEMS 16;
+
     struct ChunkList
     {
         Chunk* items;
         int n;
         int cap;
+        // Phase 3 (doc/18): inline initial capacity with heap spill.
+        bool items_heap;
+        Chunk[16] inline_items;
     };
 
     struct LineRec
@@ -310,6 +329,15 @@ namespace rgsearch
         LineStore ls_scratch;
         LineStore tmp_scratch;
         ByteBuf read_buf;
+        // Phase 3 (doc/18): per-worker scratch for replacement output,
+        // multiline/JSON match containers and the per-file line->chunk map.
+        ByteBuf repl_buf;
+        RIntervalList repl_iv;
+        ByteBuf ex_buf;
+        MList ml_scratch;
+        ChunkList cl_scratch;
+        int* line_chunk_scratch;
+        int line_chunk_cap;
     };
 
     // ------------------------------------------------------------------
@@ -1787,17 +1815,25 @@ namespace rgsearch
 
     def ril_init(RIntervalList* l) -> void
     {
-        l.items = (RInterval*)0;
+        l.items = @l.inline_items[0];
         l.n = 0;
-        l.cap = 0;
+        l.cap = RIL_INLINE;
+        l.items_heap = false;
+    };
+
+    // Clears a reusable interval list while keeping any spilled heap array.
+    def ril_reset(RIntervalList* l) -> void
+    {
+        l.n = 0;
     };
 
     def ril_free(RIntervalList* l) -> void
     {
-        if (l.items !== (RInterval*)0) { ffree((void*)l.items); };
-        l.items = (RInterval*)0;
+        if (l.items_heap) { ffree((void*)l.items); };
+        l.items = @l.inline_items[0];
         l.n = 0;
-        l.cap = 0;
+        l.cap = RIL_INLINE;
+        l.items_heap = false;
     };
 
     def ril_push_merge(RIntervalList* l, int s, int e) -> void
@@ -1820,9 +1856,10 @@ namespace rgsearch
                 ni[i].start = l.items[i].start;
                 ni[i].end = l.items[i].end;
             };
-            if (l.items !== (RInterval*)0) { ffree((void*)l.items); };
+            if (l.items_heap) { ffree((void*)l.items); };
             l.items = ni;
             l.cap = newcap;
+            l.items_heap = true;
         };
         l.items[l.n].start = s;
         l.items[l.n].end = e;
@@ -1831,23 +1868,33 @@ namespace rgsearch
 
     def ml_init(MList* ml) -> void
     {
-        ml.items = (MRec*)0;
+        ml.items = @ml.inline_items[0];
         ml.n = 0;
-        ml.cap = 0;
-        ml.slots = (int*)0;
-        ml.scap = 0;
+        ml.cap = ML_INLINE_ITEMS;
+        ml.slots = @ml.inline_slots[0];
+        ml.scap = ML_INLINE_SLOTS;
         ml.ngroups = 0;
+        ml.items_heap = false;
+        ml.slots_heap = false;
+    };
+
+    // Clears any previous matches while keeping spilled heap storage.
+    def ml_reset(MList* ml) -> void
+    {
+        ml.n = 0;
     };
 
     def ml_free(MList* ml) -> void
     {
-        if (ml.items !== (MRec*)0) { ffree((void*)ml.items); };
-        if (ml.slots !== (int*)0) { ffree((void*)ml.slots); };
+        if (ml.items_heap) { ffree((void*)ml.items); };
+        if (ml.slots_heap) { ffree((void*)ml.slots); };
         ml.items = (MRec*)0;
         ml.n = 0;
         ml.cap = 0;
         ml.slots = (int*)0;
         ml.scap = 0;
+        ml.items_heap = false;
+        ml.slots_heap = false;
     };
 
     def ml_reserve_slots(MList* ml, int need) -> bool
@@ -1862,9 +1909,10 @@ namespace rgsearch
         ns = (int*)fmalloc((size_t)newcap * (((sizeof(int) + 7) / 8)));
         if (ns == (int*)0) { return false; };
         for (i = 0; i < ml.scap; i++) { ns[i] = ml.slots[i]; };
-        if (ml.slots !== (int*)0) { ffree((void*)ml.slots); };
+        if (ml.slots_heap) { ffree((void*)ml.slots); };
         ml.slots = ns;
         ml.scap = newcap;
+        ml.slots_heap = true;
         return true;
     };
 
@@ -1883,9 +1931,10 @@ namespace rgsearch
                 ni[i].ge = ml.items[i].ge;
                 ni[i].slot_off = ml.items[i].slot_off;
             };
-            if (ml.items !== (MRec*)0) { ffree((void*)ml.items); };
+            if (ml.items_heap) { ffree((void*)ml.items); };
             ml.items = ni;
             ml.cap = newcap;
+            ml.items_heap = true;
         };
         ml.items[ml.n].gs = gs;
         ml.items[ml.n].ge = ge;
@@ -1916,7 +1965,7 @@ namespace rgsearch
         int[128] slots;
         int ng = 0;
         int ncopies;
-        ml_init(ml);
+        ml_reset(ml);
         ml.ngroups = mat_ngroups(m);
         ncopies = 0;
         if (want_slots) { ncopies = 2 * (ml.ngroups + 1); };
@@ -1937,17 +1986,25 @@ namespace rgsearch
 
     def cl_init(ChunkList* cl) -> void
     {
-        cl.items = (Chunk*)0;
+        cl.items = @cl.inline_items[0];
         cl.n = 0;
-        cl.cap = 0;
+        cl.cap = CL_INLINE_ITEMS;
+        cl.items_heap = false;
+    };
+
+    // Clears chunks while keeping any spilled heap array.
+    def cl_reset(ChunkList* cl) -> void
+    {
+        cl.n = 0;
     };
 
     def cl_free(ChunkList* cl) -> void
     {
-        if (cl.items !== (Chunk*)0) { ffree((void*)cl.items); };
+        if (cl.items_heap) { ffree((void*)cl.items); };
         cl.items = (Chunk*)0;
         cl.n = 0;
         cl.cap = 0;
+        cl.items_heap = false;
     };
 
     def cl_push(ChunkList* cl, int mf, int ml, int ls, int le, bool boundary, bool multi) -> int
@@ -1968,9 +2025,10 @@ namespace rgsearch
                 nc[i].boundary = cl.items[i].boundary;
                 nc[i].multi = cl.items[i].multi;
             };
-            if (cl.items !== (Chunk*)0) { ffree((void*)cl.items); };
+            if (cl.items_heap) { ffree((void*)cl.items); };
             cl.items = nc;
             cl.cap = newcap;
+            cl.items_heap = true;
         };
         cl.items[cl.n].m_first = mf;
         cl.items[cl.n].m_last = ml;
@@ -2031,7 +2089,7 @@ namespace rgsearch
         int ci;
         bool mm;
         Chunk* last;
-        cl_init(cl);
+        cl_reset(cl);
         for (i = 0; i < ml.n; i++)
         {
             int gs = ml.items[i].gs;
@@ -2834,8 +2892,8 @@ namespace rgsearch
         int before;
         int after;
         int upto;
-        ril_init(iv);
-        bb_init(out, len + 16);
+        ril_reset(iv);
+        bb_prepare_reuse(out, len + 16);
         while (mat_next_caps(m, hay, len, @pos, @last_end, @done, @sp, @slots[0], @ng))
         {
             upto = sp.start;
@@ -2931,12 +2989,8 @@ namespace rgsearch
 
     def emit_full_line_replaced(SearchState* st, byte* path, LineRec* ln, int col, bool has_col, i64 off, bool has_off) -> void
     {
-        ByteBuf out;
-        RIntervalList iv;
-        build_line_replaced(@st.m, ln.text, ln.len, st.o.replace, @out, @iv, span_is_positive(st));
-        emit_replaced_built(st, path, ln, @out, @iv, col, has_col, off, has_off);
-        bb_free(@out);
-        ril_free(@iv);
+        build_line_replaced(@st.m, ln.text, ln.len, st.o.replace, @st.repl_buf, @st.repl_iv, span_is_positive(st));
+        emit_replaced_built(st, path, ln, @st.repl_buf, @st.repl_iv, col, has_col, off, has_off);
     };
 
     // -o with -r: each match excerpt is its expanded replacement.
@@ -2952,15 +3006,14 @@ namespace rgsearch
         bool hl = span_is_positive(st);
         while (mat_next_caps(@st.m, ln.text, ln.len, @pos, @last_end, @done, @sp, @slots[0], @ng))
         {
-            ByteBuf ex;
             int col = sp.start + 1;
             i64 off = ln.file_offset + (i64)sp.start;
             int trimoff = 0;
             int tlen;
-            bb_init(@ex, 16);
-            rep_expand(@st.m, ln.text, ln.len, @slots[0], ng, o.replace, @ex);
-            if (o.trim) { trimoff = trim_len(ex.buf, ex.len); };
-            tlen = ex.len - trimoff;
+            bb_prepare_reuse(@st.ex_buf, 16);
+            rep_expand(@st.m, ln.text, ln.len, @slots[0], ng, o.replace, @st.ex_buf);
+            if (o.trim) { trimoff = trim_len(st.ex_buf.buf, st.ex_buf.len); };
+            tlen = st.ex_buf.len - trimoff;
             if (o.max_columns > 0 & tlen > o.max_columns)
             {
                 emit_prefix(st, path, ln.lineno, st.line_number, col, st.column_on, off, o.byte_offset, true);
@@ -2970,9 +3023,9 @@ namespace rgsearch
                 }
                 else
                 {
-                    int cutoff = utf8_prefix_len(ex.buf + trimoff, tlen, o.max_columns);
+                    int cutoff = utf8_prefix_len(st.ex_buf.buf + trimoff, tlen, o.max_columns);
                     if (hl) { style_start(@st.w, @st.colors.match); };
-                    w_bytes(@st.w, ex.buf + trimoff, cutoff);
+                    w_bytes(@st.w, st.ex_buf.buf + trimoff, cutoff);
                     if (hl) { style_end(@st.w); };
                     w_puts(@st.w, " [... 0 more matches]");
                 };
@@ -2982,11 +3035,10 @@ namespace rgsearch
             {
                 emit_prefix(st, path, ln.lineno, st.line_number, col, st.column_on, off, o.byte_offset, true);
                 if (hl) { style_start(@st.w, @st.colors.match); };
-                w_bytes(@st.w, ex.buf + trimoff, tlen);
+                w_bytes(@st.w, st.ex_buf.buf + trimoff, tlen);
                 if (hl) { style_end(@st.w); };
                 out_term(st, ln.had_cr);
             };
-            bb_free(@ex);
         };
     };
 
@@ -3124,8 +3176,6 @@ namespace rgsearch
                 };
                 if (repl_pos)
                 {
-                    ByteBuf rout;
-                    RIntervalList riv;
                     int vpos = 0;
                     int vlast = -1;
                     bool vdone = false;
@@ -3133,20 +3183,16 @@ namespace rgsearch
                     int[128] vslots;
                     int vng = 0;
                     int delta = 0;
-                    build_line_replaced(@st.m, ln.text, ln.len, o.replace, @rout, @riv, span_is_positive(st));
+                    build_line_replaced(@st.m, ln.text, ln.len, o.replace, @st.repl_buf, @st.repl_iv, span_is_positive(st));
                     while (mat_next_caps(@st.m, ln.text, ln.len, @vpos, @vlast, @vdone, @vsp, @vslots[0], @vng))
                     {
-                        ByteBuf vexp;
                         int vcol = vsp.start + delta + 1;
                         i64 voff = ln.file_offset + (i64)vsp.start;
-                        bb_init(@vexp, 16);
-                        rep_expand(@st.m, ln.text, ln.len, @vslots[0], vng, o.replace, @vexp);
-                        emit_replaced_built(st, path, ln, @rout, @riv, vcol, true, voff, o.byte_offset);
-                        delta = delta + vexp.len - (vsp.end - vsp.start);
-                        bb_free(@vexp);
+                        bb_prepare_reuse(@st.ex_buf, 16);
+                        rep_expand(@st.m, ln.text, ln.len, @vslots[0], vng, o.replace, @st.ex_buf);
+                        emit_replaced_built(st, path, ln, @st.repl_buf, @st.repl_iv, vcol, true, voff, o.byte_offset);
+                        delta = delta + st.ex_buf.len - (vsp.end - vsp.start);
                     };
-                    bb_free(@rout);
-                    ril_free(@riv);
                     return;
                 };
                 for (i = 0; i < ln.span_cnt; i++)
@@ -3232,6 +3278,72 @@ namespace rgsearch
         int end;
     };
 
+    // Phase 3 (doc/18): group ranges live inline for the common case and spill
+    // to fmalloc'd storage only when a file has more than GROUP_INLINE groups.
+    #def GROUP_INLINE 32;
+
+    struct GroupList
+    {
+        Group* items;
+        int n;
+        int cap;
+        bool spilled;
+        Group[32] inline_items;
+    };
+
+    def gl_init(GroupList* gl) -> void
+    {
+        gl.items = @gl.inline_items[0];
+        gl.n = 0;
+        gl.cap = GROUP_INLINE;
+        gl.spilled = false;
+    };
+
+    def gl_free(GroupList* gl) -> void
+    {
+        if (gl.spilled) { ffree((void*)gl.items); };
+        gl.items = @gl.inline_items[0];
+        gl.n = 0;
+        gl.cap = GROUP_INLINE;
+        gl.spilled = false;
+    };
+
+    // Appends [s, e], merging with the previous group when the ranges touch.
+    def gl_add(GroupList* gl, int s, int e) -> void
+    {
+        Group* ngr;
+        int k;
+        if (gl.n == 0)
+        {
+            gl.items[0].start = s;
+            gl.items[0].end = e;
+            gl.n = 1;
+            return;
+        };
+        if (s <= gl.items[gl.n - 1].end + 1)
+        {
+            if (e > gl.items[gl.n - 1].end) { gl.items[gl.n - 1].end = e; };
+            return;
+        };
+        if (gl.n >= gl.cap)
+        {
+            int newcap = gl.cap * 2;
+            ngr = (Group*)fmalloc((size_t)newcap * (((sizeof(Group) + 7) / 8)));
+            for (k = 0; k < gl.n; k++)
+            {
+                ngr[k].start = gl.items[k].start;
+                ngr[k].end = gl.items[k].end;
+            };
+            if (gl.spilled) { ffree((void*)gl.items); };
+            gl.items = ngr;
+            gl.cap = newcap;
+            gl.spilled = true;
+        };
+        gl.items[gl.n].start = s;
+        gl.items[gl.n].end = e;
+        gl.n = gl.n + 1;
+    };
+
     def emit_store_output(SearchState* st, byte* path, LineStore* ls) -> void
     {
         Options* o = st.o;
@@ -3253,11 +3365,9 @@ namespace rgsearch
         };
         if (st.before > 0 | st.after > 0)
         {
-            Group* groups;
-            int ng = 0;
-            int gcap = 16;
+            GroupList gl;
             int cur;
-            groups = (Group*)fmalloc((size_t)gcap * (((sizeof(Group) + 7) / 8)));
+            gl_init(@gl);
             if (ls.sparse_ctx)
             {
                 // Phase 4 sparse context store: records carry absolute line
@@ -3269,47 +3379,18 @@ namespace rgsearch
                     int gs = ls.lines[i].lineno - st.before;
                     int ge = ls.lines[i].lineno + st.after;
                     if (gs < 1) { gs = 1; };
-                    if (ng == 0)
-                    {
-                        groups[0].start = gs;
-                        groups[0].end = ge;
-                        ng = 1;
-                    }
-                    elif (gs <= groups[ng - 1].end + 1)
-                    {
-                        if (ge > groups[ng - 1].end) { groups[ng - 1].end = ge; };
-                    }
-                    else
-                    {
-                        if (ng >= gcap)
-                        {
-                            int newcap = gcap * 2;
-                            Group* ngr = (Group*)fmalloc((size_t)newcap * (((sizeof(Group) + 7) / 8)));
-                            int k;
-                            for (k = 0; k < ng; k++)
-                            {
-                                ngr[k].start = groups[k].start;
-                                ngr[k].end = groups[k].end;
-                            };
-                            ffree((void*)groups);
-                            groups = ngr;
-                            gcap = newcap;
-                        };
-                        groups[ng].start = gs;
-                        groups[ng].end = ge;
-                        ng++;
-                    };
+                    gl_add(@gl, gs, ge);
                 };
                 int rptr = 0;
-                for (cur = 0; cur < ng; cur++)
+                for (cur = 0; cur < gl.n; cur++)
                 {
                     bool any = false;
                     int j;
                     int gstart;
                     int gend;
-                    while (rptr < ls.n & ls.lines[rptr].lineno < groups[cur].start) { rptr++; };
+                    while (rptr < ls.n & ls.lines[rptr].lineno < gl.items[cur].start) { rptr++; };
                     gstart = rptr;
-                    while (rptr < ls.n & ls.lines[rptr].lineno <= groups[cur].end) { rptr++; };
+                    while (rptr < ls.n & ls.lines[rptr].lineno <= gl.items[cur].end) { rptr++; };
                     gend = rptr;
                     for (j = gstart; j < gend; j++)
                     {
@@ -3326,7 +3407,7 @@ namespace rgsearch
                     };
                     st.any_group_printed = true;
                 };
-                if (groups !== (Group*)0) { ffree((void*)groups); };
+                gl_free(@gl);
                 return;
             };
             for (i = 0; i < ls.n; i++)
@@ -3336,49 +3417,20 @@ namespace rgsearch
                 int ge = i + st.after;
                 if (gs < 0) { gs = 0; };
                 if (ge >= ls.n) { ge = ls.n - 1; };
-                if (ng == 0)
-                {
-                    groups[0].start = gs;
-                    groups[0].end = ge;
-                    ng = 1;
-                }
-                elif (gs <= groups[ng - 1].end + 1)
-                {
-                    if (ge > groups[ng - 1].end) { groups[ng - 1].end = ge; };
-                }
-                else
-                {
-                    if (ng >= gcap)
-                    {
-                        int newcap = gcap * 2;
-                        Group* ngr = (Group*)fmalloc((size_t)newcap * (((sizeof(Group) + 7) / 8)));
-                        int k;
-                        for (k = 0; k < ng; k++)
-                        {
-                            ngr[k].start = groups[k].start;
-                            ngr[k].end = groups[k].end;
-                        };
-                        ffree((void*)groups);
-                        groups = ngr;
-                        gcap = newcap;
-                    };
-                    groups[ng].start = gs;
-                    groups[ng].end = ge;
-                    ng++;
-                };
+                gl_add(@gl, gs, ge);
             };
-            for (cur = 0; cur < ng; cur++)
+            for (cur = 0; cur < gl.n; cur++)
             {
                 bool any = false;
                 int j;
-                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                for (j = gl.items[cur].start; j <= gl.items[cur].end; j++)
                 {
                     bool ism = ls.lines[j].matched;
                     if (line_will_emit(st, @ls.lines[j], ism)) { any = true; break; };
                 };
                 if (!any) { continue; };
                 if (st.any_group_printed & st.separators_active) { emit_separator(st); };
-                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                for (j = gl.items[cur].start; j <= gl.items[cur].end; j++)
                 {
                     bool ism = ls.lines[j].matched;
                     if (line_will_emit(st, @ls.lines[j], ism))
@@ -3388,7 +3440,7 @@ namespace rgsearch
                 };
                 st.any_group_printed = true;
             };
-            if (groups !== (Group*)0) { ffree((void*)groups); };
+            gl_free(@gl);
             return;
         };
         for (i = 0; i < ls.n; i++)
@@ -3412,8 +3464,8 @@ namespace rgsearch
         int before;
         int after;
         int* sl;
-        ril_init(iv);
-        bb_init(out, cend - cstart + 16);
+        ril_reset(iv);
+        bb_prepare_reuse(out, cend - cstart + 16);
         for (i = mf; i <= mlast & i < ml.n; i++)
         {
             gs = ml.items[i].gs;
@@ -3487,8 +3539,6 @@ namespace rgsearch
         Options* o = st.o;
         Chunk* ck = @cl.items[ci];
         LineRec tmp;
-        ByteBuf out;
-        RIntervalList iv;
         int cstart;
         int cend;
         int i;
@@ -3512,13 +3562,12 @@ namespace rgsearch
         {
             for (i = ck.m_first; i <= ck.m_last & i < ml.n; i++)
             {
-                ByteBuf ex;
                 int gs = ml.items[i].gs;
                 int li = ls_line_at(ls, gs);
                 int trimoff = 0;
                 int tlen;
                 int* sl;
-                bb_init(@ex, 16);
+                bb_prepare_reuse(@st.ex_buf, 16);
                 if (ml.items[i].slot_off >= 0) { sl = ml.slots + ml.items[i].slot_off; }
                 else
                 {
@@ -3527,21 +3576,20 @@ namespace rgsearch
                     for (zi = 0; zi < 128; zi++) { zsl[zi] = -1; };
                     sl = @zsl[0];
                 };
-                rep_expand(@st.m, src, src_len, sl, ml.ngroups, o.replace, @ex);
-                if (o.trim) { trimoff = trim_len(ex.buf, ex.len); };
-                tlen = ex.len - trimoff;
+                rep_expand(@st.m, src, src_len, sl, ml.ngroups, o.replace, @st.ex_buf);
+                if (o.trim) { trimoff = trim_len(st.ex_buf.buf, st.ex_buf.len); };
+                tlen = st.ex_buf.len - trimoff;
                 col = gs - (int)ls.lines[li].file_offset + 1;
                 emit_prefix(st, path, ls.lines[li].lineno, st.line_number, col, st.column_on, (i64)gs, o.byte_offset, true);
                 if (hl) { style_start(@st.w, @st.colors.match); };
-                w_bytes(@st.w, ex.buf + trimoff, tlen);
+                w_bytes(@st.w, st.ex_buf.buf + trimoff, tlen);
                 if (hl) { style_end(@st.w); };
                 out_term(st, ls.lines[li].had_cr);
-                bb_free(@ex);
             };
             return;
         };
-        build_chunk_replaced(@st.m, src, src_len, cstart, cend, ml, ck.m_first, ck.m_last, o.replace, @out, @iv, hl);
-        strip_chunk_term(ls, src, line_e, @out, @iv);
+        build_chunk_replaced(@st.m, src, src_len, cstart, cend, ml, ck.m_first, ck.m_last, o.replace, @st.repl_buf, @st.repl_iv, hl);
+        strip_chunk_term(ls, src, line_e, @st.repl_buf, @st.repl_iv);
         first_gs = ml.items[ck.m_first].gs;
         col = first_gs - lstart + 1;
         if (o.vimgrep)
@@ -3550,7 +3598,6 @@ namespace rgsearch
             for (i = ck.m_first; i <= ck.m_last & i < ml.n; i++)
             {
                 int mcol = ml.items[i].gs - lstart + mdelta + 1;
-                ByteBuf mexp;
                 int* msl;
                 if (ml.items[i].slot_off >= 0) { msl = ml.slots + ml.items[i].slot_off; }
                 else
@@ -3560,19 +3607,37 @@ namespace rgsearch
                     for (mzi = 0; mzi < 128; mzi++) { mzsl[mzi] = -1; };
                     msl = @mzsl[0];
                 };
-                bb_init(@mexp, 16);
-                rep_expand(@st.m, src, src_len, msl, ml.ngroups, o.replace, @mexp);
-                emit_replaced_built(st, path, @tmp, @out, @iv, mcol, true, (i64)ml.items[i].gs, o.byte_offset);
-                mdelta = mdelta + mexp.len - (ml.items[i].ge - ml.items[i].gs);
-                bb_free(@mexp);
+                bb_prepare_reuse(@st.ex_buf, 16);
+                rep_expand(@st.m, src, src_len, msl, ml.ngroups, o.replace, @st.ex_buf);
+                emit_replaced_built(st, path, @tmp, @st.repl_buf, @st.repl_iv, mcol, true, (i64)ml.items[i].gs, o.byte_offset);
+                mdelta = mdelta + st.ex_buf.len - (ml.items[i].ge - ml.items[i].gs);
             };
         }
         else
         {
-            emit_replaced_built(st, path, @tmp, @out, @iv, col, st.column_on, (i64)cstart, o.byte_offset);
+            emit_replaced_built(st, path, @tmp, @st.repl_buf, @st.repl_iv, col, st.column_on, (i64)cstart, o.byte_offset);
         };
-        bb_free(@out);
-        ril_free(@iv);
+    };
+
+    // Per-worker line->chunk map scratch; grows only when a file has more
+    // lines than any previous file on this worker.
+    def st_line_chunk(SearchState* st, int n) -> int*
+    {
+        int newcap;
+        int* nb;
+        if (st.line_chunk_scratch !== (int*)0 & n <= st.line_chunk_cap)
+        {
+            return st.line_chunk_scratch;
+        };
+        newcap = st.line_chunk_cap;
+        if (newcap < 64) { newcap = 64; };
+        while (newcap < n) { newcap = newcap * 2; };
+        nb = (int*)fmalloc((size_t)newcap * (((sizeof(int) + 7) / 8)));
+        if (nb == (int*)0) { return (int*)0; };
+        if (st.line_chunk_scratch !== (int*)0) { ffree((void*)st.line_chunk_scratch); };
+        st.line_chunk_scratch = nb;
+        st.line_chunk_cap = newcap;
+        return nb;
     };
 
     // Multiline replacement output path: each chunk is one record (cross-line
@@ -3581,16 +3646,16 @@ namespace rgsearch
     def emit_store_output_ml_replaced(SearchState* st, byte* path, LineStore* ls, byte* src, int src_len) -> void
     {
         Options* o = st.o;
-        MList ml;
-        ChunkList cl;
+        MList* ml = @st.ml_scratch;
+        ChunkList* cl = @st.cl_scratch;
         int* line_chunk;
         int i;
         int ci;
         int j;
         if (ls.n == 0) { return; };
-        collect_matches(@st.m, src, src_len, true, @ml);
-        build_chunks(@ml, ls, src, src_len, o, @cl);
-        line_chunk = (int*)fmalloc((size_t)ls.n * (((sizeof(int) + 7) / 8)));
+        collect_matches(@st.m, src, src_len, true, ml);
+        build_chunks(ml, ls, src, src_len, o, cl);
+        line_chunk = st_line_chunk(st, ls.n);
         for (i = 0; i < ls.n; i++) { line_chunk[i] = -1; };
         for (ci = 0; ci < cl.n; ci++)
         {
@@ -3607,7 +3672,7 @@ namespace rgsearch
                 ci = line_chunk[i];
                 if (ci >= 0)
                 {
-                    if (i == cl.items[ci].line_s) { emit_ml_chunk_replaced(st, path, ls, src, src_len, @ml, @cl, ci); st.any_group_printed = true; };
+                    if (i == cl.items[ci].line_s) { emit_ml_chunk_replaced(st, path, ls, src, src_len, ml, cl, ci); st.any_group_printed = true; };
                     continue;
                 };
                 if (line_will_emit(st, @ls.lines[i], false))
@@ -3619,11 +3684,9 @@ namespace rgsearch
         }
         else if (st.before > 0 | st.after > 0)
         {
-            Group* groups;
-            int ng = 0;
-            int gcap = 16;
+            GroupList gl;
             int cur;
-            groups = (Group*)fmalloc((size_t)gcap * (((sizeof(Group) + 7) / 8)));
+            gl_init(@gl);
             for (i = 0; i < ls.n; i++)
             {
                 if (!ls.lines[i].matched) { continue; };
@@ -3631,53 +3694,24 @@ namespace rgsearch
                 int ge2 = i + st.after;
                 if (gs2 < 0) { gs2 = 0; };
                 if (ge2 >= ls.n) { ge2 = ls.n - 1; };
-                if (ng == 0)
-                {
-                    groups[0].start = gs2;
-                    groups[0].end = ge2;
-                    ng = 1;
-                }
-                else if (gs2 <= groups[ng - 1].end + 1)
-                {
-                    if (ge2 > groups[ng - 1].end) { groups[ng - 1].end = ge2; };
-                }
-                else
-                {
-                    if (ng >= gcap)
-                    {
-                        int newcap2 = gcap * 2;
-                        Group* ngr = (Group*)fmalloc((size_t)newcap2 * (((sizeof(Group) + 7) / 8)));
-                        int k2;
-                        for (k2 = 0; k2 < ng; k2++)
-                        {
-                            ngr[k2].start = groups[k2].start;
-                            ngr[k2].end = groups[k2].end;
-                        };
-                        ffree((void*)groups);
-                        groups = ngr;
-                        gcap = newcap2;
-                    };
-                    groups[ng].start = gs2;
-                    groups[ng].end = ge2;
-                    ng++;
-                };
+                gl_add(@gl, gs2, ge2);
             };
-            for (cur = 0; cur < ng; cur++)
+            for (cur = 0; cur < gl.n; cur++)
             {
                 bool any = false;
                 bool skipgrp = true;
-                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                for (j = gl.items[cur].start; j <= gl.items[cur].end; j++)
                 {
                     if (ls.lines[j].matched | line_chunk[j] >= 0) { any = true; skipgrp = false; };
                 };
                 if (skipgrp & !any) { continue; };
                 if (st.any_group_printed & st.separators_active) { emit_separator(st); };
-                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                for (j = gl.items[cur].start; j <= gl.items[cur].end; j++)
                 {
                     ci = line_chunk[j];
                     if (ci >= 0)
                     {
-                        if (j == cl.items[ci].line_s) { emit_ml_chunk_replaced(st, path, ls, src, src_len, @ml, @cl, ci); };
+                        if (j == cl.items[ci].line_s) { emit_ml_chunk_replaced(st, path, ls, src, src_len, ml, cl, ci); };
                         continue;
                     };
                     if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched))
@@ -3687,7 +3721,7 @@ namespace rgsearch
                 };
                 st.any_group_printed = true;
             };
-            if (groups !== (Group*)0) { ffree((void*)groups); };
+            gl_free(@gl);
         }
         else
         {
@@ -3696,14 +3730,11 @@ namespace rgsearch
                 ci = line_chunk[i];
                 if (ci >= 0 & i == cl.items[ci].line_s)
                 {
-                    emit_ml_chunk_replaced(st, path, ls, src, src_len, @ml, @cl, ci);
+                    emit_ml_chunk_replaced(st, path, ls, src, src_len, ml, cl, ci);
                     st.any_group_printed = true;
                 };
             };
         };
-        if (line_chunk !== (int*)0) { ffree((void*)line_chunk); };
-        cl_free(@cl);
-        ml_free(@ml);
     };
 
     // ------------------------------------------------------------------
@@ -4085,10 +4116,7 @@ namespace rgsearch
         Options* o = st.o;
         int i;
         int j;
-        int ng;
-        int gcap;
         int cur;
-        Group* groups;
         if (ls.n == 0) { return; };
         if (o.passthru)
         {
@@ -4100,9 +4128,8 @@ namespace rgsearch
         };
         if (st.before > 0 | st.after > 0)
         {
-            ng = 0;
-            gcap = 16;
-            groups = (Group*)fmalloc((size_t)gcap * (((sizeof(Group) + 7) / 8)));
+            GroupList gl;
+            gl_init(@gl);
             for (i = 0; i < ls.n; i++)
             {
                 if (!ls.lines[i].matched) { continue; };
@@ -4110,45 +4137,16 @@ namespace rgsearch
                 int ge2 = i + st.after;
                 if (gs2 < 0) { gs2 = 0; };
                 if (ge2 >= ls.n) { ge2 = ls.n - 1; };
-                if (ng == 0)
-                {
-                    groups[0].start = gs2;
-                    groups[0].end = ge2;
-                    ng = 1;
-                }
-                else if (gs2 <= groups[ng - 1].end + 1)
-                {
-                    if (ge2 > groups[ng - 1].end) { groups[ng - 1].end = ge2; };
-                }
-                else
-                {
-                    if (ng >= gcap)
-                    {
-                        int newcap2 = gcap * 2;
-                        Group* ngr = (Group*)fmalloc((size_t)newcap2 * (((sizeof(Group) + 7) / 8)));
-                        int k2;
-                        for (k2 = 0; k2 < ng; k2++)
-                        {
-                            ngr[k2].start = groups[k2].start;
-                            ngr[k2].end = groups[k2].end;
-                        };
-                        ffree((void*)groups);
-                        groups = ngr;
-                        gcap = newcap2;
-                    };
-                    groups[ng].start = gs2;
-                    groups[ng].end = ge2;
-                    ng++;
-                };
+                gl_add(@gl, gs2, ge2);
             };
-            for (cur = 0; cur < ng; cur++)
+            for (cur = 0; cur < gl.n; cur++)
             {
-                for (j = groups[cur].start; j <= groups[cur].end; j++)
+                for (j = gl.items[cur].start; j <= gl.items[cur].end; j++)
                 {
                     json_emit_line_event(st, path, ls, src, j, ls.lines[j].matched, began);
                 };
             };
-            if (groups !== (Group*)0) { ffree((void*)groups); };
+            gl_free(@gl);
             return;
         };
         for (i = 0; i < ls.n; i++)
@@ -4165,16 +4163,13 @@ namespace rgsearch
         bool ml_positive = st.m.multiline & !st.m.invert;
         bool has_bin = binary & !text_mode;
         i64 base;
-        MList ml;
-        ChunkList cl;
+        MList* ml = @st.ml_scratch;
+        ChunkList* cl = @st.cl_scratch;
         int* line_chunk;
         int i;
         int j;
         int ci;
-        int ng;
-        int gcap;
         int cur;
-        Group* groups;
         base = st.w.counted;
         if (ls.n == 0) { return false; };
         if (st.quiet)
@@ -4183,9 +4178,9 @@ namespace rgsearch
         };
         if (ml_positive)
         {
-            collect_matches(@st.m, src, src_len, o.replace !== (byte*)0, @ml);
-            build_chunks(@ml, ls, src, src_len, o, @cl);
-            line_chunk = (int*)fmalloc((size_t)ls.n * (((sizeof(int) + 7) / 8)));
+            collect_matches(@st.m, src, src_len, o.replace !== (byte*)0, ml);
+            build_chunks(ml, ls, src, src_len, o, cl);
+            line_chunk = st_line_chunk(st, ls.n);
             for (i = 0; i < ls.n; i++) { line_chunk[i] = -1; };
             for (ci = 0; ci < cl.n; ci++)
             {
@@ -4203,7 +4198,7 @@ namespace rgsearch
                     {
                         if (i == cl.items[ci].line_s)
                         {
-                            json_emit_chunk_event(st, path, ls, src, src_len, @ml, @cl, ci, @began);
+                            json_emit_chunk_event(st, path, ls, src, src_len, ml, cl, ci, @began);
                         };
                         continue;
                     };
@@ -4212,9 +4207,8 @@ namespace rgsearch
             }
             else if (st.before > 0 | st.after > 0)
             {
-                ng = 0;
-                gcap = 16;
-                groups = (Group*)fmalloc((size_t)gcap * (((sizeof(Group) + 7) / 8)));
+                GroupList gl;
+                gl_init(@gl);
                 for (i = 0; i < ls.n; i++)
                 {
                     if (!ls.lines[i].matched) { continue; };
@@ -4222,54 +4216,25 @@ namespace rgsearch
                     int ge2 = i + st.after;
                     if (gs2 < 0) { gs2 = 0; };
                     if (ge2 >= ls.n) { ge2 = ls.n - 1; };
-                    if (ng == 0)
-                    {
-                        groups[0].start = gs2;
-                        groups[0].end = ge2;
-                        ng = 1;
-                    }
-                    else if (gs2 <= groups[ng - 1].end + 1)
-                    {
-                        if (ge2 > groups[ng - 1].end) { groups[ng - 1].end = ge2; };
-                    }
-                    else
-                    {
-                        if (ng >= gcap)
-                        {
-                            int newcap3 = gcap * 2;
-                            Group* ngr3 = (Group*)fmalloc((size_t)newcap3 * (((sizeof(Group) + 7) / 8)));
-                            int k3;
-                            for (k3 = 0; k3 < ng; k3++)
-                            {
-                                ngr3[k3].start = groups[k3].start;
-                                ngr3[k3].end = groups[k3].end;
-                            };
-                            ffree((void*)groups);
-                            groups = ngr3;
-                            gcap = newcap3;
-                        };
-                        groups[ng].start = gs2;
-                        groups[ng].end = ge2;
-                        ng++;
-                    };
+                    gl_add(@gl, gs2, ge2);
                 };
-                for (cur = 0; cur < ng; cur++)
+                for (cur = 0; cur < gl.n; cur++)
                 {
-                    for (j = groups[cur].start; j <= groups[cur].end; j++)
+                    for (j = gl.items[cur].start; j <= gl.items[cur].end; j++)
                     {
                         ci = line_chunk[j];
                         if (ci >= 0)
                         {
                             if (j == cl.items[ci].line_s)
                             {
-                                json_emit_chunk_event(st, path, ls, src, src_len, @ml, @cl, ci, @began);
+                                json_emit_chunk_event(st, path, ls, src, src_len, ml, cl, ci, @began);
                             };
                             continue;
                         };
                         json_emit_line_event(st, path, ls, src, j, ls.lines[j].matched, @began);
                     };
                 };
-                if (groups !== (Group*)0) { ffree((void*)groups); };
+                gl_free(@gl);
             }
             else
             {
@@ -4278,13 +4243,10 @@ namespace rgsearch
                     ci = line_chunk[i];
                     if (ci >= 0 & i == cl.items[ci].line_s)
                     {
-                        json_emit_chunk_event(st, path, ls, src, src_len, @ml, @cl, ci, @began);
+                        json_emit_chunk_event(st, path, ls, src, src_len, ml, cl, ci, @began);
                     };
                 };
             };
-            if (line_chunk !== (int*)0) { ffree((void*)line_chunk); };
-            cl_free(@cl);
-            ml_free(@ml);
         }
         else
         {
@@ -4749,9 +4711,7 @@ namespace rgsearch
     // emit_store_output groups them by line number).
     def sparse_context_collect(SearchState* st, LineStore* tmp, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
     {
-        Group* ranges;
-        int ng = 0;
-        int gcap = 16;
+        GroupList rgl;
         int i;
         int gs;
         int ge;
@@ -4777,48 +4737,20 @@ namespace rgsearch
             *fm = false;
             return;
         };
-        ranges = (Group*)malloc((size_t)gcap * (((sizeof(Group) + 7) / 8)));
+        gl_init(@rgl);
         for (i = 0; i < tmp.n; i++)
         {
             gs = tmp.lines[i].lineno - st.before;
             if (gs < 1) { gs = 1; };
             ge = tmp.lines[i].lineno + st.after;
-            if (ng == 0)
-            {
-                ranges[0].start = gs;
-                ranges[0].end = ge;
-                ng = 1;
-            }
-            elif (gs <= ranges[ng - 1].end + 1)
-            {
-                if (ge > ranges[ng - 1].end) { ranges[ng - 1].end = ge; };
-            }
-            else
-            {
-                if (ng >= gcap)
-                {
-                    int newcap = gcap * 2;
-                    Group* nr = (Group*)malloc((size_t)newcap * (((sizeof(Group) + 7) / 8)));
-                    for (k = 0; k < ng; k++)
-                    {
-                        nr[k].start = ranges[k].start;
-                        nr[k].end = ranges[k].end;
-                    };
-                    free((void*)ranges);
-                    ranges = nr;
-                    gcap = newcap;
-                };
-                ranges[ng].start = gs;
-                ranges[ng].end = ge;
-                ng++;
-            };
+            gl_add(@rgl, gs, ge);
         };
-        while (cur_off < len & ri < ng)
+        while (cur_off < len & ri < rgl.n)
         {
             line_bounds(src, len, cur_off, o, @raw_len, @content_len, @had_cr);
-            while (ri < ng & lineno > ranges[ri].end) { ri++; };
-            if (ri >= ng) { break; };
-            if (lineno >= ranges[ri].start)
+            while (ri < rgl.n & lineno > rgl.items[ri].end) { ri++; };
+            if (ri >= rgl.n) { break; };
+            if (lineno >= rgl.items[ri].start)
             {
                 idx = ls_add_line(ls, src + cur_off, content_len, lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
                 is_matched = false;
@@ -4848,7 +4780,7 @@ namespace rgsearch
             cur_off = cur_off + raw_len;
             lineno++;
         };
-        free((void*)ranges);
+        gl_free(@rgl);
         *cl = lc;
         *cm = mc;
         *fm = lc > 0;
@@ -5383,6 +5315,38 @@ namespace rgsearch
         st.separators_active = (st.before > 0 | st.after > 0) & !o.passthru;
     };
 
+    // Phase 3 (doc/18): per-worker scratch initialization/teardown. Done once
+    // per worker (not in init_state, which runs per file) so grown scratch
+    // storage persists across files.
+    def init_state_scratch(SearchState* st) -> void
+    {
+        ls_init(@st.ls_scratch);
+        ls_init(@st.tmp_scratch);
+        bb_empty(@st.read_buf);
+        bb_empty(@st.repl_buf);
+        ril_init(@st.repl_iv);
+        bb_empty(@st.ex_buf);
+        ml_init(@st.ml_scratch);
+        cl_init(@st.cl_scratch);
+        st.line_chunk_scratch = (int*)0;
+        st.line_chunk_cap = 0;
+    };
+
+    def free_state_scratch(SearchState* st) -> void
+    {
+        ls_free(@st.ls_scratch);
+        ls_free(@st.tmp_scratch);
+        bb_free(@st.read_buf);
+        bb_free(@st.repl_buf);
+        ril_free(@st.repl_iv);
+        bb_free(@st.ex_buf);
+        ml_free(@st.ml_scratch);
+        cl_free(@st.cl_scratch);
+        if (st.line_chunk_scratch !== (int*)0) { ffree((void*)st.line_chunk_scratch); };
+        st.line_chunk_scratch = (int*)0;
+        st.line_chunk_cap = 0;
+    };
+
     // ------------------------------------------------------------------
     // Step 14: parallel per-file search workers with ordered flushing.
     // Workers pull file indices from a shared queue bounded to a window
@@ -5507,9 +5471,7 @@ namespace rgsearch
         ParResult* r;
         bool ok;
         bool first_task = true;
-        ls_init(@lst.ls_scratch);
-        ls_init(@lst.tmp_scratch);
-        bb_empty(@lst.read_buf);
+        init_state_scratch(@lst);
         ok = mat_compile(@m, o, @err[0], 512);
         if (!ok)
         {
@@ -5580,9 +5542,7 @@ namespace rgsearch
             mutex_unlock(sh.mu);
         };
         mat_free(@m);
-        ls_free(@lst.ls_scratch);
-        ls_free(@lst.tmp_scratch);
-        bb_free(@lst.read_buf);
+        free_state_scratch(@lst);
         return (void*)0;
     };
 
@@ -5882,9 +5842,7 @@ namespace rgsearch
         elif (n_entries == 1 & !entries[0].explicit_root) { auto_show = true; };
 
         init_state(@st, o, @m);
-        ls_init(@st.ls_scratch);
-        ls_init(@st.tmp_scratch);
-        bb_empty(@st.read_buf);
+        init_state_scratch(@st);
         st.t_total_start_ns = t0;
         st.t_search_start_ns = now_ns();
         st.errors = walk_errors;
@@ -5957,9 +5915,7 @@ namespace rgsearch
         {
             w_free(@st.errw);
             w_free(@st.w);
-            ls_free(@st.ls_scratch);
-            ls_free(@st.tmp_scratch);
-            bb_free(@st.read_buf);
+            free_state_scratch(@st);
             pathlist_free(@pl);
             mat_free(@m);
             return 1;
@@ -5972,9 +5928,7 @@ namespace rgsearch
             {
                 w_free(@st.errw);
                 w_free(@st.w);
-                ls_free(@st.ls_scratch);
-                ls_free(@st.tmp_scratch);
-                bb_free(@st.read_buf);
+                free_state_scratch(@st);
                 pathlist_free(@pl);
                 mat_free(@m);
                 return 1;
@@ -5988,9 +5942,7 @@ namespace rgsearch
             {
                 w_free(@st.errw);
                 w_free(@st.w);
-                ls_free(@st.ls_scratch);
-                ls_free(@st.tmp_scratch);
-                bb_free(@st.read_buf);
+                free_state_scratch(@st);
                 pathlist_free(@pl);
                 mat_free(@m);
                 return 1;
@@ -5999,9 +5951,7 @@ namespace rgsearch
         w_flush(@st.w);
         w_free(@st.errw);
         w_free(@st.w);
-        ls_free(@st.ls_scratch);
-        ls_free(@st.tmp_scratch);
-        bb_free(@st.read_buf);
+        free_state_scratch(@st);
         pathlist_free(@pl);
         mat_free(@m);
 
