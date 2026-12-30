@@ -2,28 +2,30 @@
 
 ## Current comparison
 
-Latest `bash scripts/bench.sh --reps 3 --gate` run on commit `0840354`
+Latest `bash scripts/bench.sh --reps 5 --gate` run on commit `0dde356`
 (Linux x86-64, 4 logical CPUs, warm page cache; median wall time and peak
 RSS, all 16 workloads, all gates pass):
 
 | Workload | rg ms | our ms | ratio | rg RSS KiB | our RSS KiB |
 |---|---:|---:|---:|---:|---:|
-| literal_big | 11 | 20 | 1.77x | 40472 | 36696 |
-| literal_tree | 13 | 13 | 0.97x | 6992 | 3288 |
-| fixed_big | 16 | 11 | 0.70x | 40260 | 36696 |
-| fixed_multi_tree | 14 | 11 | 0.84x | 6948 | 3416 |
-| fixed_sel_big | 28 | 28 | 1.01x | 40456 | 36696 |
-| regex_alt_big | 47 | 56 | 1.20x | 40452 | 38360 |
-| regex_mid_big | 20 | 39 | 1.99x | 40468 | 37208 |
-| regex_big | 18 | 23 | 1.32x | 40408 | 37336 |
-| regex_tree | 12 | 11 | 0.90x | 6720 | 3416 |
-| invert_big | 52 | 30 | 0.58x | 40496 | 37208 |
-| invert_count_big | 33 | 17 | 0.51x | 40340 | 37080 |
-| context_big | 25 | 36 | 1.44x | 40472 | 38360 |
-| nomatch_big | 11 | 18 | 1.54x | 40492 | 36568 |
-| ignore_tree | 14 | 7 | 0.51x | 6856 | 3288 |
-| binary_big | 9 | 7 | 0.79x | 23296 | 19544 |
-| compressed_tree | 21 | 18 | 0.85x | 6912 | 4056 |
+| literal_big | 11 | 12 | 1.04x | 40456 | 36700 |
+| literal_tree | 14 | 12 | 0.91x | 6716 | 3420 |
+| fixed_big | 11 | 12 | 1.12x | 40444 | 36692 |
+| fixed_multi_tree | 12 | 12 | 0.99x | 7092 | 3416 |
+| fixed_sel_big | 22 | 23 | 1.03x | 40408 | 36700 |
+| regex_alt_big | 46 | 37 | 0.82x | 40612 | 36700 |
+| regex_mid_big | 19 | 16 | 0.83x | 40192 | 36700 |
+| regex_big | 12 | 16 | 1.34x | 40492 | 36700 |
+| regex_tree | 12 | 10 | 0.88x | 6988 | 3420 |
+| invert_big | 54 | 39 | 0.72x | 40496 | 37212 |
+| invert_count_big | 29 | 17 | 0.60x | 40328 | 37212 |
+| context_big | 16 | 32 | 2.01x | 40436 | 38364 |
+| nomatch_big | 14 | 8 | 0.62x | 40312 | 36572 |
+| ignore_tree | 11 | 6 | 0.59x | 6904 | 3292 |
+| binary_big | 8 | 6 | 0.82x | 23168 | 19548 |
+| compressed_tree | 20 | 19 | 0.95x | 7160 | 3804 |
+
+Geometric mean ratio across the 16 workloads: 0.91x.
 
 ## Benchmark harness
 
