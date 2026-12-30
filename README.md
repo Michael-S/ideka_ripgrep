@@ -13,6 +13,16 @@ plans `doc/17`–`doc/20` (phases implemented; see `doc/00-index.md`) are in
 place. The full differential manifest suite (1,061 cases) passes against the
 release binary.
 
+See `doc/performance.md` for current performance comparisons.
+
+## Credits
+
+Credit first to the incredible people behind the original [ripgrep](https://github.com/BurntSushi/ripgrep).
+Credit second to the incomparable kvthweatt and his [IDEKA Language](https://idekaspl.org/)
+[src](https://github.com/IDEKALang/IDEKA).
+
+I'm just trying to see what IDEKA can do.
+
 ## Requirements
 
 - Linux x86-64 with glibc
