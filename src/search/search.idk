@@ -5807,11 +5807,7 @@ namespace rgsearch
         if (o.paths_defaulted & stdin_is_readable())
         {
             // No path given and stdin is readable: search stdin.
-            pl.items[0].path = (byte*)fmalloc((size_t)8);
-            pl.items[0].path[0] = (byte)'<'; pl.items[0].path[1] = (byte)'s';
-            pl.items[0].path[2] = (byte)'t'; pl.items[0].path[3] = (byte)'d';
-            pl.items[0].path[4] = (byte)'i'; pl.items[0].path[5] = (byte)'n';
-            pl.items[0].path[6] = (byte)'>'; pl.items[0].path[7] = (byte)0;
+            pl.items[0].path = rgwalk::pathlist_str(@pl, "<stdin>\0");
             pl.items[0].explicit_root = true;
             pl.items[0].is_stdin = true;
             pl.n = 1;

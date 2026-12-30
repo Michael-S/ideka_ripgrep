@@ -14,6 +14,7 @@
 
 #import <standard.idk>, <filesystem.idk>;
 #import "src/cli/cli.idk";
+#import "src/walk/arena.idk";
 #import "src/walk/glob.idk";
 
 using standard::fs;
@@ -51,6 +52,7 @@ namespace rgignore
         Rule* rules;
         int n;
         int cap;
+        rgarena::Arena arena;
     };
 
     struct Engine
@@ -248,6 +250,11 @@ namespace rgignore
                 na[i].rules = arr[i].rules;
                 na[i].n = arr[i].n;
                 na[i].cap = arr[i].cap;
+                na[i].arena.head = arr[i].arena.head;
+                na[i].arena.cur = arr[i].arena.cur;
+                na[i].arena.used = arr[i].arena.used;
+                na[i].arena.cap = arr[i].arena.cap;
+                na[i].arena.borrowed = arr[i].arena.borrowed;
             };
             if (arr !== (RuleSet*)0) { ffree((void*)arr); };
             arr = na;
@@ -255,7 +262,8 @@ namespace rgignore
             if (is_cli) { e.cli = arr; e.cap_cli = cap; }
             else { e.loc = arr; e.cap_local = cap; };
         };
-        arr[n].base = ig_dup(base);
+        rgarena::arena_init(@arr[n].arena, (byte*)0, 0);
+        arr[n].base = rgarena::arena_alloc_str(@arr[n].arena, base);
         arr[n].outside = outside;
         arr[n].rules = (Rule*)0;
         arr[n].n = 0;
@@ -293,17 +301,13 @@ namespace rgignore
 
     def ig_free_set(RuleSet* s) -> void
     {
-        int i;
-        if (s.base !== (byte*)0) { ffree((void*)s.base); s.base = (byte*)0; };
         if (s.rules !== (Rule*)0)
         {
-            for (i = 0; i < s.n; i++)
-            {
-                if (s.rules[i].pat !== (byte*)0) { ffree((void*)s.rules[i].pat); };
-            };
             ffree((void*)s.rules);
             s.rules = (Rule*)0;
         };
+        rgarena::arena_free(@s.arena);
+        s.base = (byte*)0;
         s.n = 0;
         s.cap = 0;
     };
@@ -402,7 +406,8 @@ namespace rgignore
             };
         };
 
-        ig_add_rule(s, ig_dup_range(buf, start, end), neg, dir_only, has_slash);
+        byte* pat = rgarena::arena_dup(@s.arena, buf + start, end - start);
+        ig_add_rule(s, pat, neg, dir_only, has_slash);
     };
 
     def ig_parse_buf(RuleSet* s, byte* buf, i64 len) -> void

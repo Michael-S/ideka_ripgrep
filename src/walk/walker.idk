@@ -18,6 +18,7 @@
 #import <filesystem.idk>;
 #import "src/cli/cli.idk";
 #import "src/output/output.idk";
+#import "src/walk/arena.idk";
 #import "src/walk/glob.idk";
 #import "src/walk/ignore.idk";
 #import "src/walk/types.idk";
@@ -45,6 +46,7 @@ namespace rgwalk
     #def W_ST_BUF 256;
     #def W_SX_BUF 256;
     #def W_NAME_BUF 512;
+    #def W_ARENA_STACK 4096;
 
     struct Result
     {
@@ -67,6 +69,7 @@ namespace rgwalk
         PathEntry* items;
         int n;
         int cap;
+        rgarena::Arena arena;
     };
 
     struct Walker
@@ -90,6 +93,8 @@ namespace rgwalk
         int res_n;
         int res_cap;
         int seq;
+        PathList* out;
+        rgarena::Arena res_arena;
         rgignore::Engine ign;
         ColorConfig colors;
         bool color_on;
@@ -100,6 +105,7 @@ namespace rgwalk
         byte** items;
         int n;
         int cap;
+        rgarena::Arena arena;
     };
 
     // ------------------------------------------------------------------
@@ -334,11 +340,15 @@ namespace rgwalk
     // Directory entry list
     // ------------------------------------------------------------------
 
-    def nl_init(NameList* l) -> void
+    // Entry names live only while their directory is processed; they are
+    // carved out of a per-directory arena that starts on the stack and spills
+    // to heap chunks for very large directories.
+    def nl_init(NameList* l, byte* stackbuf, int stackcap) -> void
     {
         l.cap = 32;
         l.n = 0;
         l.items = (byte**)fmalloc((size_t)(l.cap * 8));
+        rgarena::arena_init(@l.arena, stackbuf, stackcap);
     };
 
     def nl_push(NameList* l, byte* name) -> void
@@ -353,15 +363,14 @@ namespace rgwalk
             l.items = nb;
             l.cap = newcap;
         };
-        l.items[l.n] = w_dup(name);
+        l.items[l.n] = rgarena::arena_alloc_str(@l.arena, name);
         l.n = l.n + 1;
     };
 
     def nl_free(NameList* l) -> void
     {
-        int i;
-        for (i = 0; i < l.n; i++) { ffree((void*)l.items[i]); };
         if (l.items !== (byte**)0) { ffree((void*)l.items); };
+        rgarena::arena_free(@l.arena);
         l.items = (byte**)0;
         l.n = 0;
         l.cap = 0;
@@ -455,7 +464,10 @@ namespace rgwalk
             w.res = nr;
             w.res_cap = newcap;
         };
-        w.res[w.res_n].path = w_dup(path);
+        byte* pc;
+        if (w.out !== (PathList*)0) { pc = rgarena::arena_alloc_str(@w.out.arena, path); }
+        else { pc = rgarena::arena_alloc_str(@w.res_arena, path); };
+        w.res[w.res_n].path = pc;
         w.res[w.res_n].sec = sec;
         w.res[w.res_n].nsec = nsec;
         w.res[w.res_n].seq = w.seq;
@@ -529,7 +541,6 @@ namespace rgwalk
         for (i = 0; i < w.res_n; i++)
         {
             w_print_path(w, w.res[i].path);
-            ffree((void*)w.res[i].path);
         };
         w.res_n = 0;
     };
@@ -599,7 +610,8 @@ namespace rgwalk
             return;
         };
         NameList nl;
-        nl_init(@nl);
+        byte[W_ARENA_STACK] names_buf;
+        nl_init(@nl, @names_buf[0], W_ARENA_STACK);
         byte[W_NAME_BUF] nm;
         bool isd;
         while (it.next(@nm[0], W_NAME_BUF, @isd))
@@ -793,6 +805,8 @@ namespace rgwalk
         w.res_n = 0;
         w.res_cap = 0;
         w.seq = 0;
+        w.out = (PathList*)0;
+        rgarena::arena_init(@w.res_arena, (byte*)0, 0);
         w.has_whitelist = false;
         w.collect_mode = false;
         int gi;
@@ -871,6 +885,7 @@ namespace rgwalk
         };
         res_flush(@w);
         if (w.res !== (Result*)0) { ffree((void*)w.res); };
+        rgarena::arena_free(@w.res_arena);
 
         if (w.exit_code !== 0) { return 2; };
         if (w.found) { return 0; };
@@ -882,16 +897,20 @@ namespace rgwalk
         l.cap = 16;
         l.n = 0;
         l.items = (PathEntry*)fmalloc((size_t)l.cap * (((sizeof(PathEntry) + 7) / 8)));
+        rgarena::arena_init(@l.arena, (byte*)0, 0);
+    };
+
+    // Copies a NUL-terminated string into the path list's arena. Entries keep
+    // these pointers until pathlist_free releases the arena chunks.
+    def pathlist_str(PathList* l, byte* s) -> byte*
+    {
+        return rgarena::arena_alloc_str(@l.arena, s);
     };
 
     def pathlist_free(PathList* l) -> void
     {
-        int i;
-        for (i = 0; i < l.n; i++)
-        {
-            if (l.items[i].path !== (byte*)0) { ffree((void*)l.items[i].path); };
-        };
         if (l.items !== (PathEntry*)0) { ffree((void*)l.items); };
+        rgarena::arena_free(@l.arena);
         l.items = (PathEntry*)0;
         l.n = 0;
         l.cap = 0;
@@ -919,6 +938,7 @@ namespace rgwalk
         };
         init_walker(@w, o, @t);
         w.collect_mode = true;
+        w.out = out;
         if (!w_parse_sort(o, @w, err, cap)) { return 2; };
         for (i = 0; i < o.n_paths; i++)
         {
@@ -939,7 +959,7 @@ namespace rgwalk
                     out.items = ne0;
                     out.cap = newcap0;
                 };
-                out.items[out.n].path = w_dup("<stdin>\0");
+                out.items[out.n].path = pathlist_str(out, "<stdin>\0");
                 out.items[out.n].explicit_root = true;
                 out.items[out.n].is_stdin = true;
                 out.n = out.n + 1;
@@ -978,9 +998,10 @@ namespace rgwalk
         };
         for (i = 0; i < w.res_n; i++)
         {
-            if (w.res[i].path !== (byte*)0) { ffree((void*)w.res[i].path); };
+            w.res[i].path = (byte*)0;
         };
         if (w.res !== (Result*)0) { ffree((void*)w.res); };
+        rgarena::arena_free(@w.res_arena);
         if (w.exit_code !== 0) { return 2; };
         return 0;
     };

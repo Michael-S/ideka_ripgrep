@@ -16,11 +16,9 @@ def fail(byte* msg) -> int
 
 def parse_one(byte* line, RuleSet* s, Engine* e) -> void
 {
+    ig_free_set(s);
     s.base = "";
     s.outside = false;
-    s.rules = (Rule*)0;
-    s.n = 0;
-    s.cap = 0;
     ig_parse_line(s, line, 0, ig_len(line));
     if (s.n > 0 & s.rules[0].pat !== (byte*)0)
     {
@@ -34,6 +32,11 @@ def main() -> int
     Engine e;
     ig_engine_init(@e);
     e.ci = false;
+    s.rules = (Rule*)0;
+    s.base = (byte*)0;
+    s.n = 0;
+    s.cap = 0;
+    rgarena::arena_init(@s.arena, (byte*)0, 0);
 
     parse_one("# comment", @s, @e);
     if (s.n !== 0) { return fail("comment not ignored"); };
@@ -98,6 +101,8 @@ def main() -> int
     if (ig_eval_sets(@e, e.loc, e.n_local, "x.log", "x.log", false) !== 1) { return fail("ignore wins in file"); };
     if (ig_eval_sets(@e, e.loc, e.n_local, "b.md", "b.md", false) !== 0) { return fail("no match in file"); };
 
+    ig_free_set(@s);
+
     // Deeper/higher precedence rule set decides first.
     r = ig_new_set(@e, false, "", false);
     ig_copy(@buf[0], 128, "a.txt\n");
@@ -107,6 +112,21 @@ def main() -> int
     ig_parse_buf(r, @buf[0], (i64)ig_len(@buf[0]));
     if (ig_eval_sets(@e, e.loc, e.n_local, "sub/a.txt", "a.txt", false) !== 2) { return fail("higher set whitelist"); };
     if (ig_eval_sets(@e, e.loc, e.n_local, "a.txt", "a.txt", false) !== 1) { return fail("base set ignore"); };
+
+    // Rule/path arena spills to heap chunks for large ignore files.
+    RuleSet* big = ig_new_set(@e, false, "bigbase", false);
+    byte[128] longpat;
+    ig_copy(@longpat[0], 128, "some/long/pattern/path/file_name_abcdefghijklmnopqrstuvwxyz.txt");
+    int bi;
+    for (bi = 0; bi < 400; bi++)
+    {
+        ig_parse_line(big, @longpat[0], 0, ig_len(@longpat[0]));
+    };
+    if (big.n !== 400) { return fail("large rule set count"); };
+    if (big.arena.head == (Chunk*)0) { return fail("large rule set did not spill"); };
+    if (!ig_eq(big.base, "bigbase\0")) { return fail("large rule set base lost"); };
+    if (!ig_eq(big.rules[0].pat, @longpat[0])) { return fail("first spilled pattern wrong"); };
+    if (!ig_eq(big.rules[399].pat, @longpat[0])) { return fail("last spilled pattern wrong"); };
 
     ig_free_all(@e);
     println("ignore parser tests passed");

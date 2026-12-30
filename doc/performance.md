@@ -326,6 +326,31 @@ noise, as expected for these incremental cleanups.
   `literal_tree` 0.75x, `regex_tree` 1.17x, `ignore_tree` 0.91x,
   `compressed_tree` 0.84x).
 
+## Phase 10 follow-up (doc/18) — walker/ignore path and name arenas
+
+- New `src/walk/arena.idk` byte arena (borrowed stack region, 16 KiB heap
+  spill chunks, stable pointers). `walker.idk` carves per-directory entry
+  names out of a 4 KiB stack arena in `process_dir` and owns collected result
+  paths in a `PathList` arena (sorted `--files` results use a walker arena);
+  `pathlist_free` releases chunks instead of per-path frees. `ignore.idk`
+  stores each `RuleSet`'s base and rule patterns in a per-set arena.
+- `gdb` breakpoint counts on the stdlib allocator symbols (pre-phase `5f9fc5f`
+  vs this phase): `-j1 needle_token tree` `fmalloc` 1298 -> 803 and `ffree`
+  887 -> 392; `--files --no-ignore --sort path tree` 676 -> 424 / 265 -> 13;
+  `--files --sort path ignoretree` 484 -> 419 / 73 -> 8; `-j1 needle_token
+  ignoretree` 910 -> 786 / 499 -> 375. That is one name per directory entry
+  and one result path per collected file removed on the tree search.
+- Timings over 100 alternating reps are within noise (`-j1 needle_token tree`
+  9.75 -> 9.68 ms, p10 8.91 -> 8.42 ms; parallel 8.27 -> 8.37 ms; sorted
+  `--files` 2.35 -> 2.35 ms).
+- New unit/integration coverage: arena borrowed/spill/free, 400-rule
+  `RuleSet` spill, 400 long-named entries and a 60-level deep tree, and a
+  351-rule `.ignore` spill. `bash scripts/test.sh` passes, `python3
+  scripts/differential.py --suite all` passes 1009/1009 (also against
+  `dist/rg`), and `bash scripts/bench.sh --reps 3 --gate` passes all 16
+  workloads (`literal_tree` 0.98x, `fixed_multi_tree` 0.72x, `regex_tree`
+  0.80x, `ignore_tree` 0.58x, `compressed_tree` 0.83x).
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3

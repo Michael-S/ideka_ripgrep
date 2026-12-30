@@ -490,6 +490,85 @@ Acceptance:
   `bash scripts/bench.sh --reps 3 --gate` (no tree regression; small gain or
   noise).
 
+#### Phase 4 completion record (done)
+
+Status: implemented.
+
+What changed:
+- New `src/walk/arena.idk` (`rgarena::Arena`): byte arena with an optional
+  borrowed initial region (stack) and linked 16 KiB heap chunks for spill;
+  chunk addresses never move, so returned string pointers stay valid until
+  `arena_free` (which releases only heap chunks).
+- `src/walk/walker.idk`:
+  - `NameList` entry names now come from a per-directory arena backed by a
+    4 KiB stack buffer in `process_dir` (`W_ARENA_STACK`), spilling to heap
+    chunks for very large directories instead of one `fmalloc`/`ffree` per
+    directory entry.
+  - `PathList` embeds an arena that owns collected result path strings
+    (`pathlist_str`); `walk_collect` allocates collected result paths and the
+    `<stdin>` entry from it. `pathlist_free` releases the arena chunks and the
+    entry array instead of freeing each path individually.
+  - `Walker` has a `res_arena` for sorted `--files` results (metadata sorts use
+    `res_push` without a collect target); `res_flush` no longer frees per-path
+    strings and the arena is freed at the end of `run_files`.
+- `src/walk/ignore.idk`: `RuleSet` embeds an arena for its `base` string and
+  rule patterns (`ig_parse_line` uses `arena_dup`); pattern strings no longer
+  cost one `fmalloc`/`ffree` per rule. `ig_free_set` frees the rules array and
+  the arena together. The `rules` array itself stays heap-allocated.
+- `src/search/search.idk`: the default-stdin `PathList` entry uses
+  `rgwalk::pathlist_str` so it is owned by the path-list arena.
+- Tests:
+  - `tests/unit/walk_test.idk`: arena borrowed-region, >4 KiB heap spill,
+    pointer stability and `arena_free` chunk release.
+  - `tests/unit/ignore_parser_test.idk`: 400-rule `RuleSet` spills its pattern
+    arena across chunks and preserves base/first/last patterns (test also
+    initializes/frees rule sets through the new arena fields).
+  - `tests/integration/test_walk.sh`: 400 long-named entries (NameList and
+    PathList arena spill; `--files`, search, sorted modified, glob) and a
+    60-level deep tree.
+  - `tests/integration/test_ignore.sh`: 351-rule `.ignore` file spilling the
+    rule arena (default and `--hidden`).
+
+Measured `fmalloc`/`ffree` calls (`gdb` breakpoints on the stdlib allocator
+symbols in a symbol-retaining relink of the tree's `main.o`; baseline is the
+pre-phase commit `5f9fc5f`, same host and fixtures):
+
+| Workload | fmalloc before | fmalloc after | ffree before | ffree after |
+|---|---:|---:|---:|---:|
+| `--files --no-ignore --sort path tree` | 676 | 424 | 265 | 13 |
+| `-j1 needle_token tree` | 1,298 | 803 | 887 | 392 |
+| `-j1 -C1 -n needle_token tree` | 1,298 | 803 | 887 | 392 |
+| `-j1 --json needle_token tree` | 1,298 | 803 | 887 | 392 |
+| `--files --sort path ignoretree` | 484 | 419 | 73 | 8 |
+| `-j1 needle_token ignoretree` | 910 | 786 | 499 | 375 |
+
+The 240-file tree search removes 495 pairs: one name per directory entry
+(~255) and one result path per collected file (240). The ignore fixture also
+drops the per-rule pattern and per-set base allocations for its loaded ignore
+files.
+
+Timings (alternating medians, 100 reps, baseline vs new): `-j1 needle_token
+tree` 9.75 -> 9.68 ms (-0.7%; p10 8.91 -> 8.42 ms), parallel `needle_token
+tree` 8.27 -> 8.37 ms (+1.2%, shared-host noise), `--files --no-ignore --sort
+path tree` 2.35 -> 2.35 ms. No tree regression.
+
+Verification:
+- `bash scripts/test.sh`: all unit suites, integration suites (walk 108/108,
+  ignore 38/38, search 367/367, replace 66/66, json 110/110),
+  `test_release.py`, `parallel_diff.py` 236/236, manifest core 954/954 and
+  compressed 40/40 passed.
+- `python3 scripts/differential.py --suite all`: 1009/1009 passed
+  (core=954, compressed=40, perf=7, slow=8); `--binary <abs>/dist/rg
+  --suite all`: 1009/1009 passed.
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 workloads pass gates
+  (`literal_tree` 0.98x, `fixed_multi_tree` 0.72x, `regex_tree` 0.80x,
+  `ignore_tree` 0.58x, `compressed_tree` 0.83x).
+
+Known gaps: Phase 5 (documentation/benchmarks/non-goals) remains. The
+`NameList.items` and `RuleSet.rules` pointer arrays are still heap-allocated
+(only the string storage moved into arenas), and `ig_begin_root`'s 384 KiB
+ancestor-path buffer remains a single heap allocation per root.
+
 ## Phase 5 — Documentation, benchmarks and explicit non-goals
 
 ### Changes

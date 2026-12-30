@@ -1,0 +1,96 @@
+// Small byte arena for short-lived walker/ignore strings (step 04/05 follow-up).
+//
+// An arena can start with a borrowed (stack) region and spills to heap chunks
+// when the current region fills up. Chunks never move, so previously returned
+// pointers stay valid for the arena's lifetime. arena_free releases only the
+// heap chunks; a borrowed initial region is owned by the caller.
+
+#ifndef IDEKA_RG_ARENA
+#def IDEKA_RG_ARENA 1;
+
+#import <standard.idk>;
+
+namespace rgarena
+{
+    #def ARENA_CHUNK 16384;
+    #def ARENA_HDR 16;
+
+    struct Chunk
+    {
+        Chunk* next;
+        int size;
+    };
+
+    struct Arena
+    {
+        Chunk* head;
+        byte* cur;
+        int used;
+        int cap;
+        bool borrowed;
+    };
+
+    def arena_init(Arena* a, byte* initial, int cap) -> void
+    {
+        a.head = (Chunk*)0;
+        a.cur = initial;
+        a.used = 0;
+        a.cap = cap;
+        a.borrowed = initial !== (byte*)0;
+    };
+
+    def arena_alloc(Arena* a, int n) -> byte*
+    {
+        if (a.cur !== (byte*)0 & a.used + n <= a.cap)
+        {
+            byte* p = a.cur + a.used;
+            a.used = a.used + n;
+            return p;
+        };
+        int ccap = ARENA_CHUNK;
+        if (n > ccap) { ccap = n; };
+        Chunk* c = (Chunk*)fmalloc((size_t)(ARENA_HDR + ccap));
+        c.next = a.head;
+        c.size = ccap;
+        a.head = c;
+        a.cur = (byte*)c + ARENA_HDR;
+        a.cap = ccap;
+        a.used = n;
+        a.borrowed = false;
+        return a.cur;
+    };
+
+    def arena_dup(Arena* a, byte* s, int n) -> byte*
+    {
+        byte* p = arena_alloc(a, n + 1);
+        int i;
+        for (i = 0; i < n; i++) { p[i] = s[i]; };
+        p[n] = (byte)0;
+        return p;
+    };
+
+    def arena_alloc_str(Arena* a, byte* s) -> byte*
+    {
+        int n = 0;
+        while (s[n] !== (byte)0) { n++; };
+        return arena_dup(a, s, n);
+    };
+
+    def arena_free(Arena* a) -> void
+    {
+        Chunk* c = a.head;
+        while (c !== (Chunk*)0)
+        {
+            Chunk* nx = c.next;
+            ffree((void*)c);
+            c = nx;
+        };
+        a.head = (Chunk*)0;
+        a.cur = (byte*)0;
+        a.used = 0;
+        a.cap = 0;
+        a.borrowed = false;
+    };
+};
+
+#endif;

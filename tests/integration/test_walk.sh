@@ -226,6 +226,25 @@ else
     echo "skip unreadable-entry cases: running as root"
 fi
 
+echo "== arena spill (many entries, long names) and deep trees =="
+MANY="$TMPDIR_LOCAL/many"
+mkdir -p "$MANY"
+for i in $(seq 1 400); do
+    printf 'needle_token\n' > "$MANY/long_entry_name_${i}_abcdefghijklmnopqrstuvwxyz.txt"
+    touch -d "@$((1600000000 + i))" "$MANY/long_entry_name_${i}_abcdefghijklmnopqrstuvwxyz.txt"
+done
+check_exact many_entries_files --files --no-ignore --sort path "$MANY"
+check_exact many_entries_search needle_token --no-ignore --sort path "$MANY"
+check_exact many_entries_sorted_modified --files --no-ignore --sort modified "$MANY"
+check_exact many_entries_glob --files --no-ignore --sort path -g '*.txt' "$MANY"
+DEEP="$TMPDIR_LOCAL/deep"
+p="$DEEP"
+for d in $(seq 1 60); do p="$p/dir$d"; done
+mkdir -p "$p"
+printf 'needle_token\n' > "$p/leaf.txt"
+check_exact deep_tree_files --files --no-ignore --sort path "$DEEP"
+check_exact deep_tree_search needle_token --no-ignore --sort path "$DEEP"
+
 echo "Differential walk tests: $pass passed, $fail failed"
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "PASS: test_walk"

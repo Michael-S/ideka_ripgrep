@@ -1,12 +1,14 @@
 // Unit tests for the glob matcher and file type registry (step 04).
 
 #import <standard.idk>;
+#import "src/walk/arena.idk";
 #import "src/walk/glob.idk";
 #import "src/walk/types.idk";
 #import "src/walk/types_table.idk";
 
 using standard::io::console;
 using rgcli;
+using rgarena;
 using rgtypes;
 using rgglob;
 
@@ -17,8 +19,33 @@ def fail(byte* msg) -> int
     return 1;
 };
 
+def str_eq(byte* a, byte* b) -> bool
+{
+    int i;
+    while (a[i] !== (byte)0 & a[i] == b[i]) { i++; };
+    return a[i] == b[i];
+};
+
 def main() -> int
 {
+    // Byte arena: borrowed stack region, heap spill and pointer stability
+    Arena ar;
+    byte[64] abuf;
+    arena_init(@ar, @abuf[0], 64);
+    byte* first = arena_alloc_str(@ar, "first-entry\0");
+    int ai;
+    byte* last = (byte*)0;
+    for (ai = 0; ai < 400; ai++)
+    {
+        last = arena_alloc_str(@ar, "entry-name-0123456789abcdef\0");
+        if (ar.used > ar.cap) { return fail("arena used exceeds cap"); };
+    };
+    if (ar.head == (Chunk*)0) { return fail("arena did not spill to heap"); };
+    if (!str_eq(first, "first-entry\0")) { return fail("arena borrowed pointer content lost"); };
+    if (!str_eq(last, "entry-name-0123456789abcdef\0")) { return fail("arena spilled content wrong"); };
+    arena_free(@ar);
+    if (ar.head !== (Chunk*)0) { return fail("arena free left chunks"); };
+
     // Glob matching basics
     if (!glob_match("*.md", "a.md", false)) { return fail("*.md vs a.md"); };
     if (glob_match("*.md", "sub/a.md", false)) { return fail("*.md vs sub/a.md"); };

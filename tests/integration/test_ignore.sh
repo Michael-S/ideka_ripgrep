@@ -111,6 +111,20 @@ touch "$TMPDIR_LOCAL/repo/upper.txt"
 check_exact case_default --files --sort path .
 check_exact case_insensitive --files --sort path --ignore-file-case-insensitive .
 
+echo "== large ignore rule set (arena spill) =="
+BIGIGN="$TMPDIR_LOCAL/bigign"
+mkdir -p "$BIGIGN/sub"
+for i in $(seq 1 350); do
+    printf 'nomatch_long_rule_pattern_%03d_abcdefghijklmnopqrstuvwxyz.log\n' "$i"
+done > "$BIGIGN/.ignore"
+printf 'ignored_target_long_rule_pattern_351_abcdefghijklmnopqrstuvwxyz.log\n' >> "$BIGIGN/.ignore"
+printf 'nomatch_long_rule_pattern_001_abcdefghijklmnopqrstuvwxyz.log\n' > "$BIGIGN/keep.txt"
+printf 'x\n' > "$BIGIGN/ignored_target_long_rule_pattern_351_abcdefghijklmnopqrstuvwxyz.log"
+printf 'y\n' > "$BIGIGN/sub/also.txt"
+cd "$BIGIGN"
+check_exact bigignore_spill --files --sort path .
+check_exact bigignore_spill_hidden --files --sort path --hidden .
+
 if [ "$fail" -ne 0 ]; then
     echo "ignore tests: $pass passed, $fail failed"
     exit 1
