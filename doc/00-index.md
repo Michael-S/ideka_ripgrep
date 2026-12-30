@@ -133,9 +133,12 @@ partially implemented.
 
 A further follow-up plan, `doc/24-fixed-big-parallel-scan.md`, targets the
 `fixed_big` benchmark (`-F needle_token bigfile.txt`) to beat ripgrep
-substantially without regressing the other workloads: batched page faults
-(`MAP_POPULATE`), `-l`/`-L` early exit, intra-file parallel chunk scanning
-with ordered merge, and AVX2/SSE2 literal scanning. Status: planned.
+substantially without regressing the other workloads: fixed micro-benchmark
+harness, `-l`/`-L` early exit, intra-file parallel chunk scanning with
+ordered merge, and AVX2/SSE2 rare-byte literal scanning. Status: Phases 0-3
+implemented (MAP_POPULATE evaluated and rejected as a regression on this
+kernel; file THP gave no gain); fixed-string scans are ~0.5-0.6x rg with all
+gates and differential suites green.
 
 ## Global definition of done
 

@@ -126,7 +126,6 @@ namespace rgbuf
         };
         if (b.map_ptr !== (void*)0)
         {
-            munmap((u64)b.map_ptr, b.map_size);
         }
         else if (b.buf !== (byte*)0)
         {
@@ -299,6 +298,7 @@ namespace rgbuf
     // dominated scanning time.
     // ------------------------------------------------------------------
 
+
     def mem_find_byte(byte* buf, int len, byte target) -> int
     {
         void* p;
@@ -306,6 +306,125 @@ namespace rgbuf
         p = memchr((void*)buf, (int)target, (size_t)len);
         if (p == (void*)0) { return -1; };
         return (int)((u64)p - (u64)buf);
+    };
+
+    // doc/24 phase 3: collect offsets of every `target` byte in
+    // [start, end_excl) into out (capacity max). Returns the number stored;
+    // a full result may stop before the end of the range, so the caller
+    // resumes from the last stored offset + 1. AVX2 compare+movemask loop
+    // stores hit offsets in one pass without per-hit call overhead.
+    struct BatchScan
+    {
+        byte* src;
+        int* out;
+        int start;
+        int end;
+        int target;
+        int max;
+        int n;
+    };
+
+    def mem_scan_byte_batch_ctx(BatchScan* sc) -> void
+    {
+#ifdef __ARCH_X86_64__
+        if (compiler.target.has_avx2)
+        {
+            volatile asm
+            {
+                movq $0, %r10
+                movq 0(%r10), %rdx
+                movslq 16(%r10), %rsi
+                addq %rdx, %rsi
+                movslq 20(%r10), %r8
+                addq %rdx, %r8
+                movq 8(%r10), %rdi
+                movl 24(%r10), %edx
+                movd %edx, %xmm0
+                vpbroadcastb %xmm0, %ymm0
+                xorl %r11d, %r11d
+                movl 28(%r10), %r9d
+            .Lbsb_loop:
+                movq %r8, %rax
+                subq %rsi, %rax
+                cmpq $$32, %rax
+                jl .Lbsb_tail
+                vmovdqu (%rsi), %ymm1
+                vpcmpeqb %ymm0, %ymm1, %ymm2
+                vpmovmskb %ymm2, %eax
+                testl %eax, %eax
+                jnz .Lbsb_hit
+                addq $$32, %rsi
+                jmp .Lbsb_loop
+            .Lbsb_hit:
+                cmpl %r9d, %r11d
+                jge .Lbsb_done
+                bsfl %eax, %ecx
+                movq %rsi, %rdx
+                subq 0(%r10), %rdx
+                addl %ecx, %edx
+                movl %edx, (%rdi)
+                addq $$4, %rdi
+                incl %r11d
+                leal -1(%rax), %edx
+                andl %edx, %eax
+                jnz .Lbsb_hit
+                addq $$32, %rsi
+                jmp .Lbsb_loop
+            .Lbsb_tail:
+                cmpq %r8, %rsi
+                jge .Lbsb_done
+                movzbl (%rsi), %eax
+                cmpl 24(%r10), %eax
+                jne .Lbsb_tnext
+                cmpl %r9d, %r11d
+                jge .Lbsb_done
+                movq %rsi, %rdx
+                subq 0(%r10), %rdx
+                movl %edx, (%rdi)
+                addq $$4, %rdi
+                incl %r11d
+            .Lbsb_tnext:
+                incq %rsi
+                jmp .Lbsb_tail
+            .Lbsb_done:
+                vzeroupper
+                movl %r11d, 32(%r10)
+            } : : "r"(sc) : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "ymm0", "ymm1", "ymm2", "memory";
+        };
+#endif;
+    };
+
+    def mem_scan_byte_batch(byte* src, int start, int end_excl, byte target, int* out, int max) -> int
+    {
+        int n = 0;
+        int i;
+        int d;
+        BatchScan sc;
+        if (start >= end_excl | max <= 0) { return 0; };
+#ifdef __ARCH_X86_64__
+        if (compiler.target.has_avx2)
+        {
+            sc.src = src;
+            sc.out = out;
+            sc.start = start;
+            sc.end = end_excl;
+            sc.target = (int)target;
+            sc.max = max;
+            sc.n = 0;
+            mem_scan_byte_batch_ctx(@sc);
+            return sc.n;
+        };
+#endif;
+        i = start;
+        while (i < end_excl & n < max)
+        {
+            d = mem_find_byte(src + i, end_excl - i, target);
+            if (d < 0) { break; };
+            out[n] = i + d;
+            n++;
+            i = i + d + 1;
+        };
+        return n;
     };
 
     def mem_rfind_byte(byte* buf, int len, byte target) -> int

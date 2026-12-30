@@ -150,6 +150,76 @@ with tempfile.TemporaryDirectory() as td:
     cmp_rg("stream-files-invert", ["-v", "-n", "foo", big1, small])
     cmp_rg("stream-files-heading-ctx", ["--heading", "-C1", "foo", big1, small, big2])
 
+# --- doc/24: intra-file parallel literal scan on large mapped files ---
+# Files above the 2 MiB epoch are split into line-aligned chunks and scanned
+# by worker threads with an ordered merge. Every mode must match `-j1` and
+# `rg -j1` byte-for-byte, including unterminated final lines, late NUL
+# fallbacks, CRLF/null-data fallback paths, -l/-L/-q early exit, -m, --stats
+# and overlapping -e literal sets.
+with tempfile.TemporaryDirectory() as td:
+    pat = ("filler alpha bravo charlie delta echo\n"
+           "filler foxtrot golf hotel india juliet\n"
+           "needle_token alpha_beta tail\n"
+           "filler kilo lima mike november oscar\n"
+           "filler papa quebec romeo sierra tango\n")
+    big = os.path.join(td, "big.txt")
+    with open(big, "w") as f:
+        f.write(pat * 15000)
+        f.write("last needle_token line\nalpha_beta and needle_token both\n")
+        f.write("unterminated needle_token tail")
+    big_nul = os.path.join(td, "big_nul.txt")
+    with open(big_nul, "w") as f:
+        f.write(pat * 15000)
+        f.write("needle_token before nul\nneedle_token \u0000 nul here\nafter needle_token line\n")
+    big_nonul = os.path.join(td, "big_nonul.txt")
+    with open(big_nonul, "w") as f:
+        f.write(pat * 15000)
+        f.write("plain \u0000 nul line\nneedle_token after nonmatch nul\n")
+    big_crlf = os.path.join(td, "big_crlf.txt")
+    with open(big_crlf, "wb") as f:
+        cpat = pat.replace("\n", "\r\n").encode("utf-8")
+        f.write(cpat * 15000)
+        f.write(b"needle_token crlf tail\r\nlast needle_token crlf")
+    big_nd = os.path.join(td, "big_nd.txt")
+    with open(big_nd, "wb") as f:
+        npat = pat.replace("\n", "\0").encode("utf-8")
+        f.write(npat * 15000)
+        f.write(b"needle_token nd tail\0last needle_token nd")
+
+    cmp_rg("doc24-big-plain", ["-F", "needle_token", big])
+    cmp_rg("doc24-big-n", ["-F", "-n", "needle_token", big])
+    cmp_rg("doc24-big-count", ["-F", "-c", "needle_token", big])
+    cmp_rg("doc24-big-count-matches", ["-F", "--count-matches", "needle_token", big])
+    cmp_rg("doc24-big-files", ["-F", "-l", "needle_token", big])
+    cmp_rg("doc24-big-without", ["-F", "--files-without-match", "needle_token", big])
+    cmp_rg("doc24-big-without-nomatch", ["-F", "--files-without-match", "zzz_absent", big])
+    cmp_rg("doc24-big-quiet", ["-F", "-q", "needle_token", big])
+    cmp_rg("doc24-big-quiet-nomatch", ["-F", "-q", "zzz_absent", big])
+    cmp_rg("doc24-big-nomatch", ["-F", "zzz_absent", big])
+    cmp_rg("doc24-big-invert", ["-F", "-v", "needle_token", big])
+    cmp_rg("doc24-big-context-n", ["-F", "-C1", "-n", "needle_token", big])
+    cmp_rg("doc24-big-max-count", ["-F", "-m", "3", "needle_token", big])
+    cmp_rg("doc24-big-only-matching", ["-F", "-o", "needle_token", big])
+    cmp_rg("doc24-big-passthru", ["-F", "--passthru", "needle_token", big])
+    cmp_rg("doc24-big-multi", ["-F", "-e", "needle_token", "-e", "alpha_beta", big])
+    cmp_rg("doc24-big-multi-n", ["-F", "-n", "-e", "needle_token", "-e", "alpha_beta", big])
+    cmp_rg("doc24-big-multi-count", ["-F", "-c", "-e", "needle_token", "-e", "alpha_beta", big])
+    cmp_rg("doc24-big-overlap", ["-F", "-e", "needle", "-e", "needle_token", big])
+    cmp_rg("doc24-big-nul-fallback", ["-F", "needle_token", big_nul])
+    cmp_rg("doc24-big-nul-fallback-n", ["-F", "-n", "needle_token", big_nul])
+    cmp_rg("doc24-big-nonmatch-nul", ["-F", "needle_token", big_nonul])
+    cmp_rg("doc24-big-text-binary", ["-F", "-a", "needle_token", big_nul])
+    cmp_rg("doc24-big-crlf", ["-F", "needle_token", big_crlf])
+    cmp_rg("doc24-big-null-data", ["-F", "--null-data", "needle_token", big_nd])
+    cmp_rg("doc24-big-no-mmap", ["-F", "--no-mmap", "needle_token", big])
+    cmp_rg("doc24-big-mmap", ["-F", "--mmap", "needle_token", big])
+    # Multi-file pool with a large file and a small file: intra-file splitting
+    # is disabled inside the file pool and the output order must match -j1.
+    small = write_big(td, "small2.txt", 400)
+    cmp_seq_par("doc24-multifile-big", ["-F", "needle_token", big, small])
+    cmp_seq_par("doc24-multifile-count", ["-F", "-c", "needle_token", big, small])
+    cmp_seq_par("doc24-multifile-n", ["-F", "-n", "needle_token", big, small])
+
 for label, detail in failures[:20]:
     print("FAIL:", label, detail)
 print("parallel_diff: %d/%d checks passed" % (checks - len(failures), checks))

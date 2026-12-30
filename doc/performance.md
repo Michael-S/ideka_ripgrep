@@ -865,8 +865,58 @@ warm cache):
 - Generic (non-plain) context still uses the temporary matched-line store and
   second window `LineStore`; doc/23 D1/D2 remain follow-ups.
 
+## doc/24 Phases 0-3 — fixed-string early exit, intra-file parallel scan, SIMD batch literal scan
+
+- Phase 1: `-l`/`-L` now stop at the first matched line in
+  `sparse_collect_lit` (when `--stats`/`--json` do not need full counts);
+  `-l`/`-L` dropped from ~9-10 ms to ~1.5-1.8 ms on `bigfile.txt`.
+  `MAP_POPULATE` was implemented with an eligibility policy and fallback but
+  measured as a regression on this kernel (C probe lazy 5.67 ms vs populate
+  7.05 ms; binary `fixed` 8.89 vs 10.09 ms) because read-only file faults
+  already use 64 KiB fault-around, so it was reverted; aligned file THP
+  (`MADV_HUGEPAGE`) also showed no effect (`thp_file_alloc` stayed 0).
+- Phase 2 (`src/search/search.idk`): intra-file parallel literal scan for
+  mapped files >= 2 MiB in single-file jobs. Line-aligned chunks are claimed
+  from a shared queue by workers that own a shallow matcher copy with a
+  private `lit_next` cursor array; the main thread also works a chunk and
+  merges results in file order. Plain output is built into per-chunk output
+  buffers and streamed with `w_bytes`; counts and matched-line/match totals
+  are summed in order; `-n` uses per-chunk newline prefix sums; any lazy-NUL
+  hit or worker failure falls back to the sequential scanner before anything
+  is emitted. Ineligible modes (`--no-mmap`, CRLF, `--null-data`, multi-file
+  worker-pool jobs, `-m`, invert/context, `-o`, regex non-literal paths) keep
+  the existing sequential code.
+- Phase 3 (`src/io/buffer.idk`, `src/search/search.idk`, `src/main.idk`):
+  `mem_scan_byte_batch` collects rare-byte offsets in an AVX2 compare loop;
+  `mat_prepare_rare` picks the least frequent literal byte from a 64 KiB
+  sample; the single-literal intra worker batch-scans hits (256 at a time),
+  verifies with inline masked word compares, and resolves line bounds + NUL
+  in one fused `intra_line_probe` AVX2 helper; `validate_patterns` skips the
+  duplicate regex compile for `-F`.
+- Targeted 30-rep `scripts/fixed_microbench.sh` (loaded host): `fixed` 0.63x
+  rg (miss ratio 0.55-0.61x over cleaner runs of 25-30 interleaved reps;
+  min ratios ~0.50), `-c` 0.55x, `-l` 0.43x, `-L` 0.16x, `-q` 0.42x,
+  no-match 0.50x, `-j1` 0.82x, `-n` 0.65x, `-C1 -n` 0.68x, `--count-matches`
+  0.61x, `fixed_sel_big` ~0.38x; all 16 parity checks pass. The 35 MiB scan
+  is memory-bandwidth bound (~19 GB/s) and mapping teardown + process exec
+  dominate the remainder, so `<=0.5x` is not reliably reached on this host.
+- Tests: new `mem_scan_byte_batch` exhaustive unit checks, 56 `doc24_*`
+  manifest cases (early exit, overlapping literals, large generated fixtures
+  for the intra path), and large-file parallel_diff checks (471/471).
+  `bash scripts/test.sh` passes, full differential 1300/1300, release build
+  reproducible with 1300/1300 against `dist/rg`, `bench.sh --reps 7 --gate`
+  passes all 16 gates with geometric mean 0.75x.
+
 ## Remaining performance gaps
 
+- `fixed_big` is now ~0.55-0.62x rg (bench cools to ~0.55-0.74x with host
+  load; targeted interleaved medians 5.5-6.5 ms vs rg 9.5-10.5 ms) after
+  doc/24 Phases 0-3. The single-pass scan is memory-bandwidth bound
+  (~19 GB/s -> 1.8-2.5 ms for 35 MiB), mapping teardown adds ~0.9-1.2 ms and
+  process exec/load ~0.95 ms; `MAP_POPULATE` and file THP do not help on this
+  kernel. `-l`/`-L`/`-q` early exit and intra-file parallel literal scanning
+  with a batched AVX2 rare-byte scanner are implemented; `-j1`, `-n` record
+  emission, invert/context and `--passthru` remain on sequential paths.
 - `regex_mid_big` is now ~0.63-0.90x rg (gate 8x) after doc/22 Phases A-C;
   `regex_alt_big` ~0.5-1.1x and `regex_big` ~0.6-1.7x across noisy runs
   (interleaved median 1.10x) with the same candidate-regex verifier.

@@ -296,6 +296,11 @@ namespace rgsearch
         byte* lit_hay;
         int lit_hay_len;
         int lit_last_start;
+        // doc/24 phase 3: per-scan-literal rare-byte choice for the SIMD
+        // literal search (selected from a sample of the searched buffer).
+        bool rare_ready;
+        int* lit_rare_off;
+        byte* lit_rare_ch;
         ReProgram re;
         PcreProgram pcre;
     };
@@ -342,6 +347,10 @@ namespace rgsearch
         i64 j_bytes_searched;
         i64 t_search_start_ns;
         i64 t_total_start_ns;
+        // doc/24 phase 2: true when this state runs inside the parallel
+        // per-file worker pool (multi-file jobs; intra-file splitting is
+        // disabled there so the two pools never oversubscribe the CPUs).
+        bool par_file_pool;
         // Phase 2 (doc/18): per-worker scratch line stores reused across files.
         // ls_reset clears counts while keeping grown heap arrays, so only the
         // largest file per worker pays the allocation cost.
@@ -1334,6 +1343,9 @@ namespace rgsearch
         m.lit_hay = (byte*)0;
         m.lit_hay_len = -1;
         m.lit_last_start = -1;
+        m.rare_ready = false;
+        m.lit_rare_off = (int*)fmalloc((size_t)m.n_lit_scan * (size_t)4);
+        m.lit_rare_ch = (byte*)fmalloc((size_t)m.n_lit_scan);
         if (m.n_lit_scan >= 2)
         {
             m.ac_ok = ac_build(@m.ac, m.lit_scan_ptrs, m.lit_scan_lens, m.n_lit_scan);
@@ -1617,6 +1629,110 @@ namespace rgsearch
         mat_setup_cand(m, o);
     };
 
+    // doc/24 phase 3: rarest-byte SIMD literal search. Scans for the chosen
+    // rare byte with mem_scan_sentinel_only (AVX2/SSE2/memchr) and verifies
+    // the full literal at every candidate position, starting from `start`.
+    def mat_find_lit_simd(byte* hay, int len, byte* pat, int nlen, int roff, int start) -> int
+    {
+        int maxs;
+        int p;
+        int limit;
+        int hit;
+        int s;
+        byte ch;
+        maxs = len - nlen;
+        if (maxs < start) { return -1; };
+        ch = pat[roff];
+        p = start + roff;
+        limit = maxs + roff + 1;
+        while (p < limit)
+        {
+            hit = rgbuf::mem_scan_sentinel_only(hay, p, limit, ch);
+            if (hit < 0) { return -1; };
+            s = hit - roff;
+            if (rgbuf::mem_eq_n(hay + s, pat, nlen)) { return s; };
+            p = hit + 1;
+        };
+        return -1;
+    };
+
+    // Chooses the rarest byte of each scan literal on a 64 KiB sample of the
+    // searched buffer and records its offset. Literals whose best byte is too
+    // common (or shorter than 3 bytes) keep -1 and use memmem.
+    def mat_prepare_rare(Matcher* m, byte* hay, int len) -> void
+    {
+        int i;
+        int j;
+        int k;
+        int nscan;
+        int sample;
+        int nlen;
+        byte* pat;
+        byte b;
+        int cnt;
+        int best_cnt;
+        int best_off;
+        bool seen;
+        if (m.rare_ready) { return; };
+        m.rare_ready = true;
+        if (m.lit_rare_off == (int*)0 | m.lit_rare_ch == (byte*)0) { return; };
+        nscan = m.n_lit_scan;
+        if (nscan <= 0) { nscan = m.n_lits; };
+        sample = len;
+        if (sample > 65536) { sample = 65536; };
+        for (i = 0; i < nscan; i++)
+        {
+            if (m.lit_scan_ptrs !== (byte**)0) { pat = m.lit_scan_ptrs[i]; nlen = m.lit_scan_lens[i]; }
+            else { pat = m.lit_ptrs[i]; nlen = m.lit_lens[i]; };
+            m.lit_rare_off[i] = -1;
+            if (nlen < 3 | sample <= 0) { continue; };
+            best_cnt = -1;
+            best_off = -1;
+            for (j = 0; j < nlen & j < 16; j++)
+            {
+                b = pat[j];
+                seen = false;
+                for (k = 0; k < j; k++)
+                {
+                    if (pat[k] == b) { seen = true; break; };
+                };
+                if (seen) { continue; };
+                cnt = rgbuf::mem_count_byte(hay, sample, b);
+                if (best_cnt < 0 | cnt < best_cnt)
+                {
+                    best_cnt = cnt;
+                    best_off = j;
+                };
+            };
+            if (best_off >= 0 & best_cnt * 16 <= sample)
+            {
+                m.lit_rare_off[i] = best_off;
+                m.lit_rare_ch[i] = pat[best_off];
+            };
+        };
+    };
+
+    def mat_lit_next_occ(Matcher* m, int i, byte* hay, int len, int start) -> int
+    {
+        byte* pat;
+        int nlen;
+        int rel;
+        int roff;
+        if (m.lit_scan_ptrs !== (byte**)0) { pat = m.lit_scan_ptrs[i]; nlen = m.lit_scan_lens[i]; }
+        else { pat = m.lit_ptrs[i]; nlen = m.lit_lens[i]; };
+        if (m.rare_ready & m.lit_rare_off !== (int*)0 & nlen >= 3)
+        {
+            roff = m.lit_rare_off[i];
+            if (roff >= 0)
+            {
+                return mat_find_lit_simd(hay, len, pat, nlen, roff, start);
+            };
+        };
+        rel = rgbuf::mem_find_literal(hay + start, len - start, pat, nlen);
+        if (rel < 0) { return -1; };
+        return start + rel;
+    };
+
     def mat_lit_find(Matcher* m, byte* hay, int len, int start, Span* out) -> bool
     {
         int i;
@@ -1630,6 +1746,7 @@ namespace rgsearch
         int apid;
         if (start < 0) { start = 0; };
         if (start > len) { return false; };
+        if (!m.rare_ready & len >= 65536) { mat_prepare_rare(m, hay, len); };
         if (m.ac_ok & mat_prefer_ac(m, hay, len))
         {
             if (!ac_find_next(@m.ac, hay, len, start, @apos, @alen, @apid)) { return false; };
@@ -1643,11 +1760,9 @@ namespace rgsearch
         {
             for (i = 0; i < nscan; i++)
             {
-                if (m.lit_scan_ptrs !== (byte**)0) { rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_scan_ptrs[i], m.lit_scan_lens[i]); }
-                else { rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]); };
-                if (rel >= 0)
+                abs_pos = mat_lit_next_occ(m, i, hay, len, start);
+                if (abs_pos >= 0)
                 {
-                    abs_pos = start + rel;
                     if (best_abs < 0 | abs_pos < best_abs)
                     {
                         best_abs = abs_pos;
@@ -1672,9 +1787,8 @@ namespace rgsearch
             rel = m.lit_next[i];
             if (rel < start)
             {
-                if (m.lit_scan_ptrs !== (byte**)0) { rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_scan_ptrs[i], m.lit_scan_lens[i]); }
-                else { rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]); };
-                if (rel >= 0) { rel = start + rel; } else { rel = len + 1; };
+                rel = mat_lit_next_occ(m, i, hay, len, start);
+                if (rel < 0) { rel = len + 1; };
                 m.lit_next[i] = rel;
             };
             if (rel <= len)
@@ -1720,6 +1834,9 @@ namespace rgsearch
         m.lit_hay = (byte*)0;
         m.lit_hay_len = -1;
         m.lit_last_start = -1;
+        m.rare_ready = false;
+        m.lit_rare_off = (int*)0;
+        m.lit_rare_ch = (byte*)0;
         ac_init(@m.ac);
         m.ac_ok = false;
         m.ac_pref = 0;
@@ -1865,6 +1982,11 @@ namespace rgsearch
         mat_cand_free(m);
         if (m.lit_scan_ptrs !== (byte**)0) { ffree((void*)m.lit_scan_ptrs); };
         if (m.lit_scan_lens !== (int*)0) { ffree((void*)m.lit_scan_lens); };
+        if (m.lit_rare_off !== (int*)0) { ffree((void*)m.lit_rare_off); };
+        if (m.lit_rare_ch !== (byte*)0) { ffree((void*)m.lit_rare_ch); };
+        m.lit_rare_off = (int*)0;
+        m.lit_rare_ch = (byte*)0;
+        m.rare_ready = false;
         m.lit_scan_ptrs = (byte**)0;
         m.lit_scan_lens = (int*)0;
         m.n_lit_scan = 0;
@@ -2540,7 +2662,32 @@ namespace rgsearch
             close(fd);
             return 0;
         };
-        addr = mmap((u64)0, (size_t)sz, 1, 2, fd, (i64)0);
+        addr = (u64)18446744073709551615;
+        if (sz >= (i64)1048576)
+        {
+            // doc/24 phase 3: request a 2 MiB-aligned mapping with
+            // MADV_HUGEPAGE so transparent huge pages can cover the scan
+            // (fewer page faults and a cheaper teardown). Falls back to a
+            // plain mapping when the reservation/mapping fails.
+            u64 raw;
+            u64 base;
+            int mfd = -1;
+            raw = mmap((u64)0, (size_t)(sz + (i64)2097152), 0, 34, mfd, (i64)0);
+            if (raw !== (u64)18446744073709551615)
+            {
+                base = (raw + (u64)2097151) `& (u64)0xFFFFFFFFFFE00000ul;
+                munmap((u64)raw, (size_t)(sz + (i64)2097152));
+                addr = mmap(base, (size_t)sz, 1, 18, fd, (i64)0);
+                if (addr !== (u64)18446744073709551615)
+                {
+                    madvise((void*)addr, (size_t)sz, 14);
+                };
+            };
+        };
+        if (addr == (u64)18446744073709551615)
+        {
+            addr = mmap((u64)0, (size_t)sz, 1, 2, fd, (i64)0);
+        };
         close(fd);
         if (addr == (u64)18446744073709551615) { return 0; };
         madvise((void*)addr, (size_t)sz, 2);
@@ -4918,7 +5065,13 @@ namespace rgsearch
                 ls.lines[cur_idx].span_cnt++;
             };
             ls.lines[cur_idx].raw_matches++;
-            if (quiet_stop & st.quiet & !o.stats & !o.json) { break; };
+            // doc/24 phase 1: early exit for -q and -l/-L as soon as the
+            // first matched line is known (stats/json need full counts).
+            if (quiet_stop & !o.stats & !o.json &
+                (st.quiet | st.mode == MODE_FILES_WITH | st.mode == MODE_FILES_WITHOUT))
+            {
+                break;
+            };
         };
         for (i = 0; i < ls.n; i++) { cm_total = cm_total + ls.lines[i].raw_matches; };
         *cl = ls.n;
@@ -6238,6 +6391,830 @@ namespace rgsearch
         *fm = lc > 0;
     };
 
+    // ------------------------------------------------------------------
+    // doc/24 phase 2: intra-file parallel literal scan for large mapped
+    // files. Chunk boundaries are moved to line starts so every line
+    // belongs to exactly one chunk; literals containing the record
+    // delimiter are rejected (a match cannot cross a line boundary in line
+    // mode), so per-chunk scans reproduce the sequential leftmost,
+    // non-overlapping match iteration exactly. Workers own their compiled
+    // Matcher and produce matched line records (or counts); the main thread
+    // merges chunks in file order and performs all output writes. Any
+    // worker that sees a lazily-probed binary NUL, fails, or cannot be
+    // started makes the whole scan fall back to the sequential path before
+    // anything is emitted.
+    // ------------------------------------------------------------------
+
+    #def INTRA_PAR_MIN_SIZE 2097152;
+
+    struct IntraRec
+    {
+        int lstart;
+        int lend;
+        int lineno;
+    };
+
+    struct IntraChunkOut
+    {
+        IntraRec* recs;
+        int n;
+        int cap;
+        int matched_lines;
+        int match_count;
+        int nl_total;
+        bool saw_nul;
+        bool failed;
+        byte* outbuf;
+        int out_len;
+        int out_cap;
+    };
+
+    struct IntraTask
+    {
+        byte* src;
+        int start;
+        int end;
+        int want_ln;
+        int want_recs;
+        int want_bytes;
+        bool lazy_bin;
+        IntraChunkOut* out;
+    };
+
+    struct IntraRun
+    {
+        Mutex* mu;
+        int* next_idx;
+        int* failed_flag;
+        Matcher* base_m;
+        int n_chunks;
+        IntraTask* tasks;
+        IntraChunkOut* outs;
+    };
+
+    def intra_thread_count(Options* o) -> int
+    {
+        int t = o.threads;
+        if (t <= 0)
+        {
+            t = get_nprocs();
+            if (t < 1) { t = 1; };
+            if (t > 8) { t = 8; };
+        };
+        if (t > 16) { t = 16; };
+        if (t < 1) { t = 1; };
+        return t;
+    };
+
+    def intra_lits_ok(Matcher* m) -> bool
+    {
+        int i;
+        int j;
+        if (m.n_lits < 1) { return false; };
+        for (i = 0; i < m.n_lits; i++)
+        {
+            if (m.lit_lens[i] <= 0) { return false; };
+            for (j = 0; j < m.lit_lens[i]; j++)
+            {
+                if (m.lit_ptrs[i][j] == (byte)'\n') { return false; };
+            };
+        };
+        return true;
+    };
+
+    def intra_scan_eligible(SearchState* st, Options* o, ByteBuf* buf, bool direct_plain, bool direct_count) -> bool
+    {
+        if (st.par_file_pool) { return false; };
+        if (buf.map_ptr == (void*)0) { return false; };
+        if (buf.len < INTRA_PAR_MIN_SIZE) { return false; };
+        if (!st.m.lit_fast) { return false; };
+        if (o.null_data | o.crlf) { return false; };
+        if (!(direct_plain | direct_count)) { return false; };
+        if (intra_thread_count(o) < 2) { return false; };
+        if (!intra_lits_ok(@st.m)) { return false; };
+        return true;
+    };
+
+    def intra_rec_push(IntraChunkOut* out, int lstart, int lend, int lineno) -> bool
+    {
+        IntraRec* nr;
+        int ncap;
+        if (out.n == out.cap)
+        {
+            ncap = out.cap * 2;
+            if (ncap < 64) { ncap = 64; };
+            if (ncap > 134217728) { return false; };
+            nr = (IntraRec*)realloc((void*)out.recs, (size_t)ncap * (size_t)((sizeof(IntraRec) + 7) / 8));
+            if (nr == (IntraRec*)0) { return false; };
+            out.recs = nr;
+            out.cap = ncap;
+        };
+        out.recs[out.n].lstart = lstart;
+        out.recs[out.n].lend = lend;
+        out.recs[out.n].lineno = lineno;
+        out.n = out.n + 1;
+        return true;
+    };
+
+    def intra_out_grow(IntraChunkOut* out, int need) -> bool
+    {
+        int ncap;
+        byte* nb;
+        if (need <= out.out_cap) { return true; };
+        ncap = out.out_cap * 2;
+        if (ncap < 4096) { ncap = 4096; };
+        while (ncap < need)
+        {
+            if (ncap > 134217728) { return false; };
+            ncap = ncap * 2;
+        };
+        nb = (byte*)realloc((void*)out.outbuf, (size_t)ncap);
+        if (nb == (byte*)0) { return false; };
+        out.outbuf = nb;
+        out.out_cap = ncap;
+        return true;
+    };
+
+    def intra_out_line(IntraChunkOut* out, byte* srcp, int n) -> bool
+    {
+        int need;
+        int ncap;
+        byte* nb;
+        need = out.out_len + n + 1;
+        if (need > out.out_cap)
+        {
+            ncap = out.out_cap * 2;
+            if (ncap < 4096) { ncap = 4096; };
+            while (ncap < need)
+            {
+                if (ncap > 134217728) { return false; };
+                ncap = ncap * 2;
+            };
+            nb = (byte*)realloc((void*)out.outbuf, (size_t)ncap);
+            if (nb == (byte*)0) { return false; };
+            out.outbuf = nb;
+            out.out_cap = ncap;
+        };
+        if (n > 0)
+        {
+            memcpy((void*)(out.outbuf + out.out_len), (void*)srcp, (size_t)n);
+            out.out_len = out.out_len + n;
+        };
+        out.outbuf[out.out_len] = (byte)'\n';
+        out.out_len = out.out_len + 1;
+        return true;
+    };
+
+    // Shared per-match line handling for the intra-file workers: resolves
+    // the line containing mstart, applies lazy-NUL detection, line numbers
+    // and record/output buffering, and updates the match counters.
+    def intra_take_match(IntraTask* t, IntraChunkOut* out, int mstart, int* cur_lstart, int* counted_off, int* local_nl, bool* aborted) -> void
+    {
+        int r;
+        int lstart;
+        int d;
+        int delim_idx;
+        int local_lineno;
+        r = rgbuf::mem_rfind_byte(t.src + t.start, mstart - t.start, (byte)'\n');
+        if (r >= 0) { lstart = t.start + r + 1; } else { lstart = t.start; };
+        if (lstart !== *cur_lstart)
+        {
+            d = rgbuf::mem_find_byte(t.src + mstart, t.end - mstart, (byte)'\n');
+            if (d >= 0) { delim_idx = mstart + d; } else { delim_idx = t.end; };
+            if (t.lazy_bin & rgbuf::mem_find_byte(t.src + lstart, delim_idx - lstart, (byte)0) >= 0)
+            {
+                // Sequential semantics stop at the first NUL on a matched
+                // line; fall back and let the sequential scanner record it.
+                out.saw_nul = true;
+                *aborted = true;
+                return;
+            };
+            if (t.want_ln)
+            {
+                *local_nl = *local_nl + rgbuf::mem_count_byte(t.src + *counted_off, lstart - *counted_off, (byte)'\n');
+                *counted_off = lstart;
+                local_lineno = *local_nl + 1;
+            }
+            else
+            {
+                local_lineno = 0;
+            };
+            if (t.want_recs)
+            {
+                if (t.want_bytes)
+                {
+                    if (!intra_out_line(out, t.src + lstart, delim_idx - lstart))
+                    {
+                        out.failed = true;
+                        *aborted = true;
+                        return;
+                    };
+                }
+                else if (!intra_rec_push(out, lstart, delim_idx, local_lineno))
+                {
+                    out.failed = true;
+                    *aborted = true;
+                    return;
+                };
+            };
+            *cur_lstart = lstart;
+            out.matched_lines = out.matched_lines + 1;
+        };
+        out.match_count = out.match_count + 1;
+    };
+
+    // doc/24 phase 3: fused line probe for a match at `s` inside a chunk
+    // [start, end): finds the line start (previous '\n' or chunk start), the
+    // line end (next '\n' or chunk end) and whether a NUL occurs before the
+    // line end, in one helper call with an AVX2 forward scan.
+    struct LineProbe
+    {
+        byte* src;
+        int s;
+        int start;
+        int end;
+        int lstart;
+        int delim;
+        int nul;
+    };
+
+    def intra_line_probe(LineProbe* lp) -> void
+    {
+#ifdef __ARCH_X86_64__
+        if (compiler.target.has_avx2)
+        {
+            volatile asm
+            {
+                movq $0, %r10
+                movq 0(%r10), %rdi
+                movslq 8(%r10), %rsi
+                leaq (%rdi,%rsi,1), %rsi
+                movslq 12(%r10), %rax
+                leaq (%rdi,%rax,1), %r8
+                leaq -1(%rsi), %rdx
+            .Llp_back:
+                cmpq %r8, %rdx
+                jl .Llp_no_bs
+                cmpb $$10, (%rdx)
+                je .Llp_found_bs
+                decq %rdx
+                jmp .Llp_back
+            .Llp_no_bs:
+                movl 12(%r10), %ecx
+                jmp .Llp_have_ls
+            .Llp_found_bs:
+                movq %rdx, %rcx
+                subq %rdi, %rcx
+                incl %ecx
+            .Llp_have_ls:
+                movl %ecx, 20(%r10)
+                movslq %ecx, %rdx
+                leaq (%rdi,%rdx,1), %rsi
+                movslq 16(%r10), %rax
+                leaq (%rdi,%rax,1), %r8
+                vpxor %ymm1, %ymm1, %ymm1
+                movl $$10, %eax
+                movd %eax, %xmm0
+                vpbroadcastb %xmm0, %ymm0
+                xorl %r9d, %r9d
+            .Llp_fwd:
+                movq %r8, %rax
+                subq %rsi, %rax
+                cmpq $$32, %rax
+                jl .Llp_tail
+                vmovdqu (%rsi), %ymm2
+                vpcmpeqb %ymm0, %ymm2, %ymm3
+                vpmovmskb %ymm3, %eax
+                vpcmpeqb %ymm1, %ymm2, %ymm4
+                vpmovmskb %ymm4, %ecx
+                testl %eax, %eax
+                jnz .Llp_nl_hit
+                orl %ecx, %r9d
+                addq $$32, %rsi
+                jmp .Llp_fwd
+            .Llp_nl_hit:
+                bsfl %eax, %edx
+                testl %ecx, %ecx
+                jz .Llp_nn_blk
+                bsfl %ecx, %r11d
+                cmpl %edx, %r11d
+                jge .Llp_nn_blk
+                movl $$1, %r9d
+            .Llp_nn_blk:
+                movq %rsi, %rax
+                subq %rdi, %rax
+                addl %edx, %eax
+                movl %eax, 24(%r10)
+                jmp .Llp_done
+            .Llp_tail:
+                cmpq %r8, %rsi
+                jge .Llp_end_delim
+                movzbl (%rsi), %eax
+                cmpl $$10, %eax
+                je .Llp_tail_nl
+                testl %eax, %eax
+                jnz .Llp_tail_next
+                movl $$1, %r9d
+            .Llp_tail_next:
+                incq %rsi
+                jmp .Llp_tail
+            .Llp_tail_nl:
+                movq %rsi, %rax
+                subq %rdi, %rax
+                movl %eax, 24(%r10)
+                jmp .Llp_done
+            .Llp_end_delim:
+                movl 16(%r10), %eax
+                movl %eax, 24(%r10)
+            .Llp_done:
+                movl %r9d, 28(%r10)
+                vzeroupper
+            } : : "r"(lp) : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "memory";
+            return;
+        };
+#endif;
+        {
+            int i;
+            int j;
+            int nul = 0;
+            i = lp.s - 1;
+            while (i >= lp.start & lp.src[i] !== (byte)'\n') { i--; };
+            lp.lstart = i + 1;
+            j = lp.lstart;
+            while (j < lp.end & lp.src[j] !== (byte)'\n')
+            {
+                if (lp.src[j] == (byte)0) { nul = 1; };
+                j++;
+            };
+            lp.delim = j;
+            lp.nul = nul;
+        };
+    };
+
+    // Scans one chunk [t.start, t.end) of the mapped file with the worker's
+    // private cursor state (lm.lit_next / lit_hay are reset per chunk).
+    def intra_scan_one(Matcher* lm, IntraTask* t) -> void
+    {
+        IntraChunkOut* out = t.out;
+        int pos;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        int cur_lstart = -1;
+        int counted_off;
+        int local_nl = 0;
+        bool aborted = false;
+        bool batch = false;
+        byte* spat;
+        int splen = 0;
+        int sproff = 0;
+        byte spch;
+        u64 spw0;
+        u64 spw1;
+        u64 spm0;
+        u64 spm1;
+        int[256] hits;
+        int nh;
+        int scan_from;
+        int kk;
+        int h;
+        int s;
+        int next_ok;
+        int maxs;
+        int limit;
+        u64 v0;
+        u64 v1;
+        bool eq;
+        void* pv;
+        void* pv2;
+        void* pv3;
+        int r;
+        int lstart;
+        int d;
+        int delim_idx;
+        int local_lineno;
+        int clen;
+        int need;
+        LineProbe lp;
+        out.recs = (IntraRec*)0;
+        out.n = 0;
+        out.cap = 0;
+        out.matched_lines = 0;
+        out.match_count = 0;
+        out.nl_total = 0;
+        out.saw_nul = false;
+        out.failed = false;
+        out.outbuf = (byte*)0;
+        out.out_len = 0;
+        out.out_cap = 0;
+        pos = t.start;
+        counted_off = t.start;
+        // Single literal with a rare-byte choice: scan all rare-byte hits in
+        // one AVX2 batch pass per range and verify candidates with inline
+        // word compares instead of per-match sentinel/memmem calls.
+        if (lm.n_lits == 1 & lm.rare_ready & lm.lit_rare_off !== (int*)0 &
+            lm.lit_lens[0] >= 3 & lm.lit_lens[0] <= 16 & lm.lit_rare_off[0] >= 0)
+        {
+            batch = true;
+            spat = lm.lit_ptrs[0];
+            splen = lm.lit_lens[0];
+            sproff = lm.lit_rare_off[0];
+            spch = spat[sproff];
+            spw0 = (u64)0;
+            spw1 = (u64)0;
+            spm0 = (u64)0xFFFFFFFFFFFFFFFFul;
+            spm1 = (u64)0;
+            for (kk = 0; kk < splen & kk < 8; kk++)
+            {
+                spw0 = spw0 `| ((u64)spat[kk] << (8 * kk));
+            };
+            if (splen < 8)
+            {
+                spm0 = ((u64)1 << (8 * splen)) - (u64)1;
+            };
+            if (splen > 8)
+            {
+                for (kk = 0; kk < splen - 8; kk++)
+                {
+                    spw1 = spw1 `| ((u64)spat[8 + kk] << (8 * kk));
+                };
+                if (splen - 8 < 8)
+                {
+                    spm1 = ((u64)1 << (8 * (splen - 8))) - (u64)1;
+                }
+                else
+                {
+                    spm1 = (u64)0xFFFFFFFFFFFFFFFFul;
+                };
+            };
+        };
+        if (batch)
+        {
+            maxs = t.end - splen;
+            limit = maxs + sproff + 1;
+            scan_from = t.start + sproff;
+            next_ok = t.start;
+            while (next_ok <= maxs & scan_from < limit & !aborted)
+            {
+                nh = rgbuf::mem_scan_byte_batch(t.src, scan_from, limit, spch, @hits[0], 256);
+                if (nh <= 0) { break; };
+                for (kk = 0; kk < nh & !aborted; kk++)
+                {
+                    h = hits[kk];
+                    s = h - sproff;
+                    if (s < next_ok) { continue; };
+                    eq = false;
+                    if (s + 16 <= t.end)
+                    {
+                        v0 = *(u64*)(t.src + s);
+                        if (((v0 `^| spw0) `& spm0) == (u64)0)
+                        {
+                            if (splen <= 8) { eq = true; }
+                            else
+                            {
+                                v1 = *(u64*)(t.src + s + 8);
+                                eq = (((v1 `^| spw1) `& spm1) == (u64)0);
+                            };
+                        };
+                    }
+                    else
+                    {
+                        eq = rgbuf::mem_eq_n(t.src + s, spat, splen);
+                    };
+                    if (!eq) { continue; };
+                    // Inlined line handling for the hot single-literal path:
+                    // one fused line-probe call replaces the per-match
+                    // memrchr/memchr/NUL lookups.
+                    lp.src = t.src;
+                    lp.s = s;
+                    lp.start = t.start;
+                    lp.end = t.end;
+                    lp.lstart = 0;
+                    lp.delim = 0;
+                    lp.nul = 0;
+                    intra_line_probe(@lp);
+                    lstart = lp.lstart;
+                    if (lstart !== cur_lstart)
+                    {
+                        delim_idx = lp.delim;
+                        if (t.lazy_bin & lp.nul !== 0)
+                        {
+                            out.saw_nul = true;
+                            aborted = true;
+                            break;
+                        };
+                        if (t.want_ln)
+                        {
+                            local_nl = local_nl + rgbuf::mem_count_byte(t.src + counted_off, lstart - counted_off, (byte)'\n');
+                            counted_off = lstart;
+                            local_lineno = local_nl + 1;
+                        }
+                        else
+                        {
+                            local_lineno = 0;
+                        };
+                        if (t.want_recs)
+                        {
+                            if (t.want_bytes)
+                            {
+                                clen = delim_idx - lstart;
+                                need = out.out_len + clen + 1;
+                                if (need > out.out_cap)
+                                {
+                                    if (!intra_out_grow(out, need))
+                                    {
+                                        out.failed = true;
+                                        aborted = true;
+                                        break;
+                                    };
+                                };
+                                if (clen > 0)
+                                {
+                                    memcpy((void*)(out.outbuf + out.out_len), (void*)(t.src + lstart), (size_t)clen);
+                                };
+                                out.outbuf[out.out_len + clen] = (byte)'\n';
+                                out.out_len = need;
+                            }
+                            else if (!intra_rec_push(out, lstart, delim_idx, local_lineno))
+                            {
+                                out.failed = true;
+                                aborted = true;
+                                break;
+                            };
+                        };
+                        cur_lstart = lstart;
+                        out.matched_lines = out.matched_lines + 1;
+                    };
+                    out.match_count = out.match_count + 1;
+                    next_ok = s + splen;
+                };
+                scan_from = hits[nh - 1] + 1;
+            };
+        }
+        else
+        {
+            while (!aborted & mat_next(lm, t.src, t.end, @pos, @last_end, @done, @sp))
+            {
+                intra_take_match(t, out, sp.start, @cur_lstart, @counted_off, @local_nl, @aborted);
+            };
+        };
+        if (t.want_ln & !aborted & !out.failed)
+        {
+            out.nl_total = local_nl +
+                rgbuf::mem_count_byte(t.src + counted_off, t.end - counted_off, (byte)'\n');
+        };
+    };
+
+    // Worker entry: claims chunk indices from the shared queue until none
+    // remain, so scheduling/hyperthread imbalance balances dynamically.
+    def intra_run_chunks(void* arg) -> void*
+    {
+        IntraRun* r = (IntraRun*)arg;
+        Matcher lm;
+        int ns;
+        int idx;
+        lm = *r.base_m;
+        ns = lm.n_lit_scan;
+        if (ns <= 0) { ns = lm.n_lits; };
+        if (ns < 1) { ns = 1; };
+        lm.lit_next = (int*)malloc((size_t)ns * (size_t)4);
+        if (lm.lit_next == (int*)0)
+        {
+            *(r.failed_flag) = 1;
+            return (void*)0;
+        };
+        while (true)
+        {
+            mutex_lock(r.mu);
+            idx = *(r.next_idx);
+            *(r.next_idx) = idx + 1;
+            mutex_unlock(r.mu);
+            if (idx >= r.n_chunks) { break; };
+            lm.lit_hay = (byte*)0;
+            lm.lit_hay_len = -1;
+            lm.lit_last_start = -1;
+            intra_scan_one(@lm, @r.tasks[idx]);
+        };
+        free((void*)lm.lit_next);
+        return (void*)0;
+    };
+
+    // doc/24 phase 3/4: batch-emit matched line records into the Writer with
+    // one reserve per chunk (avoids a w_plain_line call per matched line).
+    def intra_emit_recs(Writer* w, byte* src, IntraRec* recs, int n, int base_ln, bool has_ln) -> void
+    {
+        int j;
+        int p;
+        int total = 0;
+        int ln;
+        int x;
+        byte[16] tmp;
+        int nd;
+        int k;
+        int clen;
+        if (n <= 0) { return; };
+        for (j = 0; j < n; j++)
+        {
+            clen = recs[j].lend - recs[j].lstart;
+            total = total + clen + 1;
+            if (has_ln)
+            {
+                ln = base_ln + recs[j].lineno;
+                nd = 1;
+                x = ln;
+                while (x >= 10) { x = x / 10; nd++; };
+                total = total + nd + 1;
+            };
+        };
+        if (!w_reserve(w, total)) { return; };
+        p = w.len;
+        for (j = 0; j < n; j++)
+        {
+            if (has_ln)
+            {
+                ln = base_ln + recs[j].lineno;
+                x = ln;
+                nd = 0;
+                if (x <= 0)
+                {
+                    tmp[0] = (byte)'0';
+                    nd = 1;
+                }
+                else
+                {
+                    while (x > 0 & nd < 15)
+                    {
+                        tmp[nd] = (byte)((x % 10) + 48);
+                        x = x / 10;
+                        nd++;
+                    };
+                };
+                for (k = nd - 1; k >= 0; k--)
+                {
+                    w.buf[p] = tmp[k];
+                    p++;
+                };
+                w.buf[p] = (byte)':';
+                p++;
+            };
+            clen = recs[j].lend - recs[j].lstart;
+            if (clen > 0)
+            {
+                memcpy((void*)(w.buf + p), (void*)(src + recs[j].lstart), (size_t)clen);
+                p = p + clen;
+            };
+            w.buf[p] = (byte)'\n';
+            p++;
+        };
+        w.len = p;
+        if (w.count_bytes) { w.counted = w.counted + (i64)total; };
+        if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
+    };
+
+    // Returns 1 when the parallel scan produced complete results (written to
+    // *fm/*cl/*cm and, for plain output, emitted to st.w), 0 to fall back to
+    // the sequential scanner without having emitted or recorded anything.
+    def intra_scan_file(SearchState* st, byte* src, int len, Options* o, bool want_recs, bool* fm, int* cl, int* cm) -> int
+    {
+        IntraTask[16] tasks;
+        IntraChunkOut[16] outs;
+        Thread*[16] threads;
+        int[17] bounds;
+        IntraRun run;
+        Mutex* mu;
+        int next_idx = 0;
+        int failed = 0;
+        int n;
+        int nchunks;
+        int nb;
+        int nworkers;
+        int created = 0;
+        int i;
+        int raw;
+        int d;
+        int ns;
+        int bad = 0;
+        int total = 0;
+        int matches = 0;
+        int base_ln = 0;
+        byte* dummy;
+        n = intra_thread_count(o);
+        if (n > 16) { n = 16; };
+        if (n < 2) { return 0; };
+        // Two chunks per worker so the shared queue balances uneven chunks
+        // (e.g. hyperthread siblings on the same physical core).
+        nchunks = n * 4;
+        if (nchunks > 16) { nchunks = 16; };
+        bounds[0] = 0;
+        nb = 1;
+        for (i = 1; i < nchunks; i++)
+        {
+            raw = (int)(((i64)len * (i64)i) / (i64)nchunks);
+            if (raw <= bounds[nb - 1]) { continue; };
+            d = rgbuf::mem_find_byte(src + raw, len - raw, (byte)'\n');
+            if (d >= 0) { ns = raw + d + 1; } else { ns = len; };
+            if (ns > bounds[nb - 1] & ns < len)
+            {
+                bounds[nb] = ns;
+                nb = nb + 1;
+            };
+        };
+        bounds[nb] = len;
+        if (nb < 2) { return 0; };
+        mat_prepare_rare(@st.m, src, len);
+        for (i = 0; i < nb; i++)
+        {
+            tasks[i].src = src;
+            tasks[i].start = bounds[i];
+            tasks[i].end = bounds[i + 1];
+            tasks[i].want_ln = st.line_number;
+            tasks[i].want_recs = want_recs;
+            tasks[i].want_bytes = want_recs & !st.line_number;
+            tasks[i].lazy_bin = st.lazy_bin;
+            tasks[i].out = @outs[i];
+            outs[i].recs = (IntraRec*)0;
+            outs[i].n = 0;
+            outs[i].outbuf = (byte*)0;
+            outs[i].out_len = 0;
+            outs[i].out_cap = 0;
+            outs[i].failed = false;
+            outs[i].saw_nul = false;
+            threads[i] = (Thread*)0;
+        };
+        mu = (Mutex*)fmalloc(((sizeof(Mutex) + 7) / 8));
+        if (mu == (Mutex*)0) { return 0; };
+        mutex_init(mu);
+        run.mu = mu;
+        run.next_idx = @next_idx;
+        run.failed_flag = @failed;
+        run.base_m = @st.m;
+        run.n_chunks = nb;
+        run.tasks = @tasks[0];
+        run.outs = @outs[0];
+        nworkers = n;
+        if (nworkers > nb) { nworkers = nb; };
+        for (i = 1; i < nworkers; i++)
+        {
+            threads[i] = (Thread*)fmalloc(((sizeof(Thread) + 7) / 8));
+            if (threads[i] == (Thread*)0) { break; };
+            if (thread_create(@intra_run_chunks, (void*)@run, threads[i]) !== THREAD_OK)
+            {
+                ffree((void*)threads[i]);
+                threads[i] = (Thread*)0;
+                break;
+            };
+            created = created + 1;
+        };
+        // The main thread is also a worker; any failed thread_create just
+        // leaves fewer workers, and the remaining ones drain the queue.
+        dummy = (byte*)intra_run_chunks((void*)@run);
+        for (i = 1; i <= created; i++)
+        {
+            thread_join(threads[i]);
+            ffree((void*)threads[i]);
+            threads[i] = (Thread*)0;
+        };
+
+        mutex_destroy(mu);
+        ffree((void*)mu);
+        if (failed !== 0) { bad = 1; };
+        if (bad == 0)
+        {
+            for (i = 0; i < nb; i++)
+            {
+                if (outs[i].failed | outs[i].saw_nul) { bad = 1; };
+            };
+        };
+        if (bad == 0)
+        {
+            for (i = 0; i < nb; i++)
+            {
+                if (want_recs & st.line_number)
+                {
+                    intra_emit_recs(@st.w, src, outs[i].recs, outs[i].n, base_ln, st.line_number);
+                }
+                else if (want_recs & outs[i].out_len > 0)
+                {
+                    w_bytes(@st.w, outs[i].outbuf, outs[i].out_len);
+                };
+                total = total + outs[i].matched_lines;
+                matches = matches + outs[i].match_count;
+                base_ln = base_ln + outs[i].nl_total;
+            };
+        };
+        for (i = 0; i < nb; i++)
+        {
+            if (outs[i].recs !== (IntraRec*)0) { free((void*)outs[i].recs); };
+            if (outs[i].outbuf !== (byte*)0) { free((void*)outs[i].outbuf); };
+        };
+        if (bad !== 0) { return 0; };
+        *fm = total > 0;
+        *cl = total;
+        *cm = matches;
+        if (want_recs & total > 0) { st.any_group_printed = true; };
+        return 1;
+    };
+
     def process_file(SearchState* st, byte* path, bool explicit_root, bool is_stdin) -> void
     {
         Options* o = st.o;
@@ -6475,6 +7452,17 @@ namespace rgsearch
                                 !o.vimgrep & !st.vimgrep & !o.trim &
                                 o.max_columns <= 0 & !o.null_data & !o.crlf &
                                 !(binary & !text_mode);
+            bool par_intra = false;
+            if (intra_scan_eligible(st, o, buf, direct_plain, direct_count))
+            {
+                if (intra_scan_file(st, buf.buf, buf.len, o, direct_plain,
+                                    @file_match, @count_lines, @count_matches) !== 0)
+                {
+                    par_intra = true;
+                };
+            };
+            if (!par_intra)
+            {
             if (st.m.lit_fast | (!st.m.cand_valid & mat_whole_safe(st, o)))
             {
                 if (direct_plain)
@@ -6516,6 +7504,7 @@ namespace rgsearch
                     sparse_collect_req(st, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
                                        st.m.max_count, true, false);
                 };
+            };
             };
         }
         else if (will_sparse_invert)
@@ -6823,6 +7812,7 @@ namespace rgsearch
         st.heading_any = false;
         st.file_heading_printed = false;
         st.broken_pipe = false;
+        st.par_file_pool = false;
         st.stat_matches = (i64)0;
         st.stat_lines = (i64)0;
         st.stat_files_with = (i64)0;
@@ -7025,6 +8015,7 @@ namespace rgsearch
         st.heading_any = false;
         st.file_heading_printed = false;
         st.broken_pipe = false;
+        st.par_file_pool = true;
         st.t_search_start_ns = sh.t_search_start_ns;
         st.t_total_start_ns = sh.t_total_start_ns;
     };

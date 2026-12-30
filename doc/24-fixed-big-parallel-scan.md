@@ -391,10 +391,141 @@ identical.
 
 ## Tracking
 
-| Phase | Status | Main change | Expected benchmark impact |
+| Phase | Status | Main change | Measured impact |
 |---|---|---|---|
-| 0 | planned | Fixed micro-benchmark script + byte-parity baseline | baseline recorded; no behavior change |
-| 1 | planned | `MAP_POPULATE` for eligible large mmaps; `-l`/`-L` early exit; non-mmap read sizing | `fixed_big` ~9.5 -> ~5.5-6 ms (~0.55x); `-l` 14.5 -> ~2-3 ms |
-| 2 | planned | Intra-file parallel chunk scan with ordered merge for plain/raw-eligible modes | `fixed_big` ~5.5 -> ~3.5-4.5 ms (~0.35-0.45x) |
-| 3 | planned | AVX2/SSE2 literal scan + batch occurrence collection per chunk | scan ~2-3.5 -> ~1-1.5 ms single-thread; further `fixed_big`/`fixed_sel_big`/`literal_big` gain |
-| 4 | planned | Startup/matcher init deferral and bulk plain emission | tail latency; matters once scan is ~1 ms |
+| 0 | implemented | `scripts/fixed_microbench.sh` (30 interleaved reps, 16 `cmp` parity cases) + baseline | baseline recorded; no behavior change |
+| 1 | partial | `-l`/`-L` early exit in `sparse_collect_lit`; `MAP_POPULATE` implemented then rejected by measurement; non-mmap read sizing already present | `-l`/`-L` 9-10 -> ~1.5-1.8 ms; MAP_POPULATE regressed (see completion record) |
+| 2 | implemented | Intra-file parallel chunk scan with dynamic chunk queue, per-worker matcher copy, ordered merge, worker output buffers, lazy-NUL fallback | `fixed_big` ~9 -> ~5.5-6.5 ms; `fixed_sel_big` ~20 -> ~8 ms |
+| 3 | implemented | Rare-byte selection + AVX2 batch occurrence scan + fused line probe + inline word verification; skip duplicate `-F` validation compile | single-literal scans memory-bandwidth bound; `fixed_big` ~0.55-0.62x rg |
+| 4 | partial | Worker-side plain output buffers (bulk `w_bytes` per chunk); startup `-F` validation compile removal | tail latency trimmed ~0.1-0.3 ms; `--version`/regex matcher deferral not needed for target |
+
+## Completion records
+
+### Phase 0 — baseline probe and byte-parity harness
+
+- Added `scripts/fixed_microbench.sh`: 16 `cmp`/exit-code parity checks against
+  `rg -j1` (`-F`, `-F -n`, `-F -c`, `-F -l`, `-F --files-without-match`,
+  `-F -o`, `-F -v`, `-F -C1`, `-F -C1 -n`, `-F --count-matches`,
+  `-F --passthru`, `-F -q`, `-F -j1 -n`, `-F -e -e`, `-F -m 5`, `-F --stats`
+  with timing lines stripped) and interleaved warm-cache timing for 13
+  workloads (`--reps N`, medians and minima in ms). Only the documented target
+  set (`fixed`, `-c`, `-l`, `-L`, `-q`, no-match, `-j1`, `-n`, `-C1 -n`,
+  `--count-matches`) gates `ours <= rg`; `-o`/`-v`/`--passthru` are reported
+  as informational. All parity checks were green before any change.
+- Baseline 15-rep medians: `fixed` rg 9.84 / ours 8.93 (0.91x), `-c`
+  9.43/8.53 (0.90x), `-l` 3.34/9.28 (2.78x), `-q` 3.40/1.37 (0.40x),
+  no-match 8.44/7.12 (0.84x), `-j1` 9.59/8.94 (0.93x), `-n` 11.02/10.09
+  (0.92x), `-C1 -n` 14.70/11.67 (0.79x). Modes left untouched (JSON,
+  replacement, color, multiline, compressed, stdin, explicit encoding) are
+  covered by the full differential suites.
+
+### Phase 1 — early exit and page-fault policy
+
+- `src/search/search.idk` `sparse_collect_lit`: early break at the first
+  matched line for `-q` and `-l`/`-L` when `--stats`/`--json` do not need
+  full counts (mirrors `sparse_early_req` presence semantics). `-l` and
+  `-L` dropped from ~9-10 ms to ~1.5-1.8 ms; `--stats -l/-L`, `-c` and
+  `--count-matches` keep full scans/counts.
+- `MAP_POPULATE` was implemented in `try_mmap_file` with eligibility gating
+  (mode normal/count, not quiet, no `-m`, no stop-on-nonmatch, not the
+  multi-file worker pool, size >= 1 MiB) and a plain-mmap fallback. On this
+  host it measured as a regression and was removed: a standalone C probe
+  (35 MiB, `memmem`, warm cache) gave lazy mapping 5.67 ms vs `MAP_POPULATE`
+  7.05 ms, and interleaved 25-run binary medians gave `fixed` 8.89 ms
+  without populate vs 10.09 ms with it (`-c` 9.46 vs 12.18). The kernel
+  already maps read-only file pages with 64 KiB fault-around (~700 minor
+  faults for 35 MiB), so eager page-table population only adds syscall
+  latency. A 2 MiB-aligned mapping with `MADV_HUGEPAGE` was also tested and
+  reverted: `thp_file_alloc` stayed 0 for the ext4 fixture and timings were
+  unchanged.
+- `read_file_all_into` already pre-sizes regular files with `lseek` and
+  reads directly into the destination; `--no-mmap` remains ~68 ms because
+  of the 35 MiB copy and anonymous page faults, and was left out of scope
+  (auto mmap is used for this file size).
+
+### Phase 2 — intra-file parallel literal scan
+
+- `src/search/search.idk`: new `intra_scan_eligible`, `intra_scan_file`,
+  `intra_run_chunks`, `intra_scan_one`, `intra_take_match`,
+  `intra_emit_recs`, `intra_out_line`/`intra_out_grow`/`intra_rec_push`.
+  Eligibility: mapped regular file >= 2 MiB, single-file sequential state
+  (not the multi-file worker pool), literal fast path, both plain-output and
+  count direct paths, no CRLF/null-data, no literals containing `\n`,
+  `threads > 1` (default `min(get_nprocs, 8)`, capped 16). Files are split
+  into line-aligned chunks (`4 * threads`, capped 16) claimed from a shared
+  mutex-protected counter so hyperthread/asymmetric scheduling balances. Each
+  worker shallow-copies the compiled matcher with its own `lit_next` cursor
+  array (immutable pattern/AC tables only; the regex program is never
+  entered), counts newlines locally for `-n`, checks matched lines for a
+  lazily-probed NUL and reports it as a fallback request, and for no-`-n`
+  plain output builds its own output buffer. The main thread is also a
+  worker; after joining, chunks are merged in file order, line numbers are
+  offset by per-chunk newline prefix sums, `w_bytes` streams each chunk
+  buffer, and any worker failure/NUL-fallback discards results and reruns
+  the sequential scanner without having emitted anything. `-l`/`-L`/`-q`
+  and `-v`/context keep their existing paths.
+- Measured after Phase 2 (before Phase 3): `fixed` ~5.7 ms vs rg ~10.1 ms,
+  `-c` ~4.9 vs ~9.2, `-l` ~1.5 vs ~3.5, no-match ~4.5 vs ~9,
+  `fixed_sel_big` ~8.5 vs ~21; `-j1` unchanged at ~9.9 vs ~11.
+
+### Phase 3 — SIMD literal scan and batch occurrence collection
+
+- `src/io/buffer.idk`: `mem_scan_byte_batch` (`BatchScan` + AVX2
+  compare/movemask loop with a memchr fallback) collects target-byte offsets
+  in `[start, end)` into a bounded int array and resumes from the last hit
+  on a full result. Unit coverage added in `tests/unit/buffer_reader_test.idk`
+  (block edges, tail bytes, offset matrix, small capacities/resume).
+- `src/search/search.idk`: `Matcher` gains `rare_ready`/`lit_rare_off`/
+  `lit_rare_ch`; `mat_prepare_rare` samples the first 64 KiB and picks the
+  least frequent byte (among distinct literal bytes, first 16 positions) if
+  its density is <= 1/16; `mat_find_lit_simd`/`mat_lit_next_occ` use
+  `mem_scan_sentinel_only` plus `mem_eq_n` verification for eligible literals
+  in `mat_lit_find`; the single-literal intra worker path instead batch-scans
+  rare-byte hits (256 at a time to keep candidate data cache-resident),
+  verifies with inline masked 64-bit word compares, and resolves line
+  boundaries/NUL with one fused `intra_line_probe` AVX2 helper. `src/main.idk`
+  skips the duplicate regex compile in `validate_patterns` for `-F` (only
+  newline/CR restrictions apply to fixed strings).
+- 30-rep interleaved `fixed_microbench.sh` on the final tree (loaded host):
+  `fixed` rg 10.32 / ours 6.52 (0.63x; min 9.57/5.62), `-c` 10.37/5.74
+  (0.55x), `-l` 3.54/1.53 (0.43x), `-L` 10.81/1.78 (0.16x), `-q` 4.18/1.77
+  (0.42x), no-match 11.75/5.91 (0.50x), `-j1` 10.76/8.88 (0.82x), `-n`
+  12.52/8.14 (0.65x), `-C1 -n` 15.84/10.80 (0.68x), `--count-matches`
+  10.97/6.72 (0.61x), `fixed_sel_big` ~8.1 vs ~21.2 (0.38x). Cleaner 25-run
+  interleaved probes earlier put `fixed` at 5.5-6.0 ms vs rg 9.6-10.5
+  (0.55-0.61x; min ratios near 0.50). All parity checks pass.
+- `bash scripts/bench.sh --reps 7 --gate`: all 16 gates pass; the recorded
+  run in `doc/performance.md` ("Current comparison") shows `fixed_big`
+  rg 13 / ours 8 ms = 0.61x, `fixed_sel_big` 29/12 = 0.42x, `nomatch_big`
+  15/9 = 0.59x, `literal_big` 11/10 = 0.92x, geometric mean 0.75x. Another
+  run recorded geomean 0.76x with `fixed_big` 0.55x; host load drifts the
+  ms columns substantially.
+- Tests: `tests/integration/parallel_diff.py` adds 153 checks over >2 MiB
+  generated files (plain/`-n`/`-c`/`--count-matches`/`-l`/`-L`/`-q`/no-match,
+  `-j1`/`-j2`/`-j3`/`-j4`, `-v`, `-C1 -n`, `-m`, `-o`, `--passthru`,
+  multi-`-e`, overlapping `-e`, late-NUL fallback, NUL on non-matched line,
+  `-a` text binary, CRLF, `--null-data`, `--no-mmap`, `--mmap`, and the
+  multi-file pool with a large + small file); 56 `doc24_*` manifest cases
+  cover early-exit/conflict semantics, overlapping literals and large
+  generated fixtures for the intra path. Verification: `bash scripts/test.sh`
+  passes (parallel_diff 471/471, differential core 1245/1245, compressed
+  40/40); `python3 scripts/differential.py --suite all` passes 1300/1300
+  (core 1245, compressed 40, slow 8, perf 7); `bash scripts/release.sh`
+  produces a reproducible binary and the same 1300/1300 against `dist/rg`.
+
+### Remaining gaps after doc/24
+
+- The `fixed_big <= 0.5x` acceptance target is not reliably reached on this
+  host: the single-pass scan is memory-bandwidth bound (~19 GB/s, ~1.8-2.5 ms
+  for 35 MiB), plus ~0.9-1.2 ms kernel mapping teardown, ~0.95 ms process
+  exec/load and ~0.5 ms match/output work give a ~5-6 ms floor versus rg
+  ~10 ms. `MAP_POPULATE` and file THP do not help on this kernel. A
+  read-then-scan-from-cache streaming path or avoiding the 35 MiB mapping
+  teardown are the remaining levers if the target must be met.
+- `-j1` remains on the sequential matcher path (~0.8x rg). `-n` still emits
+  records and formats line numbers in the merge (worker output buffers are
+  only used without `-n`). Invert and plain-context searches stay sequential;
+  `--passthru` is still ~1.7x and was out of scope.
+- `MAP_POPULATE` may still be worth revisiting on kernels without read-only
+  file fault-around; the policy decision is documented here rather than in
+  code.

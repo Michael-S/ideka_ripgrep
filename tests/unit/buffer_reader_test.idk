@@ -350,6 +350,73 @@ def main() -> int
         return fail("mem_eq_n");
     };
 
+    // doc/24 phase 3: mem_scan_byte_batch over block boundaries, offsets,
+    // tail bytes and small capacities (resuming after a full result). The
+    // buffer keeps the newline/sentinel pattern above and adds target hits
+    // at 32-byte block edges and the final byte.
+    {
+        int[80] bref;
+        int[80] bout;
+        int bstart;
+        int bend;
+        int bmax;
+        int bn;
+        int bi2;
+        int bcnt;
+        int bpos;
+        int bgot;
+        for (si = 0; si < 160; si++) { scanbuf[si] = (byte)(97 + (si % 26)); };
+        scanbuf[0] = (byte)'_';
+        scanbuf[31] = (byte)'_';
+        scanbuf[32] = (byte)'_';
+        scanbuf[63] = (byte)'_';
+        scanbuf[64] = (byte)'_';
+        scanbuf[95] = (byte)'_';
+        scanbuf[127] = (byte)'_';
+        scanbuf[159] = (byte)'_';
+        if (mem_scan_byte_batch(@scanbuf[0], 0, 160, (byte)'_', @bout[0], 80) !== 8)
+        {
+            return fail("mem_scan_byte_batch count");
+        };
+        if (bout[0] !== 0 | bout[1] !== 31 | bout[2] !== 32 | bout[3] !== 63 |
+            bout[4] !== 64 | bout[5] !== 95 | bout[6] !== 127 | bout[7] !== 159)
+        {
+            return fail("mem_scan_byte_batch offsets");
+        };
+        for (bstart = 0; bstart < 70; bstart = bstart + 7)
+        {
+            for (bend = bstart; bend <= 160; bend = bend + 11)
+            {
+                bcnt = 0;
+                for (bi2 = bstart; bi2 < bend; bi2++)
+                {
+                    if (scanbuf[bi2] == (byte)'_') { bref[bcnt] = bi2; bcnt++; };
+                };
+                for (bmax = 1; bmax <= 9; bmax = bmax + 4)
+                {
+                    bpos = bstart;
+                    bn = 0;
+                    while (true)
+                    {
+                        bgot = mem_scan_byte_batch(@scanbuf[0], bpos, bend, (byte)'_', @bout[0], bmax);
+                        if (bgot <= 0) { break; };
+                        for (bi2 = 0; bi2 < bgot; bi2++)
+                        {
+                            if (bn >= bcnt | bout[bi2] !== bref[bn])
+                            {
+                                return fail("mem_scan_byte_batch matrix");
+                            };
+                            bn++;
+                        };
+                        bpos = bout[bgot - 1] + 1;
+                        if (bpos >= bend) { break; };
+                    };
+                    if (bn !== bcnt) { return fail("mem_scan_byte_batch matrix count"); };
+                };
+            };
+        };
+    };
+
     // Arbitrary-length line split across internal 64 KiB read chunks
     byte* big = (byte*)fmalloc((size_t)200000);
     int bi;

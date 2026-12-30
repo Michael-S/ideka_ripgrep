@@ -154,6 +154,10 @@ def validate_patterns(Options* o) -> bool
             print_error(@err[0]);
             return false;
         };
+        // Fixed strings are literal text (only newline/CR restrictions apply,
+        // checked above), so there is no regex syntax to validate here; the
+        // search layer compiles the literal fast path anyway.
+        if (o.fixed_strings) { continue; };
         if (!re_compile(@prog, o.patterns[i], c_len(o.patterns[i]), @ro, @err[0], 1024))
         {
             print_error(@err[0]);
