@@ -113,7 +113,7 @@ install -Dm644 dist/completions/rg.bash /usr/share/bash-completion/completions/r
 - `doc/20-context-path-optimization.md` — sparse context path optimization
   (all phases implemented)
 - `doc/21-multi-literal-scan-optimization.md` — multi-literal fixed-pattern
-  scan optimization (phase A implemented; phase B open)
+  scan optimization (phases A–B implemented; phase C optional/open)
 
 ## Repository layout
 

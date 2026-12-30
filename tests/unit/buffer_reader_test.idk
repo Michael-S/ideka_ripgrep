@@ -243,6 +243,17 @@ def main() -> int
     if (mem_find_2(hay, 6, (byte)'a', (byte)'b') !== 2) { return fail("mem_find_2"); };
     if (mem_find_literal(hay, 6, "ab\0", 2) !== 2) { return fail("mem_find_literal"); };
     if (mem_find_literal(hay, 6, "zz\0", 2) !== -1) { return fail("mem_find_literal miss"); };
+    if (mem_find_any2(hay, 6, (byte)'b', (byte)'z') !== 3) { return fail("mem_find_any2 first"); };
+    if (mem_find_any2(hay, 6, (byte)'z', (byte)'q') !== 4) { return fail("mem_find_any2 second"); };
+    if (mem_find_any2(hay, 6, (byte)'q', (byte)'w') !== -1) { return fail("mem_find_any2 miss"); };
+    byte[32] anybuf;
+    int ai;
+    for (ai = 0; ai < 32; ai++) { anybuf[ai] = (byte)'.'; };
+    anybuf[17] = (byte)'k';
+    anybuf[23] = (byte)'m';
+    if (mem_find_any2(@anybuf[0], 24, (byte)'k', (byte)'q') !== 17) { return fail("mem_find_any2 word"); };
+    if (mem_find_any2(@anybuf[0], 24, (byte)'q', (byte)'m') !== 23) { return fail("mem_find_any2 tail"); };
+    if (mem_find_any2(@anybuf[0], 23, (byte)'k', (byte)'q') !== 17) { return fail("mem_find_any2 bound"); };
 
     // Arbitrary-length line split across internal 64 KiB read chunks
     byte* big = (byte*)fmalloc((size_t)200000);

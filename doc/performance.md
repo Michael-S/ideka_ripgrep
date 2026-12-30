@@ -719,17 +719,46 @@ warm cache):
   duplicates, color, replace, JSON, `-w` fallback, 16-pattern shared-prefix
   set); full differential 1075/1075 passes.
 
+## doc/21 Phase B — one-pass Aho-Corasick for small literal sets
+
+- Lowered the AC build/use threshold from 16 to 2 for both `mat_store_lits`
+  (over the Phase A scan set) and `mat_setup_cand`; `mat_lit_find` resolves
+  the matched scan literal to the full pattern span exactly as the Phase A
+  memmem path does.
+- `AcMatcher` records its distinct root bytes (`nroot`, `root_bytes`).
+  `ac_root_find` jumps over non-root bytes in `ac_present`/`ac_find_next`
+  using libc `memchr` for one root byte and a new 8-byte SWAR helper
+  `rgbuf::mem_find_any2` (`src/io/buffer.idk`) for two root bytes, with a
+  byte loop for more roots.
+- Benchmarking showed the scalar AC is far faster than per-literal `memmem`
+  when root bytes are rare (six disjoint non-matching literals: 66.4 -> 9.1 ms)
+  but slower when root bytes are dense and the literal set is small (35 MB
+  fixture with `a`/`n` roots: ~118 ms AC vs ~26 ms Phase A memmem).
+  `mat_prefer_ac` therefore samples root-byte density on the first large buffer
+  and picks AC vs memmem using the measured cost model (memmem SIMD ~6 ms per
+  literal pass at 35 MB; scalar AC ~35 ns per candidate); small buffers use
+  `nscans > 2`. The fixture's dense two-literal set stays on the Phase A
+  memmem path; sparse/disjoint multi-literal sets use the one-pass AC.
+- Targeted 20-run medians: `fixed_sel_big` full 26.1 ms vs rg 28.9 ms,
+  `-c` 24.3 vs 22.9 ms; six non-matching literals 9.1 ms vs rg 10.0 ms;
+  single literal 13.1 vs 10.0 ms; `regex_alt_big` 38.6 vs 29.5 ms.
+- `bash scripts/bench.sh --reps 5 --gate` passes all 16 gates (this run:
+  `fixed_sel_big` rg 26 ms vs ours 33 ms, 1.28x; `regex_alt_big` 1.54x;
+  `nomatch_big` 1.67x). Added `mem_find_any2` unit checks and 5
+  `phaseB_lit_*` differential cases; full differential 1080/1080.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2
   byte DFA and Phase 3 literal extraction; the remaining cost is per-line
   candidate scanning and output formatting. `fixed_sel_big` improved from
-  ~2.2-2.6x to ~0.9-1.2x with doc/21 Phase A (gate 5x); disjoint multi-literal
-  sets still do one memmem pass per literal (~66 ms for six non-matching
-  literals) and are the Phase B target. `regex_mid_big` is ~2.0-2.9x (gate 8x)
-  and `regex_alt_big` ~1.0-1.6x. Broad Unicode classes exceed the DFA size cap
-  and fall back to the slot-less Pike VM, though non-ASCII prefix literals are
-  now extracted (`needle_[α-ω]+[0-9]+` micro-benchmark is ~8 vs 10 ms).
+  ~2.2-2.6x to ~0.9-1.4x with doc/21 Phases A-B (gate 5x); sparse/disjoint
+  multi-literal sets now use the one-pass AC (six non-matching literals 9 ms),
+  while dense-root small sets stay on the SIMD memmem scan set. `regex_mid_big`
+  is ~2.0-2.9x (gate 8x) and `regex_alt_big` ~1.0-1.6x. Broad Unicode classes
+  exceed the DFA size cap and fall back to the slot-less Pike VM, though
+  non-ASCII prefix literals are now extracted
+  (`needle_[α-ω]+[0-9]+` micro-benchmark is ~8 vs 10 ms).
 - The DFA falls back to the slot-less VM for assertions (`^`/`$`/`\b`) and
   Unicode case-folded literals; capture extraction still uses the Pike VM.
 - Literal extraction, the multi-literal engine and non-matching-byte

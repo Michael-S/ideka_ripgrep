@@ -344,6 +344,54 @@ namespace rgbuf
         return (int)((u64)p - (u64)buf);
     };
 
+    // Phase B (doc/21): first index containing either b1 or b2, else -1.
+    // SWAR over 8-byte words (has-zero-byte trick), scalar tail.
+    def mem_find_any2(byte* buf, int len, byte b1, byte b2) -> int
+    {
+        int i = 0;
+        int k;
+        u64 w;
+        u64 x1;
+        u64 x2;
+        u64 m;
+        u64 ones;
+        u64 highs;
+        u64 allones;
+        u64 c1;
+        u64 c2;
+        if (len <= 0) { return -1; };
+        ones = (u64)0x0101010101010101ul;
+        highs = (u64)0x8080808080808080ul;
+        allones = (u64)0xFFFFFFFFFFFFFFFFul;
+        c1 = (u64)b1 * ones;
+        c2 = (u64)b2 * ones;
+        while (i + 8 <= len)
+        {
+            w = *(u64*)(buf + i);
+            x1 = w `^| c1;
+            x2 = w `^| c2;
+            m = ((x1 - ones) `& (x1 `^| allones) `& highs) `|
+                ((x2 - ones) `& (x2 `^| allones) `& highs);
+            if (m !== (u64)0)
+            {
+                k = 0;
+                while ((m `& (u64)128) == (u64)0)
+                {
+                    m = m >> 8;
+                    k = k + 1;
+                };
+                return i + k;
+            };
+            i = i + 8;
+        };
+        while (i < len)
+        {
+            if (buf[i] == b1 | buf[i] == b2) { return i; };
+            i = i + 1;
+        };
+        return -1;
+    };
+
     // ------------------------------------------------------------------
     // Error helpers
     // ------------------------------------------------------------------

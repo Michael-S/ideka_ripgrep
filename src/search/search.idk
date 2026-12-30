@@ -246,6 +246,8 @@ namespace rgsearch
         int* trans;
         int use_trans;
         int* has_out;
+        int nroot;
+        byte[256] root_bytes;
         int[256] root_next;
     };
 
@@ -286,6 +288,9 @@ namespace rgsearch
         int cand_last_start;
         AcMatcher ac;
         bool ac_ok;
+        // Phase B (doc/21): engine preference for multi-literal scans
+        // (0 = undecided, 1 = Aho-Corasick, 2 = per-literal memmem).
+        int ac_pref;
         // Per-literal next-occurrence cursor for the fixed-pattern fast path.
         int* lit_next;
         byte* lit_hay;
@@ -851,6 +856,7 @@ namespace rgsearch
         a.trans = (int*)0;
         a.use_trans = 0;
         a.has_out = (int*)0;
+        a.nroot = 0;
         for (i = 0; i < 256; i++) { a.root_next[i] = -1; };
     };
 
@@ -1037,6 +1043,16 @@ namespace rgsearch
             };
             a.use_trans = 1;
         };
+        // Phase B (doc/21): distinct root transition bytes for the root-state
+        // byte skip in ac_find_next/ac_present.
+        for (ch = 0; ch < 256; ch++)
+        {
+            if (a.root_next[ch] >= 0)
+            {
+                a.root_bytes[a.nroot] = (byte)ch;
+                a.nroot = a.nroot + 1;
+            };
+        };
         ffree((void*)q);
         return true;
     };
@@ -1061,16 +1077,49 @@ namespace rgsearch
         return 0;
     };
 
+    def ac_root_find(AcMatcher* a, byte* hay, int len, int start) -> int
+    {
+        int r;
+        int i;
+        if (a.nroot <= 0 | start >= len) { return -1; };
+        if (a.nroot == 1)
+        {
+            r = rgbuf::mem_find_byte(hay + start, len - start, a.root_bytes[0]);
+            if (r < 0) { return -1; };
+            return start + r;
+        };
+        if (a.nroot == 2)
+        {
+            r = rgbuf::mem_find_any2(hay + start, len - start, a.root_bytes[0], a.root_bytes[1]);
+            if (r < 0) { return -1; };
+            return start + r;
+        };
+        i = start;
+        while (i < len)
+        {
+            if (a.root_next[(int)hay[i]] >= 0) { return i; };
+            i = i + 1;
+        };
+        return -1;
+    };
+
     def ac_present(AcMatcher* a, byte* hay, int len) -> bool
     {
         int state = 0;
         int i = 0;
+        int r;
         int ch;
         int t;
         if (a.use_trans)
         {
             while (i < len)
             {
+                if (state == 0 & a.nroot > 0)
+                {
+                    r = ac_root_find(a, hay, len, i);
+                    if (r < 0) { return false; };
+                    i = r;
+                };
                 ch = (int)hay[i];
                 state = a.trans[state * 256 + ch];
                 if (state !== 0 & a.has_out[state] !== 0) { return true; };
@@ -1099,6 +1148,7 @@ namespace rgsearch
     {
         int state = 0;
         int i;
+        int r;
         int ch;
         int t;
         int o;
@@ -1113,6 +1163,12 @@ namespace rgsearch
         i = start;
         while (i < len)
         {
+            if (state == 0 & a.use_trans & a.nroot > 0)
+            {
+                r = ac_root_find(a, hay, len, i);
+                if (r < 0) { break; };
+                i = r;
+            };
             ch = (int)hay[i];
             if (a.use_trans)
             {
@@ -1273,9 +1329,9 @@ namespace rgsearch
         m.lit_hay = (byte*)0;
         m.lit_hay_len = -1;
         m.lit_last_start = -1;
-        if (n >= 16)
+        if (m.n_lit_scan >= 2)
         {
-            m.ac_ok = ac_build(@m.ac, m.lit_ptrs, m.lit_lens, n);
+            m.ac_ok = ac_build(@m.ac, m.lit_scan_ptrs, m.lit_scan_lens, m.n_lit_scan);
         };
         return true;
     };
@@ -1368,17 +1424,62 @@ namespace rgsearch
         m.cand_hay = (byte*)0;
         m.cand_hay_len = -1;
         m.cand_last_start = -1;
-        if (m.cand_n >= 16)
+        if (m.cand_n >= 2)
         {
             m.ac_ok = ac_build(@m.ac, m.cand_ptrs, m.cand_lens, m.cand_n);
         };
+    };
+
+    // Phase B (doc/21): choose one-pass Aho-Corasick vs per-literal memmem.
+    // Memmem is SIMD-backed (one ~6 ms pass per literal over 35 MB), while
+    // the scalar AC pays ~35 ns per root-byte candidate. Sample the root-byte
+    // density once on the first large buffer and pick the cheaper engine;
+    // small buffers use the scan-set size heuristic without locking it in.
+    def mat_prefer_ac(Matcher* m, byte* hay, int len) -> bool
+    {
+        int nscan;
+        int sample;
+        int pos;
+        int r;
+        int hits;
+        i64 est;
+        i64 rhs;
+        if (!m.ac_ok) { return false; };
+        if (m.ac_pref == 1) { return true; };
+        if (m.ac_pref == 2) { return false; };
+        if (m.lit_fast) { nscan = m.n_lit_scan; } else { nscan = m.cand_n; };
+        if (len >= 4096)
+        {
+            sample = len;
+            if (sample > 65536) { sample = 65536; };
+            hits = 0;
+            pos = 0;
+            while (pos < sample)
+            {
+                r = ac_root_find(@m.ac, hay, sample, pos);
+                if (r < 0) { break; };
+                hits++;
+                pos = r + 1;
+                if (hits > 4096) { break; };
+            };
+            est = (i64)hits * (i64)len / (i64)sample;
+            rhs = (i64)len * ((i64)nscan * 159 - 50);
+            if (est * 35000 <= rhs)
+            {
+                m.ac_pref = 1;
+                return true;
+            };
+            m.ac_pref = 2;
+            return false;
+        };
+        return nscan > 2;
     };
 
     def mat_cand_present(Matcher* m, byte* hay, int len) -> bool
     {
         int i;
         if (!m.cand_valid | m.cand_n <= 0) { return false; };
-        if (m.cand_n >= 2 & m.ac_ok) { return ac_present(@m.ac, hay, len); };
+        if (m.ac_ok & mat_prefer_ac(m, hay, len)) { return ac_present(@m.ac, hay, len); };
         for (i = 0; i < m.cand_n; i++)
         {
             if (rgbuf::mem_find_literal(hay, len, m.cand_ptrs[i], m.cand_lens[i]) >= 0) { return true; };
@@ -1399,7 +1500,7 @@ namespace rgsearch
         if (!m.cand_valid | m.cand_n <= 0) { return false; };
         if (start < 0) { start = 0; };
         if (start > len) { return false; };
-        if (m.cand_n >= 16 & m.ac_ok)
+        if (m.ac_ok & mat_prefer_ac(m, hay, len))
         {
             if (!ac_find_next(@m.ac, hay, len, start, @apos, @alen, @apid)) { return false; };
             *pos = apos;
@@ -1524,11 +1625,11 @@ namespace rgsearch
         int apid;
         if (start < 0) { start = 0; };
         if (start > len) { return false; };
-        if (m.n_lits >= 16 & m.ac_ok)
+        if (m.ac_ok & mat_prefer_ac(m, hay, len))
         {
             if (!ac_find_next(@m.ac, hay, len, start, @apos, @alen, @apid)) { return false; };
             out.start = apos;
-            out.end = apos + alen;
+            out.end = mat_lit_resolve_end(m, hay, len, apos);
             return true;
         };
         nscan = m.n_lit_scan;
@@ -1616,6 +1717,7 @@ namespace rgsearch
         m.lit_last_start = -1;
         ac_init(@m.ac);
         m.ac_ok = false;
+        m.ac_pref = 0;
         m.is_pcre = o.pcre2;
         m.invert = o.invert_match;
         m.multiline = o.multiline & !o.stop_on_nonmatch;
@@ -1748,6 +1850,7 @@ namespace rgsearch
         m.lit_last_start = -1;
         if (m.ac_ok | m.ac.nodes !== (AcNode*)0) { ac_free(@m.ac); };
         m.ac_ok = false;
+        m.ac_pref = 0;
         m.lit_ptrs = (byte**)0;
         m.lit_lens = (int*)0;
         m.n_lits = 0;
