@@ -94,6 +94,11 @@ parallel `--stats`/`--json`/`-q`/`--sort` with quiet early-stop; compressed_tree
 67->19 ms) and 6 (writer/VM/sparse hot-path cleanups and DFA cache bound
 clamps) are implemented.
 
+A further follow-up plan, `doc/18-stack-allocation-improvements.md`, covers
+stack/small-buffer allocation changes (per-file LineStore/SpanList/file-read
+buffers, context/JSON/replacement scratch, walker/ignore arenas) and the
+`sizeof(T)/8` dynamic-allocation size fix. Status: planned.
+
 ## Global definition of done
 
 A step is complete only when:
