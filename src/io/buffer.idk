@@ -65,6 +65,10 @@ namespace rgbuf
         // offset; map_ptr/map_size always describe the original mapping.
         void* map_ptr;
         size_t map_size;
+        // Non-zero when `buf` is borrowed stack/caller storage. Borrowed
+        // storage is mutable in place but is never freed or munmapped; the
+        // first growth request materializes an owned copy.
+        bool borrowed;
     };
 
     def bb_empty(ByteBuf* b) -> void
@@ -74,6 +78,19 @@ namespace rgbuf
         b.cap = 0;
         b.map_ptr = (void*)0;
         b.map_size = (size_t)0;
+        b.borrowed = false;
+    };
+
+    // Wrap caller-owned mutable storage (e.g. a stack buffer) without taking
+    // ownership. bb_free leaves it alone; bb_reserve converts to heap.
+    def bb_init_borrowed(ByteBuf* b, byte* storage, int cap) -> void
+    {
+        b.buf = storage;
+        b.len = 0;
+        b.cap = cap;
+        b.map_ptr = (void*)0;
+        b.map_size = (size_t)0;
+        b.borrowed = true;
     };
 
     def bb_init(ByteBuf* b, int initial_cap) -> bool
@@ -94,11 +111,18 @@ namespace rgbuf
         b.len = 0;
         b.map_ptr = (void*)0;
         b.map_size = (size_t)0;
+        b.borrowed = false;
         return true;
     };
 
     def bb_free(ByteBuf* b) -> void
     {
+        if (b.borrowed)
+        {
+            // Caller-owned storage: just forget the view.
+            bb_empty(b);
+            return;
+        };
         if (b.map_ptr !== (void*)0)
         {
             munmap((u64)b.map_ptr, b.map_size);
@@ -108,6 +132,25 @@ namespace rgbuf
             free((void*)b.buf);
         };
         bb_empty(b);
+    };
+
+    // Reset for the next file read while keeping an owned heap allocation so
+    // per-file scratch storage can be reused across files. Borrowed views and
+    // read-only mappings are released.
+    def bb_reset_reuse(ByteBuf* b) -> void
+    {
+        if (b.borrowed)
+        {
+            bb_empty(b);
+            return;
+        };
+        if (b.map_ptr !== (void*)0)
+        {
+            munmap((u64)b.map_ptr, b.map_size);
+            bb_empty(b);
+            return;
+        };
+        b.len = 0;
     };
 
     def bb_clear(ByteBuf* b) -> void
@@ -130,6 +173,10 @@ namespace rgbuf
             munmap((u64)b.map_ptr, b.map_size);
             b.map_ptr = (void*)0;
             b.map_size = (size_t)0;
+        }
+        else if (b.borrowed)
+        {
+            b.borrowed = false;
         }
         else if (b.buf !== (byte*)0)
         {
@@ -165,6 +212,32 @@ namespace rgbuf
             b.map_size = (size_t)0;
             b.buf = nb;
             b.cap = cap;
+            return true;
+        };
+        if (b.borrowed)
+        {
+            // Borrowed storage is mutable, so only a growth past its capacity
+            // needs an owned copy.
+            if (need <= b.cap) { return true; };
+            if (need > BUF_MAX_LINE | need < 0) { return false; };
+            cap = b.cap;
+            if (cap < 1) { cap = 1; };
+            while (cap < need)
+            {
+                if (cap > BUF_MAX_LINE / 2)
+                {
+                    cap = BUF_MAX_LINE;
+                    break;
+                };
+                cap = cap * 2;
+            };
+            if (cap < need) { return false; };
+            nb = (byte*)malloc((size_t)cap);
+            if (nb == (byte*)0) { return false; };
+            if (b.len > 0) { memcpy((void*)nb, (void*)b.buf, (size_t)b.len); };
+            b.buf = nb;
+            b.cap = cap;
+            b.borrowed = false;
             return true;
         };
         if (need <= b.cap) { return true; };

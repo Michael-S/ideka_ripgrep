@@ -257,6 +257,55 @@ Acceptance:
 - `bash scripts/test.sh`; `python3 scripts/differential.py --suite all`;
   `bash scripts/bench.sh --reps 3 --gate`.
 
+#### Phase 2 completion record (done)
+
+Status: implemented.
+
+What changed:
+- `src/io/buffer.idk`: `ByteBuf` gained a `borrowed` flag and
+  `bb_init_borrowed`; `bb_free` is a no-op for borrowed storage and
+  `bb_reserve`/`bb_reserve_exact` materialize an owned copy only when the
+  borrowed buffer must grow. Added `bb_reset_reuse` to keep an owned heap
+  allocation across files while releasing borrowed views and mmap mappings.
+- `src/search/search.idk`:
+  - `LineStore` and `SpanList` now carry inline arrays (`LineRec[64]`,
+    `Span[64]`) with `*_heap` ownership flags, growing to malloc'd storage
+    only past the inline capacity. `ls_init`/`ls_free`/`sl_init`/`sl_free`
+    and growth paths honour the flags; `ls_reset` keeps grown arrays between
+    files.
+  - Per-worker `SearchState` owns `ls_scratch`, `tmp_scratch` and `read_buf`.
+    `process_file` reuses these across files (reset rather than free), so
+    only the largest file per worker pays line-store/read-buffer growth.
+  - `read_file_all_into` reads regular files <=16 KiB into a stack
+    `byte[16384]` scratch buffer via `bb_init_borrowed`; larger files reuse
+    the worker's owned buffer or grow it with `bb_reserve_exact`.
+  - `comp_err` is initialized/freed only when `--pre` or `-z` is active.
+- Tests: `tests/unit/buffer_reader_test.idk` covers borrowed append, in-place
+  reservation, `bb_free` no-op, and heap spill through both reserve paths;
+  `tests/integration/test_search.sh` adds `--no-mmap` differential cases at
+  the 16 KiB file-buffer boundary, 63/64/65-line inline LineStore boundary,
+  borrowed UTF-8/UTF-16 BOM stripping and a missing trailing newline.
+
+Measured (`strace -c -f -j1 needle_token tree`):
+- `brk` calls 483 -> 7; `mmap` 17 -> 16; `munmap` 8 -> 7; minor page faults
+  479 -> 225. The 35 KiB / 400-line bench tree exceeds the inline capacities,
+  so the worker scratch reuse is what removes the per-file churn there;
+  smaller files take the borrowed stack path.
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 workloads pass gates
+  (`literal_tree` 1.04x, `regex_tree` 0.95x, `ignore_tree` 0.51x,
+  `fixed_multi_tree` 0.74x, `compressed_tree` 1.02x).
+
+Verification:
+- `bash scripts/test.sh`: all unit/integration suites passed, including
+  `parallel_diff.py` 236/236 and manifest core 954/954, compressed 40/40.
+- `python3 scripts/differential.py --suite all`: 1009/1009 passed
+  (core=954, compressed=40, perf=7, slow=8).
+- `bash scripts/bench.sh --reps 3 --gate`: passed.
+
+Known gaps: the Phase 3-5 items remain planned; small-buffer inline arrays
+stay bounded (LineStore ~4.6 KiB, `small_buf` 16 KiB) to keep `process_file`
+frames small.
+
 ## Phase 3 — Stack/SBO scratch for context/invert grouping, JSON/multiline containers and replacement output
 
 ### Changes

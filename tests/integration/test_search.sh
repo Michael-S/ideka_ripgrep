@@ -52,4 +52,32 @@ for mmflag in --mmap --no-mmap; do
     compare_mm "missing $mmflag" "$mmflag" foo tests/corpus/definitely_missing.txt
 done
 
+# Phase 2 (doc/18): small regular files read through the borrowed stack buffer.
+# Cover the 16 KiB inline capacity boundary, inline LineStore boundary
+# (63/64/65 lines) and borrowed BOM stripping.
+python3 - "$MM_TMP" <<'PY'
+import os, sys
+d = sys.argv[1]
+def w(name, data):
+    with open(os.path.join(d, name), "wb") as f:
+        f.write(data)
+w("small_exact.txt", b"a" * (16384 - 7) + b"needle\n")
+w("small_under.txt", b"a" * (16384 - 8) + b"needle\n")
+w("small_over.txt", b"a" * (16384 - 6) + b"needle\n")
+w("lines63.txt", b"".join(b"x\n" for _ in range(62)) + b"needle\n")
+w("lines64.txt", b"".join(b"x\n" for _ in range(63)) + b"needle\n")
+w("lines65.txt", b"".join(b"x\n" for _ in range(64)) + b"needle\n")
+w("small_bom.txt", b"\xef\xbb\xbfneedle\nline\n")
+w("small_utf16.txt", "\ufeffneedle\nline\n".encode("utf-16-le"))
+w("small_nonl.txt", b"aa\nneedle")
+PY
+for mmflag in --no-mmap; do
+    for f in small_exact.txt small_under.txt small_over.txt lines63.txt \
+             lines64.txt lines65.txt small_bom.txt small_utf16.txt \
+             small_nonl.txt; do
+        compare_mm "borrowed search $f" "$mmflag" needle "$MM_TMP/$f"
+        compare_mm "borrowed context $f" "$mmflag" -C1 -n needle "$MM_TMP/$f"
+    done
+done
+
 echo "PASS: test_search"

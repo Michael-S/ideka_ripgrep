@@ -79,11 +79,17 @@ namespace rgsearch
         i64 global_off;
     };
 
+    #def LS_INLINE_LINES 64;
+    #def LS_INLINE_SPANS 64;
+    #def SL_INLINE_SPANS 64;
+
     struct SpanList
     {
         Span* items;
         int n;
         int cap;
+        bool items_heap;
+        Span[64] inline_items;
     };
 
     // Replacement output highlight intervals (byte ranges in the replaced
@@ -169,6 +175,13 @@ namespace rgsearch
         // Phase 4: sparse context store (records carry absolute line numbers
         // with gaps between context groups).
         bool sparse_ctx;
+        // Phase 2 (doc/18): small inline arrays avoid per-file heap churn;
+        // growth spills to malloc'd storage and sets the *_heap flag so
+        // ls_free frees only owned arrays.
+        bool lines_heap;
+        bool spans_heap;
+        LineRec[64] inline_lines;
+        Span[64] inline_spans;
     };
 
     // Phase 3 Aho-Corasick automaton over the active literal set (fixed
@@ -291,6 +304,12 @@ namespace rgsearch
         i64 j_bytes_searched;
         i64 t_search_start_ns;
         i64 t_total_start_ns;
+        // Phase 2 (doc/18): per-worker scratch line stores reused across files.
+        // ls_reset clears counts while keeping grown heap arrays, so only the
+        // largest file per worker pays the allocation cost.
+        LineStore ls_scratch;
+        LineStore tmp_scratch;
+        ByteBuf read_buf;
     };
 
     // ------------------------------------------------------------------
@@ -522,26 +541,40 @@ namespace rgsearch
     def ls_init(LineStore* ls) -> void
     {
         ls.n = 0;
-        ls.cap = 0;
-        ls.lines = (LineRec*)0;
+        ls.cap = LS_INLINE_LINES;
+        ls.lines = @ls.inline_lines[0];
+        ls.lines_heap = false;
         ls.nspans = 0;
-        ls.scap = 0;
-        ls.spans = (Span*)0;
+        ls.scap = LS_INLINE_SPANS;
+        ls.spans = @ls.inline_spans[0];
+        ls.spans_heap = false;
+        ls.sparse_ctx = false;
+    };
+
+    // Reuse an initialized LineStore across files: keep the current arrays
+    // (inline or heap-grown) and just drop the record counts.
+    def ls_reset(LineStore* ls) -> void
+    {
+        ls.n = 0;
+        ls.nspans = 0;
         ls.sparse_ctx = false;
     };
 
     // LineRec.text entries are non-owning views into the file buffer (or a
-    // caller-owned temporary buffer); only the LineRec/Span arrays are freed.
+    // caller-owned temporary buffer); only heap-backed LineRec/Span arrays are
+    // freed (inline arrays are owned by the LineStore itself).
     def ls_free(LineStore* ls) -> void
     {
-        if (ls.lines !== (LineRec*)0) { free((void*)ls.lines); };
-        if (ls.spans !== (Span*)0) { free((void*)ls.spans); };
+        if (ls.lines_heap & ls.lines !== (LineRec*)0) { free((void*)ls.lines); };
+        if (ls.spans_heap & ls.spans !== (Span*)0) { free((void*)ls.spans); };
         ls.n = 0;
         ls.cap = 0;
         ls.lines = (LineRec*)0;
+        ls.lines_heap = false;
         ls.nspans = 0;
         ls.scap = 0;
         ls.spans = (Span*)0;
+        ls.spans_heap = false;
         ls.sparse_ctx = false;
     };
 
@@ -579,8 +612,9 @@ namespace rgsearch
                 nl[i].span_off = ls.lines[i].span_off;
                 nl[i].span_cnt = ls.lines[i].span_cnt;
             };
-            if (ls.lines !== (LineRec*)0) { free((void*)ls.lines); };
+            if (ls.lines_heap & ls.lines !== (LineRec*)0) { free((void*)ls.lines); };
             ls.lines = nl;
+            ls.lines_heap = true;
             ls.cap = newcap;
         };
         idx = ls.n;
@@ -617,8 +651,9 @@ namespace rgsearch
                 ns[i].end = ls.spans[i].end;
                 ns[i].global_off = ls.spans[i].global_off;
             };
-            if (ls.spans !== (Span*)0) { free((void*)ls.spans); };
+            if (ls.spans_heap & ls.spans !== (Span*)0) { free((void*)ls.spans); };
             ls.spans = ns;
+            ls.spans_heap = true;
             ls.scap = newcap;
         };
         ls.spans[ls.nspans].start = s;
@@ -630,14 +665,16 @@ namespace rgsearch
     def sl_init(SpanList* l) -> void
     {
         l.n = 0;
-        l.cap = 0;
-        l.items = (Span*)0;
+        l.cap = SL_INLINE_SPANS;
+        l.items = @l.inline_items[0];
+        l.items_heap = false;
     };
 
     def sl_free(SpanList* l) -> void
     {
-        if (l.items !== (Span*)0) { free((void*)l.items); };
+        if (l.items_heap & l.items !== (Span*)0) { free((void*)l.items); };
         l.items = (Span*)0;
+        l.items_heap = false;
         l.n = 0;
         l.cap = 0;
     };
@@ -657,8 +694,9 @@ namespace rgsearch
                 ni[i].end = l.items[i].end;
                 ni[i].global_off = l.items[i].global_off;
             };
-            if (l.items !== (Span*)0) { free((void*)l.items); };
+            if (l.items_heap & l.items !== (Span*)0) { free((void*)l.items); };
             l.items = ni;
+            l.items_heap = true;
             l.cap = newcap;
         };
         l.items[l.n].start = s;
@@ -2074,7 +2112,10 @@ namespace rgsearch
         return true;
     };
 
-    def read_file_all(byte* path, ByteBuf* out) -> bool
+    // Reads a whole file into out. When ibuf is non-null and the file fits in
+    // icap bytes, out borrows that caller-owned scratch buffer (no malloc);
+    // larger files and non-regular inputs take the owned growth path.
+    def read_file_all_into(byte* path, ByteBuf* out, byte* ibuf, int icap) -> bool
     {
         int fd = open(path, 0, 0);
         i64 sz;
@@ -2083,15 +2124,16 @@ namespace rgsearch
         // Pre-size regular files and read straight into the destination
         // buffer, avoiding chunk copies and reallocation on large inputs.
         sz = lseek(fd, (i64)0, 2);
-        if (sz > (i64)0 & sz <= (i64)2147483640)
+        if (sz >= (i64)0 & sz <= (i64)2147483640 & (lseek(fd, (i64)0, 0) == (i64)0))
         {
-            if (lseek(fd, (i64)0, 0) == (i64)0)
+            if (ibuf !== (byte*)0 & sz <= (i64)icap & out.buf == (byte*)0)
             {
-                if (!rgbuf::bb_reserve_exact(out, out.len + (int)sz))
-                {
-                    close(fd);
-                    return false;
-                };
+                rgbuf::bb_init_borrowed(out, ibuf, icap);
+            }
+            else if (!rgbuf::bb_reserve_exact(out, out.len + (int)sz))
+            {
+                close(fd);
+                return false;
             };
         }
         else
@@ -2119,6 +2161,11 @@ namespace rgsearch
         };
         close(fd);
         return true;
+    };
+
+    def read_file_all(byte* path, ByteBuf* out) -> bool
+    {
+        return read_file_all_into(path, out, (byte*)0, 0);
     };
 
     // Try to map a regular file read-only. Returns 1 when mapped, 0 when the
@@ -2167,6 +2214,13 @@ namespace rgsearch
         close(fd);
         if (addr == (u64)18446744073709551615) { return 0; };
         madvise((void*)addr, (size_t)sz, 2);
+        // Drop any reused owned buffer before pointing out at the mapping.
+        if (out.buf !== (byte*)0 & out.borrowed == false & out.map_ptr == (void*)0)
+        {
+            free((void*)out.buf);
+            out.buf = (byte*)0;
+            out.cap = 0;
+        };
         out.buf = (byte*)addr;
         out.len = (int)sz;
         out.cap = (int)sz;
@@ -4803,7 +4857,7 @@ namespace rgsearch
     def process_file(SearchState* st, byte* path, bool explicit_root, bool is_stdin) -> void
     {
         Options* o = st.o;
-        ByteBuf buf;
+        ByteBuf* buf = @st.read_buf;
         int load_mm;
         int mm_mode;
         bool allow_mm;
@@ -4811,7 +4865,7 @@ namespace rgsearch
         bool binary;
         bool text_mode;
         bool skip_discovered_binary;
-        LineStore ls;
+        LineStore* ls = @st.ls_scratch;
         bool multi_span = false;
         int total_matches = 0;
         int count_lines = 0;
@@ -4824,6 +4878,7 @@ namespace rgsearch
         int forced_left = 0;
         bool stop_read = false;
         int keep_n = 0;
+        byte[16384] small_buf;
         ByteBuf comp_err;
         int comp_status;
         int comp_spawn_errno;
@@ -4835,14 +4890,14 @@ namespace rgsearch
 
         t_file_start = now_ns();
         st.file_heading_printed = false;
-        bb_empty(@buf);
+        bb_reset_reuse(buf);
         if (is_stdin)
         {
-            if (!read_fd_all(0, @buf))
+            if (!read_fd_all(0, buf))
             {
                 if (o.messages) { s_print_err(@st.errw, path); };
                 st.errors = true;
-                bb_free(@buf);
+                bb_reset_reuse(buf);
                 return;
             };
         }
@@ -4857,80 +4912,78 @@ namespace rgsearch
             load_mm = 0;
             if (allow_mm)
             {
-                load_mm = try_mmap_file(path, @buf, mm_mode,
+                load_mm = try_mmap_file(path, buf, mm_mode,
                                         explicit_root & o.n_paths <= 10);
             };
             if (load_mm < 0)
             {
                 if (o.messages) { s_print_err(@st.errw, path); };
                 st.errors = true;
-                bb_free(@buf);
+                bb_reset_reuse(buf);
                 return;
             };
             if (load_mm == 0)
             {
-                if (!read_file_all(path, @buf))
+                if (!read_file_all_into(path, buf, @small_buf[0], 16384))
                 {
                     if (o.messages) { s_print_err(@st.errw, path); };
                     st.errors = true;
-                    bb_free(@buf);
+                    bb_reset_reuse(buf);
                     return;
                 };
             };
             // Step 12: --pre takes precedence over -z; both produce a
             // decoded byte stream in buf before encoding/binary handling.
-            if (!bb_init(@comp_err, 256))
+            // Skip comp_err entirely on the common no-transform path.
+            comp_status = COMP_NOOP;
+            if (buf.map_ptr == (void*)0 & (o.pre !== (byte*)0 | o.search_zip))
             {
-                st.errors = true;
-                bb_free(@buf);
-                return;
-            };
-            if (buf.map_ptr == (void*)0)
-            {
-                comp_status = comp_apply(path, o.pre, o.search_zip, @o.pre_globs[0],
-                                         o.n_pre_globs, @buf, @comp_err, @comp_spawn_errno);
-            }
-            else
-            {
-                comp_status = COMP_NOOP;
-            };
-            if (comp_status == COMP_START_FAILED)
-            {
-                s_pre_start_error(@st.errw, path, o.pre, comp_spawn_errno);
-                bb_free(@comp_err);
-                st.errors = true;
-                bb_free(@buf);
-                return;
-            };
-            if (comp_status == COMP_CHILD_FAILED)
-            {
-                if (o.pre !== (byte*)0)
+                if (!bb_init(@comp_err, 256))
                 {
-                    s_cmd_error_box(@st.errw, path, true, o.pre, @comp_err);
-                }
-                else
-                {
-                    s_cmd_error_box(@st.errw, path, false, (byte*)0, @comp_err);
+                    st.errors = true;
+                    bb_reset_reuse(buf);
+                    return;
                 };
-                st.errors = true;
-                input_failed = true;
-            }
-            elif (comp_status == COMP_NOMEM)
-            {
-                if (o.messages) { s_print_err(@st.errw, path); };
+                comp_status = comp_apply(path, o.pre, o.search_zip, @o.pre_globs[0],
+                                         o.n_pre_globs, buf, @comp_err, @comp_spawn_errno);
+                if (comp_status == COMP_START_FAILED)
+                {
+                    s_pre_start_error(@st.errw, path, o.pre, comp_spawn_errno);
+                    bb_free(@comp_err);
+                    st.errors = true;
+                    bb_reset_reuse(buf);
+                    return;
+                };
+                if (comp_status == COMP_CHILD_FAILED)
+                {
+                    if (o.pre !== (byte*)0)
+                    {
+                        s_cmd_error_box(@st.errw, path, true, o.pre, @comp_err);
+                    }
+                    else
+                    {
+                        s_cmd_error_box(@st.errw, path, false, (byte*)0, @comp_err);
+                    };
+                    st.errors = true;
+                    input_failed = true;
+                }
+                elif (comp_status == COMP_NOMEM)
+                {
+                    if (o.messages) { s_print_err(@st.errw, path); };
+                    bb_free(@comp_err);
+                    st.errors = true;
+                    bb_reset_reuse(buf);
+                    return;
+                };
                 bb_free(@comp_err);
-                st.errors = true;
-                bb_free(@buf);
-                return;
             };
-            bb_free(@comp_err);
         };
 
-        if (!apply_encoding(@buf, o))
+        if (!apply_encoding(buf, o))
         {
             if (o.messages) { s_print_err(@st.errw, path); };
             st.errors = true;
-            bb_free(@buf);
+            bb_reset_reuse(buf);
             return;
         };
 
@@ -4947,7 +5000,7 @@ namespace rgsearch
         {
             // -m 0 suppresses every search result (rg exits 1 with no output
             // in all modes, including --include-zero and --files-without-match).
-            bb_free(@buf);
+            bb_reset_reuse(buf);
             return;
         };
         skip_discovered_binary = binary & !explicit_root & !o.binary & !text_mode;
@@ -4955,11 +5008,11 @@ namespace rgsearch
         {
             if (o.json & st.quiet) { st.j_searches = st.j_searches + 1; };
             file_max_zero(st, path, true);
-            bb_free(@buf);
+            bb_reset_reuse(buf);
             return;
         };
 
-        ls_init(@ls);
+        ls_reset(ls);
         // Step 14 file-level prefilter: when a required literal (or any
         // literal fast-path pattern) does not occur anywhere in the file,
         // skip line construction and matching entirely. Invert mode is
@@ -5007,38 +5060,34 @@ namespace rgsearch
         {
             if (st.m.lit_fast | (!st.m.cand_valid & mat_whole_safe(st, o)))
             {
-                sparse_collect_lit(st, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
+                sparse_collect_lit(st, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
                                    st.m.max_count, true, false);
             }
             else
             {
-                sparse_collect_req(st, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
+                sparse_collect_req(st, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
                                    st.m.max_count, true, false);
             };
         }
         else if (will_sparse_invert)
         {
-            LineStore tmp;
             bool build_lines = (st.mode == MODE_NORMAL) & !st.quiet;
-            ls_init(@tmp);
-            sparse_collect_matched(st, @tmp, buf.buf, buf.len, o, -1, false, false);
-            sparse_invert_collect(st, @tmp, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches, build_lines);
-            ls_free(@tmp);
+            ls_reset(@st.tmp_scratch);
+            sparse_collect_matched(st, @st.tmp_scratch, buf.buf, buf.len, o, -1, false, false);
+            sparse_invert_collect(st, @st.tmp_scratch, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches, build_lines);
         }
         else if (will_sparse_ctx)
         {
-            LineStore tmp;
-            ls_init(@tmp);
-            sparse_collect_matched(st, @tmp, buf.buf, buf.len, o, -1, false, true);
-            sparse_context_collect(st, @tmp, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
-            ls_free(@tmp);
+            ls_reset(@st.tmp_scratch);
+            sparse_collect_matched(st, @st.tmp_scratch, buf.buf, buf.len, o, -1, false, true);
+            sparse_context_collect(st, @st.tmp_scratch, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
         }
         else if (st.m.multiline)
         {
-            build_lines_manual(@ls, buf.buf, buf.len, o);
-            total_matches = scan_multiline(@st.m, @ls, buf.buf, buf.len, @multi_span);
-            classify_multiline_max(st, @ls, multi_span);
-            count_matches = count_multiline_matches(@ls);
+            build_lines_manual(ls, buf.buf, buf.len, o);
+            total_matches = scan_multiline(@st.m, ls, buf.buf, buf.len, @multi_span);
+            classify_multiline_max(st, ls, multi_span);
+            count_matches = count_multiline_matches(ls);
             for (i = 0; i < ls.n; i++)
             {
                 if (ls.lines[i].matched)
@@ -5072,20 +5121,20 @@ namespace rgsearch
             while (cur_off < buf.len & !stop_read)
             {
                 line_bounds(buf.buf, buf.len, cur_off, o, @raw_len, @content_len, @had_cr);
-                idx = ls_add_line(@ls, buf.buf + cur_off, content_len, lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
+                idx = ls_add_line(ls, buf.buf + cur_off, content_len, lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
                 cur_off = cur_off + raw_len;
                 lineno++;
                 if (forced_left > 0)
                 {
                     // After max-count, one more after-context window is still
                     // scanned/classified, then scanning stops.
-                    scan_line(@st.m, @ls, idx);
+                    scan_line(@st.m, ls, idx);
                     keep_n = ls.n;
                     forced_left--;
                     if (forced_left == 0) { stop_read = true; };
                     continue;
                 };
-                scan_line(@st.m, @ls, idx);
+                scan_line(@st.m, ls, idx);
                 if (st.m.stop_on_nonmatch & !ls.lines[idx].covered & matched_seen > 0)
                 {
                     // Stop scanning this file at the first line the pattern
@@ -5120,7 +5169,7 @@ namespace rgsearch
                 };
                 if (st.quiet & ls.lines[idx].matched & !o.stats & !o.json) { stop_read = true; break; };
             };
-            ls_truncate(@ls, keep_n);
+            ls_truncate(ls, keep_n);
             for (i = 0; i < ls.n; i++)
             {
                 if (ls.lines[i].matched)
@@ -5191,8 +5240,7 @@ namespace rgsearch
                 if (!st.quiet) { emit_binary_message(st, path, bin_off); };
                 if (!input_failed) { st.found = true; };
             };
-            ls_free(@ls);
-            bb_free(@buf);
+            bb_reset_reuse(buf);
             return;
         };
 
@@ -5227,7 +5275,7 @@ namespace rgsearch
             if (file_match & !input_failed) { st.found = true; };
             if (o.json)
             {
-                bool jbegan = emit_json_file(st, path, @ls, buf.buf, buf.len, binary, bin_off, text_mode,
+                bool jbegan = emit_json_file(st, path, ls, buf.buf, buf.len, binary, bin_off, text_mode,
                                              json_matched_lines, count_matches, now_ns() - t_file_start, bytes_searched);
                 if (jbegan)
                 {
@@ -5242,17 +5290,16 @@ namespace rgsearch
             {
                 if (st.m.multiline & o.replace !== (byte*)0 & !st.m.invert)
                 {
-                    emit_store_output_ml_replaced(st, path, @ls, buf.buf, buf.len);
+                    emit_store_output_ml_replaced(st, path, ls, buf.buf, buf.len);
                 }
                 else
                 {
-                    emit_store_output(st, path, @ls);
+                    emit_store_output(st, path, ls);
                 };
             };
         };
 
-        ls_free(@ls);
-        bb_free(@buf);
+        bb_reset_reuse(buf);
     };
 
     // ------------------------------------------------------------------
@@ -5460,6 +5507,9 @@ namespace rgsearch
         ParResult* r;
         bool ok;
         bool first_task = true;
+        ls_init(@lst.ls_scratch);
+        ls_init(@lst.tmp_scratch);
+        bb_empty(@lst.read_buf);
         ok = mat_compile(@m, o, @err[0], 512);
         if (!ok)
         {
@@ -5530,6 +5580,9 @@ namespace rgsearch
             mutex_unlock(sh.mu);
         };
         mat_free(@m);
+        ls_free(@lst.ls_scratch);
+        ls_free(@lst.tmp_scratch);
+        bb_free(@lst.read_buf);
         return (void*)0;
     };
 
@@ -5829,6 +5882,9 @@ namespace rgsearch
         elif (n_entries == 1 & !entries[0].explicit_root) { auto_show = true; };
 
         init_state(@st, o, @m);
+        ls_init(@st.ls_scratch);
+        ls_init(@st.tmp_scratch);
+        bb_empty(@st.read_buf);
         st.t_total_start_ns = t0;
         st.t_search_start_ns = now_ns();
         st.errors = walk_errors;
@@ -5901,6 +5957,9 @@ namespace rgsearch
         {
             w_free(@st.errw);
             w_free(@st.w);
+            ls_free(@st.ls_scratch);
+            ls_free(@st.tmp_scratch);
+            bb_free(@st.read_buf);
             pathlist_free(@pl);
             mat_free(@m);
             return 1;
@@ -5913,6 +5972,9 @@ namespace rgsearch
             {
                 w_free(@st.errw);
                 w_free(@st.w);
+                ls_free(@st.ls_scratch);
+                ls_free(@st.tmp_scratch);
+                bb_free(@st.read_buf);
                 pathlist_free(@pl);
                 mat_free(@m);
                 return 1;
@@ -5926,6 +5988,9 @@ namespace rgsearch
             {
                 w_free(@st.errw);
                 w_free(@st.w);
+                ls_free(@st.ls_scratch);
+                ls_free(@st.tmp_scratch);
+                bb_free(@st.read_buf);
                 pathlist_free(@pl);
                 mat_free(@m);
                 return 1;
@@ -5934,6 +5999,9 @@ namespace rgsearch
         w_flush(@st.w);
         w_free(@st.errw);
         w_free(@st.w);
+        ls_free(@st.ls_scratch);
+        ls_free(@st.tmp_scratch);
+        bb_free(@st.read_buf);
         pathlist_free(@pl);
         mat_free(@m);
 

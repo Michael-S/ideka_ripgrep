@@ -98,7 +98,8 @@ A further follow-up plan, `doc/18-stack-allocation-improvements.md`, covers
 stack/small-buffer allocation changes (per-file LineStore/SpanList/file-read
 buffers, context/JSON/replacement scratch, walker/ignore arenas) and the
 `sizeof(T)` allocation-size fix. Status: Phase 1 (exact `sizeof` ceiling
-allocation sizing) implemented; phases 2-5 planned.
+allocation sizing) and Phase 2 (stack/SBO LineStore/SpanList and borrowed
+file buffers with per-worker scratch reuse) implemented; phases 3-5 planned.
 
 ## Global definition of done
 

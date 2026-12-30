@@ -186,6 +186,37 @@ def main() -> int
     if (bb_reserve(@b, BUF_MAX_LINE + 1)) { return fail("bb overflow accepted"); };
     bb_free(@b);
 
+    // Borrowed storage: no free, in-place mutation, spill on growth.
+    byte[8] small_storage;
+    bb_init_borrowed(@b, @small_storage[0], 8);
+    if (!bb_append(@b, "abc\0", 3)) { return fail("borrow append"); };
+    if (b.len !== 3 | small_storage[0] !== (byte)'a' | b.borrowed == false) { return fail("borrow in place"); };
+    // Within capacity: still borrowed and no spill.
+    if (!bb_reserve(@b, 8)) { return fail("borrow reserve in place"); };
+    if (b.borrowed == false) { return fail("borrow spilled early"); };
+    if (!bb_append(@b, "defgh\0", 5)) { return fail("borrow fill"); };
+    if (b.len !== 8 | b.borrowed == false) { return fail("borrow full"); };
+    // Growth past capacity materializes an owned copy and preserves bytes.
+    if (!bb_append(@b, "ijk\0", 3)) { return fail("borrow spill append"); };
+    if (b.len !== 11 | b.borrowed !== false) { return fail("borrow spill state"); };
+    if (b.buf[0] !== (byte)'a' | b.buf[7] !== (byte)'h' | b.buf[10] !== (byte)'k') { return fail("borrow spill bytes"); };
+    bb_free(@b);
+    if (b.buf !== (byte*)0) { return fail("borrow spill free"); };
+
+    // bb_free on borrowed storage must not release or clear the flag before reset.
+    bb_init_borrowed(@b, @small_storage[0], 8);
+    bb_append(@b, "xy\0", 2);
+    bb_free(@b);
+    if (small_storage[0] !== (byte)'x' | b.borrowed !== false) { return fail("borrow free"); };
+
+    // bb_reserve_exact also converts borrowed storage when it grows.
+    bb_init_borrowed(@b, @small_storage[0], 8);
+    bb_append(@b, "hello\0", 5);
+    if (!bb_reserve_exact(@b, 32)) { return fail("borrow exact grow"); };
+    if (b.borrowed !== false | b.cap !== 32 | b.len !== 5) { return fail("borrow exact state"); };
+    if (b.buf[0] !== (byte)'h' | b.buf[4] !== (byte)'o') { return fail("borrow exact bytes"); };
+    bb_free(@b);
+
     // Raw byte search helpers
     byte* hay = "xxabzab\0";
     if (mem_find_byte(hay, 6, (byte)'b') !== 3) { return fail("mem_find_byte"); };

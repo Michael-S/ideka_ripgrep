@@ -274,6 +274,23 @@ noise, as expected for these incremental cleanups.
   `bash scripts/bench.sh --reps 3 --gate` passes all 16 workloads (timings
   within normal shared-host noise).
 
+## Phase 8 follow-up (doc/18) — stack/SBO line stores and reusable worker buffers
+
+- `src/io/buffer.idk`: `ByteBuf` borrowed storage (`bb_init_borrowed`,
+  borrowed-aware `bb_free`/`bb_reserve`/`bb_reserve_exact`) and
+  `bb_reset_reuse` for keeping an owned heap buffer across files.
+- `src/search/search.idk`: inline `LineStore` (`LineRec[64]`/`Span[64]`) and
+  `SpanList` (`Span[64]`) storage with heap spill; per-worker reusable
+  `ls_scratch`/`tmp_scratch` line stores and `read_buf`; regular files up to
+  16 KiB read into a borrowed stack buffer; `comp_err` only allocated for
+  `-z`/`--pre` transforms.
+- `strace -c -f -j1 needle_token tree`: `brk` 483 -> 7, minor page faults
+  479 -> 225, `mmap` 17 -> 16, `munmap` 8 -> 7; RSS unchanged (~2.5 MiB).
+- No output behavior changes: `bash scripts/test.sh` passes,
+  `python3 scripts/differential.py --suite all` passes 1009/1009 and
+  `bash scripts/bench.sh --reps 3 --gate` passes all 16 workloads
+  (`literal_tree` 1.04x, `regex_tree` 0.95x, `ignore_tree` 0.51x).
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
