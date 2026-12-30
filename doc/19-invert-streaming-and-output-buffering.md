@@ -459,3 +459,57 @@ Acceptance:
 
 Add one subsection per phase here when implemented, with files changed, tests
 run, before/after numbers, and any blockers.
+
+### Phase 1 — Stream plain invert output without a LineStore (implemented)
+
+Files changed:
+- `src/search/search.idk`: added `emit_plain_invert_line` (formats a plain
+  inverted line from scalar fields via a stack `LineRec` and `emit_full_line`,
+  calling `maybe_heading` and setting `any_group_printed` as the generic
+  emitter did) and `sparse_invert_direct_eligible` (normal mode, not quiet,
+  not JSON, not `-o`; count/files/quiet, binary files, replacement, context,
+  passthru, multiline and stop-on-nonmatch remain on the old paths).
+  `sparse_invert_collect` gained a `path` parameter and a `direct` flag:
+  eligible lines emit directly and never call `ls_add_line`/`ls_add_span`;
+  `build_lines` is now `elif` so it is not used when direct is active.
+  `st.w.count_bytes` is set before sparse collection (the existing assignment
+  is kept) so `--stats` bytes-printed values are identical. `process_file`
+  computes `direct = build_lines & sparse_invert_direct_eligible(st, o) &
+  !(binary & !text_mode)`; binary files keep the old build-lines path so the
+  binary message path is unchanged. The subsequent `emit_store_output` sees an
+  empty `LineStore` (`ls.n == 0`) and returns immediately.
+- `tests/differential/manifest.jsonl`: 12 new core cases `phase1_invert_*`
+  covering `--column`, `--vimgrep`, `--trim`, `--max-columns`,
+  `--max-columns-preview`, `--heading`, `--null`, multi-file arguments,
+  `--color=always` with `--heading`, binary input with and without `-a`, and
+  `-m 2`. Multi-file cases use `--sort path` to avoid rg's nondeterministic
+  parallel output order.
+- `doc/performance.md`: added the doc/19 Phase 1 results section and updated
+  the remaining-gaps note.
+
+Measurements (`/usr/bin/time -v`, warm cache, this host):
+- `-v needle_token bigfile.txt`: wall 0.16 s, user 0.07 s, sys 0.09 s, peak
+  RSS 102,904 KiB, minor faults 25,693 (doc/19 start: 0.17-0.19 s, 146.6 MiB,
+  39,707 faults). The ~43 MiB RSS drop matches removal of the ~28 MiB
+  LineRec + ~8 MiB Span capacity; the writer buffer still dominates until
+  Phase 2.
+- `-v -c needle_token bigfile.txt`: wall 0.03 s, user 0.02 s, sys 0.00 s,
+  peak RSS 37,192 KiB, minor faults 898 (unchanged).
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 gates pass; `invert_big`
+  rg 47 ms vs ours 171 ms (ratio 3.62x, rg RSS 40,456 KiB vs ours 102,900 KiB),
+  from the plan's ~180-208 ms / ~3.8x baseline; `invert_count_big` 24 vs 23 ms
+  (0.96x).
+
+Verification run:
+- `bash scripts/test.sh` — all unit, integration, parallel diff, differential
+  manifest core (966/966) and compressed (40/40) suites pass.
+- `python3 scripts/differential.py --suite all` (default binary) passes
+  1021/1021; after `bash scripts/release.sh` (reproducible build,
+  checksum `1829355e...`) `python3 scripts/differential.py --binary $PWD/dist/rg
+  --suite all` passes 1021/1021 (core=966, compressed=40, perf=7, slow=8).
+  Note: pass an absolute path to `--binary`, as the harness runs cases from
+  temporary working directories.
+- `-v --stats` and `-v --json` byte counts match rg exactly (only timing
+  differs).
+- No known gaps; `-o` with `-v` intentionally remains on the build-lines path
+  until a later phase covers span-based invert excerpts explicitly.

@@ -3263,6 +3263,32 @@ namespace rgsearch
         emit_full_line(st, path, ls, ln, false, 0, false, ln.file_offset, o.byte_offset, -1);
     };
 
+    // Phase 1 (doc/19): streams one plain inverted (non-matching) line without
+    // building a LineStore record or span. Mirrors the generic invert emission
+    // path: emit_record -> emit_full_line with is_match=true, no column and no
+    // span (plain -v never highlights content).
+    def emit_plain_invert_line(SearchState* st, byte* path, LineStore* ls, byte* text, int len, int lineno, int raw_len, i64 file_offset, bool had_cr) -> void
+    {
+        LineRec tmp;
+        tmp.text = text;
+        tmp.len = len;
+        tmp.lineno = lineno;
+        tmp.offset = file_offset;
+        tmp.raw_len = raw_len;
+        tmp.file_offset = file_offset;
+        tmp.had_cr = had_cr;
+        tmp.covered = false;
+        tmp.matched = true;
+        tmp.start_matched = true;
+        tmp.start_matches = 1;
+        tmp.raw_matches = 1;
+        tmp.span_off = 0;
+        tmp.span_cnt = 0;
+        maybe_heading(st, path);
+        emit_full_line(st, path, ls, @tmp, true, 0, false, file_offset, st.o.byte_offset, -1);
+        st.any_group_printed = true;
+    };
+
     def emit_separator(SearchState* st) -> void
     {
         Options* o = st.o;
@@ -4639,6 +4665,19 @@ namespace rgsearch
         return false;
     };
 
+    // Phase 1 (doc/19): plain normal-mode invert output can stream directly
+    // while walking the complement; options that need per-line records/spans
+    // (notably -o) stay on the build_lines path.
+    def sparse_invert_direct_eligible(SearchState* st, Options* o) -> bool
+    {
+        if (!sparse_invert_eligible(st, o)) { return false; };
+        if (st.mode !== MODE_NORMAL) { return false; };
+        if (st.quiet) { return false; };
+        if (o.json) { return false; };
+        if (o.only_matching) { return false; };
+        return true;
+    };
+
     def sparse_context_eligible(SearchState* st, Options* o) -> bool
     {
         if (st.m.invert) { return false; };
@@ -4658,7 +4697,7 @@ namespace rgsearch
     // Phase 4: invert mode over whole-buffer matched lines. Builds the
     // complement (non-matching) lines only, or just counts them when no line
     // records are needed (count/files modes, quiet output).
-    def sparse_invert_collect(SearchState* st, LineStore* tmp, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm, bool build_lines) -> void
+    def sparse_invert_collect(SearchState* st, LineStore* tmp, LineStore* ls, byte* src, int len, byte* path, Options* o, bool* fm, int* cl, int* cm, bool build_lines, bool direct) -> void
     {
         int out_count = 0;
         int cur_off = 0;
@@ -4684,7 +4723,11 @@ namespace rgsearch
             if (!is_matched)
             {
                 out_count++;
-                if (build_lines)
+                if (direct)
+                {
+                    emit_plain_invert_line(st, path, ls, src + cur_off, content_len, lineno, raw_len, (i64)cur_off, had_cr);
+                }
+                elif (build_lines)
                 {
                     ridx = ls_add_line(ls, src + cur_off, content_len, lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
                     ls.lines[ridx].covered = false;
@@ -4985,6 +5028,7 @@ namespace rgsearch
                 };
             };
         };
+        st.w.count_bytes = st.mode == MODE_NORMAL & !o.json;
         if (!prefilter_skip)
         {
         if (will_sparse_normal)
@@ -5003,9 +5047,11 @@ namespace rgsearch
         else if (will_sparse_invert)
         {
             bool build_lines = (st.mode == MODE_NORMAL) & !st.quiet;
+            bool direct = build_lines & sparse_invert_direct_eligible(st, o) &
+                          !(binary & !text_mode);
             ls_reset(@st.tmp_scratch);
             sparse_collect_matched(st, @st.tmp_scratch, buf.buf, buf.len, o, -1, false, false);
-            sparse_invert_collect(st, @st.tmp_scratch, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches, build_lines);
+            sparse_invert_collect(st, @st.tmp_scratch, ls, buf.buf, buf.len, path, o, @file_match, @count_lines, @count_matches, build_lines, direct);
         }
         else if (will_sparse_ctx)
         {

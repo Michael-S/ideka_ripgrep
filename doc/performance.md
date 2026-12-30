@@ -415,6 +415,32 @@ Summary of measured effects across Phases 1-4 (doc/18):
   `PathList.entries`, `RuleSet.rules` (only string storage is arena-backed)
   and `ig_begin_root`'s single 384 KiB ancestor-path buffer per root.
 
+## Phase 1 follow-up (doc/19) — stream plain invert output without a LineStore
+
+- `src/search/search.idk`: new `emit_plain_invert_line` formats one plain
+  `-v` line from scalar fields (stack `LineRec`, no store record, no span) and
+  `sparse_invert_direct_eligible` keeps count/files/quiet, `-o`, JSON,
+  replacement, context, passthru and multiline on the existing paths.
+  `sparse_invert_collect` calls the direct emitter while walking the complement
+  when eligible (normal mode, not quiet, not binary), with `st.w.count_bytes`
+  set before sparse collection so `--stats` byte counts are unchanged. The
+  generic `build_lines` path remains the fallback.
+- No per-line `LineRec`/`Span` allocation for plain `-v`: `-v needle_token
+  bigfile.txt` peak RSS fell from ~146.6 MiB to ~102.9 MiB (25,693 minor
+  faults vs 39,707; user 0.07 s, sys 0.09 s, wall 0.16 s vs the doc/19
+  starting point 0.17-0.19 s wall / 146.6 MiB), matching the expected drop of
+  the 28 MiB LineRec + 8 MiB Span capacities before Phase 2 bounds the writer.
+  `-v -c` is unchanged (~0.03 s wall / 37.2 MiB, 898 faults).
+- `scripts/bench.sh --reps 3 --gate` passes all 16 workloads; `invert_big` is
+  rg 47 ms vs ours 171 ms (3.62x, RSS 102,900 KiB) from the doc/19 baseline of
+  ~180-208 ms / 3.8x. Wall remains writer-buffer dominated (Phase 2).
+- Added differential manifest cases (`phase1_invert_*`) for `--column`,
+  `--vimgrep`, `--trim`, `--max-columns`, `--max-columns-preview`, `--heading`,
+  `--null`, multi-file args, `--color=always`, binary and `-a` binary, and
+  `-m 2`. `bash scripts/test.sh` passes, `python3 scripts/differential.py
+  --suite all` passes 1021/1021 against `dist/rg`, and release build is
+  reproducible.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
@@ -426,9 +452,10 @@ Summary of measured effects across Phases 1-4 (doc/18):
   Unicode case-folded literals; capture extraction still uses the Pike VM.
 - Literal extraction, the multi-literal engine and non-matching-byte
   analysis (Phase 3) are implemented; sparse invert/context and lazy line
-  records (Phase 4) are implemented. Normal `-v` output still stores one line
-  record per output line, and JSON/replacement paths still build whole-file
-  line stores.
+  records (Phase 4) are implemented. Plain `-v` output now streams without a
+  per-line record store (doc/19 Phase 1), but the writer still buffers a whole
+  file's output until doc/19 Phase 2 bounds it; JSON/replacement paths still
+  build whole-file line stores.
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.
