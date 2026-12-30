@@ -3650,6 +3650,29 @@ namespace rgsearch
         return true;
     };
 
+    // Phase C (doc/21): plain whole-line match output eligibility. Mirrors
+    // context_plain_fast_eligible but for the normal matched-line emitter:
+    // no colors, prefixes, transforms or alternate terminators so a line is
+    // just optional "lineno:" + content + '\n' (one w_plain_line call).
+    def match_plain_fast_eligible(SearchState* st, Options* o) -> bool
+    {
+        if (st.mode !== MODE_NORMAL) { return false; };
+        if (st.color_on) { return false; };
+        if (st.heading | st.show_filename) { return false; };
+        if (st.line_number & !sep_is_char(o.field_match_separator, (byte)':')) { return false; };
+        if (st.column_on) { return false; };
+        if (o.column | o.byte_offset) { return false; };
+        if (o.vimgrep | st.vimgrep) { return false; };
+        if (o.replace !== (byte*)0) { return false; };
+        if (o.only_matching) { return false; };
+        if (o.invert_match | st.m.invert) { return false; };
+        if (o.json) { return false; };
+        if (o.trim) { return false; };
+        if (o.max_columns > 0) { return false; };
+        if (o.null_data | o.crlf) { return false; };
+        return true;
+    };
+
     def emit_store_output(SearchState* st, byte* path, LineStore* ls) -> void
     {
         Options* o = st.o;
@@ -3658,13 +3681,23 @@ namespace rgsearch
         if (st.heading) { st.any_group_printed = false; };
         if (o.passthru)
         {
+            bool pfast = match_plain_fast_eligible(st, o);
             for (i = 0; i < ls.n; i++)
             {
                 bool ism = ls.lines[i].matched;
                 if (line_will_emit(st, @ls.lines[i], ism))
                 {
                     st.any_group_printed = true;
-                    emit_record(st, path, ls, @ls.lines[i], ism);
+                    if (pfast)
+                    {
+                        byte sep = (byte)'-';
+                        if (ism) { sep = (byte)':'; };
+                        w_plain_line(@st.w, ls.lines[i].lineno, st.line_number, sep, ls.lines[i].text, ls.lines[i].len);
+                    }
+                    else
+                    {
+                        emit_record(st, path, ls, @ls.lines[i], ism);
+                    };
                 };
             };
             return;
@@ -3754,13 +3787,21 @@ namespace rgsearch
             gl_free(@gl);
             return;
         };
+        bool mfast = match_plain_fast_eligible(st, o);
         for (i = 0; i < ls.n; i++)
         {
             if (!ls.lines[i].matched) { continue; };
             if (line_will_emit(st, @ls.lines[i], true))
             {
                 st.any_group_printed = true;
-                emit_record(st, path, ls, @ls.lines[i], true);
+                if (mfast)
+                {
+                    w_plain_line(@st.w, ls.lines[i].lineno, st.line_number, (byte)':', ls.lines[i].text, ls.lines[i].len);
+                }
+                else
+                {
+                    emit_record(st, path, ls, @ls.lines[i], true);
+                };
             };
         };
     };
@@ -4781,7 +4822,9 @@ namespace rgsearch
         int clen;
         bool need_ln;
         int cur_lend = -1;
+        bool need_spans;
         need_ln = st.line_number | st.vimgrep | st.column_on | force_lineno;
+        need_spans = !match_plain_fast_eligible(st, o);
         if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
         while (mat_next(@st.m, src, len, @pos, @last_end, @done, @sp))
         {
@@ -4829,15 +4872,115 @@ namespace rgsearch
             if (s0 > clen) { s0 = clen; };
             if (e0 > clen) { e0 = clen; };
             if (e0 < s0) { e0 = s0; };
-            ls_add_span(ls, s0, e0, (i64)sp.start);
+            if (need_spans)
+            {
+                ls_add_span(ls, s0, e0, (i64)sp.start);
+                ls.lines[cur_idx].span_cnt++;
+            };
             ls.lines[cur_idx].raw_matches++;
-            ls.lines[cur_idx].span_cnt++;
             if (quiet_stop & st.quiet & !o.stats & !o.json) { break; };
         };
         for (i = 0; i < ls.n; i++) { cm_total = cm_total + ls.lines[i].raw_matches; };
         *cl = ls.n;
         *cm = cm_total;
         *fm = ls.n > 0;
+    };
+
+    // Phase C (doc/21): direct plain whole-line emission for literal scans.
+    // Avoids building LineStore records/spans and the second emission loop
+    // when the output is just optional "lineno:" + matched line + '\n'.
+    def sparse_emit_plain_lit(SearchState* st, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    {
+        int pos = 0;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        int cur_lstart = -1;
+        int cur_lend = -1;
+        int counted = 0;
+        int line_no = 1;
+        int matched_lines = 0;
+        int cm_total = 0;
+        int r;
+        int lstart;
+        int d;
+        int delim_idx;
+        int content_len;
+        bool need_ln;
+        need_ln = st.line_number;
+        while (mat_next(@st.m, src, len, @pos, @last_end, @done, @sp))
+        {
+            if (cur_lstart >= 0 & sp.start >= cur_lstart & sp.start < cur_lend)
+            {
+                lstart = cur_lstart;
+            }
+            else
+            {
+                r = rgbuf::mem_rfind_byte(src, sp.start, (byte)'\n');
+                if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+            };
+            if (lstart !== cur_lstart)
+            {
+                d = rgbuf::mem_find_byte(src + sp.start, len - sp.start, (byte)'\n');
+                if (d >= 0) { delim_idx = sp.start + d; } else { delim_idx = len; };
+                cur_lend = delim_idx;
+                content_len = delim_idx - lstart;
+                if (need_ln)
+                {
+                    sparse_advance_lineno(src, (byte)'\n', lstart, @counted, @line_no);
+                };
+                w_plain_line(@st.w, line_no, need_ln, (byte)':', src + lstart, content_len);
+                cur_lstart = lstart;
+                matched_lines++;
+            };
+            cm_total++;
+        };
+        *cl = matched_lines;
+        *cm = cm_total;
+        *fm = matched_lines > 0;
+        if (matched_lines > 0) { st.any_group_printed = true; };
+    };
+
+    // Phase C (doc/21): direct plain count scan: counts matched lines and
+    // matches without building LineStore records/spans.
+    def sparse_count_plain_lit(SearchState* st, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    {
+        int pos = 0;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        int cur_lstart = -1;
+        int cur_lend = -1;
+        int matched_lines = 0;
+        int cm_total = 0;
+        int r;
+        int lstart;
+        int d;
+        int delim_idx;
+        while (mat_next(@st.m, src, len, @pos, @last_end, @done, @sp))
+        {
+            if (cur_lstart >= 0 & sp.start >= cur_lstart & sp.start < cur_lend)
+            {
+                lstart = cur_lstart;
+            }
+            else
+            {
+                r = rgbuf::mem_rfind_byte(src, sp.start, (byte)'\n');
+                if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+            };
+            if (lstart !== cur_lstart)
+            {
+                d = rgbuf::mem_find_byte(src + sp.start, len - sp.start, (byte)'\n');
+                if (d >= 0) { delim_idx = sp.start + d; } else { delim_idx = len; };
+                cur_lend = delim_idx;
+                cur_lstart = lstart;
+                matched_lines++;
+            };
+            cm_total++;
+        };
+        *cl = matched_lines;
+        *cm = cm_total;
+        *fm = matched_lines > 0;
     };
 
     // Required-literal scan for regex patterns: locate candidate lines via the
@@ -5594,10 +5737,29 @@ namespace rgsearch
         {
         if (will_sparse_normal)
         {
+            bool direct_plain = match_plain_fast_eligible(st, o) & !st.quiet &
+                                !o.stats & st.m.max_count < 0 & !(binary & !text_mode);
+            bool direct_count = (st.mode == MODE_COUNT | st.mode == MODE_COUNT_MATCHES) &
+                                !st.quiet & !o.stats & st.m.max_count < 0 &
+                                !o.json & !o.replace & !o.only_matching &
+                                !o.vimgrep & !st.vimgrep & !o.trim &
+                                o.max_columns <= 0 & !o.null_data & !o.crlf &
+                                !(binary & !text_mode);
             if (st.m.lit_fast | (!st.m.cand_valid & mat_whole_safe(st, o)))
             {
-                sparse_collect_lit(st, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
-                                   st.m.max_count, true, false);
+                if (direct_plain)
+                {
+                    sparse_emit_plain_lit(st, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                }
+                else if (direct_count)
+                {
+                    sparse_count_plain_lit(st, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                }
+                else
+                {
+                    sparse_collect_lit(st, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
+                                       st.m.max_count, true, false);
+                };
             }
             else
             {

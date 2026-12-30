@@ -747,6 +747,33 @@ warm cache):
   `nomatch_big` 1.67x). Added `mem_find_any2` unit checks and 5
   `phaseB_lit_*` differential cases; full differential 1080/1080.
 
+## doc/21 Phase C — plain match-line emitter and direct literal output
+
+- `match_plain_fast_eligible` (`src/search/search.idk`) gates the plain
+  whole-line path: normal mode, no color/heading/filename/column/vimgrep/
+  replace/only-matching/invert/json/trim/max-columns/null-data/crlf and
+  default match separator when line numbers are enabled. `emit_store_output`
+  then writes matched lines (and `--passthru` lines) with one `w_plain_line`
+  call instead of `emit_record` -> `emit_full_line`.
+- `sparse_collect_lit` skips span materialization when that plain output path
+  is active (raw match counts are still maintained for stats/count modes).
+- `sparse_emit_plain_lit` streams matched lines directly during the literal
+  scan, avoiding LineStore records and the second emission loop; it honors
+  `-n` line numbers and produces identical output. `sparse_count_plain_lit`
+  does the same for `-c`/`--count-matches` without a LineStore. Fallbacks
+  (stats, `-m`, color, context, invert, JSON, replacement, CRLF/NUL, etc.)
+  keep the existing paths.
+- Matched line output verified byte-identical to rg on `bigfile.txt` for
+  plain, `-n`, `-c` and `--count-matches`. Targeted 20-run medians:
+  `fixed_sel_big` full 22.2 ms vs rg 21.4 ms (~1.0x), `-n` 26.7 vs 23.0 ms,
+  `-c` 20.7 vs 20.3 ms; `regex_alt_big` 37.9 vs 29.6 ms.
+- `bash scripts/bench.sh --reps 5 --gate` passes all 16 gates
+  (`fixed_sel_big` 35 vs 34 ms, 1.03x; `literal_big` 12 vs 12 ms, 1.06x;
+  `regex_alt_big` 0.83x; noisy host range elsewhere). Added 9
+  `phaseC_match_*` differential cases (plain, `-n`, counts, separator/max/
+  color/CRLF fallbacks, files-with); full differential 1089/1089 and
+  `scripts/test.sh` pass.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2

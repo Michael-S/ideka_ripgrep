@@ -201,6 +201,13 @@ roughly 1.0-1.3x rg (~22-28 ms total), depending on match density.
 
 ## Phase C — Optional small follow-ups (only if still above target)
 
+Implemented: general plain match-line emitter (`match_plain_fast_eligible` +
+`w_plain_line`), span-free `sparse_collect_lit`, and direct
+`sparse_emit_plain_lit`/`sparse_count_plain_lit` scans that avoid LineStore
+materialization for plain line and count output. `has_nul_byte` and the
+sparse line-store path for non-plain formats were left unchanged after
+measurement (the remaining gap is the literal search itself).
+
 Measure after Phase B before doing any of these:
 
 - General plain match-line emitter: `emit_store_output`'s non-context branch

@@ -114,10 +114,10 @@ pending).
 
 A further follow-up plan, `doc/21-multi-literal-scan-optimization.md`, targets
 the multi-literal fixed-pattern scan gap (`fixed_sel_big`). Status: Phase A
-(prefix-pruned, deduplicated literal scan set with exact-pattern resolution)
-and Phase B (one-pass Aho-Corasick for small literal sets with root-byte
-skipping and density-based AC/memmem engine selection) implemented; Phase C
-(optional follow-ups) open.
+(prefix-pruned, deduplicated literal scan set with exact-pattern resolution),
+Phase B (one-pass Aho-Corasick for small literal sets with root-byte skipping
+and density-based AC/memmem engine selection) and Phase C (plain match-line
+emitter and direct literal line/count emission) implemented.
 
 ## Global definition of done
 
