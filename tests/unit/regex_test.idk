@@ -200,6 +200,74 @@ def cap_is(byte* pat, byte* text, int g, int ws, int we, byte* msg) -> int
     return 0;
 };
 
+// Compiles pat, checks whether the byte DFA path was built, and verifies the
+// slot-less span API returns ws..we.
+def span_first_is(byte* pat, byte* text, int ws, int we, bool want_dfa, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    int s;
+    int e;
+    byte[512] err;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0]))
+    {
+        println("compile failed: ");
+        println(pat);
+        return fail(msg);
+    };
+    if ((p.dfa !== (DfaProg*)0) !== want_dfa)
+    {
+        re_free(@p);
+        println("dfa presence mismatch: ");
+        println(pat);
+        return fail(msg);
+    };
+    if (!re_find_span(@p, text, slen(text), 0, @s, @e))
+    {
+        re_free(@p);
+        println("no span match: ");
+        println(pat);
+        return fail(msg);
+    };
+    if (s !== ws | e !== we)
+    {
+        re_free(@p);
+        println("wrong span: ");
+        println(pat);
+        println(s);
+        println(e);
+        return fail(msg);
+    };
+    re_free(@p);
+    return 0;
+};
+
+def span_count(byte* pat, byte* text, int want, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    ReIter it;
+    int s;
+    int e;
+    int n = 0;
+    byte[512] err;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0])) { return fail(msg); };
+    re_iter_init(@it, 0);
+    while (re_iter_next_span(@p, text, slen(text), @it, @s, @e)) { n++; };
+    re_free(@p);
+    if (n !== want)
+    {
+        println("span count mismatch: ");
+        println(pat);
+        println(n);
+        println(want);
+        return fail(msg);
+    };
+    return 0;
+};
+
 def main() -> int
 {
     ReProgram p;
@@ -208,6 +276,8 @@ def main() -> int
     ReIter it;
     byte[512] err;
     int rc;
+    int s;
+    int e;
     int[16] spans;
 
     // Basic literals, dot, alternation priority, greedy and lazy.
@@ -446,6 +516,36 @@ def main() -> int
         re_free(@p);
         return fail("bytes mode class unicode literal accepted");
     };
+
+    // Phase 2 fast path: byte DFA + slot-less span API, with Pike VM
+    // fallback for assertions/unicode case folding.
+    rc = span_first_is("needle_[a-z]+[0-9]+\0", "a needle_token12 b\0", 2, 16, true, "dfa quantifier span"); if (rc !== 0) { return rc; };
+    rc = span_first_is("abc\0", "xxa b c ab c abcyy\0", 13, 16, true, "dfa literal scan"); if (rc !== 0) { return rc; };
+    rc = span_first_is("[é]\0", "xé\0", 1, 3, true, "dfa unicode class"); if (rc !== 0) { return rc; };
+    rc = span_first_is("café\0", "xxcafé\0", 2, 7, true, "dfa utf8 literal"); if (rc !== 0) { return rc; };
+    rc = span_first_is(".\0", "é\0", 0, 2, true, "dfa dot codepoint"); if (rc !== 0) { return rc; };
+    rc = span_first_is("^abc\0", "abc\0", 0, 3, false, "anchor vm fallback"); if (rc !== 0) { return rc; };
+    rc = span_first_is("abc\0", "xxABCabcyy\0", 5, 8, true, "dfa case-sensitive"); if (rc !== 0) { return rc; };
+    rc = span_count("needle_[a-z]+[0-9]+\0", "needle_a1 x needle_bb22\0", 2, "dfa span iteration"); if (rc !== 0) { return rc; };
+    rc = span_count("a*\0", "bab\n\0", 3, "dfa empty iteration"); if (rc !== 0) { return rc; };
+    // Byte-mode case folding: only the exact case pair is accepted.
+    opt_default(@o);
+    o.unicode = false;
+    o.case_insensitive = true;
+    if (!do_compile(@p, "abc\0", @o, @err[0])) { return fail("compile bytes ci"); };
+    if (!re_find_span(@p, "xxABcyy", 7, 0, @s, @e) | s !== 2 | e !== 5)
+    {
+        re_free(@p);
+        return fail("bytes ci pair");
+    };
+    if (re_find_span(@p, "aaab", 4, 0, @s, @e))
+    {
+        re_free(@p);
+        return fail("bytes ci no range");
+    };
+    re_free(@p);
+    // Empty pattern / empty haystack on the fast path.
+    rc = span_first_is("\0", "", 0, 0, true, "dfa empty pattern"); if (rc !== 0) { return rc; };
 
     println("regex tests passed");
     return 0;

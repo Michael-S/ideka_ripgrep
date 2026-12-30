@@ -187,6 +187,7 @@ namespace rgsearch
         int* lit_lens;
         byte* req_lit;
         int req_lit_len;
+        bool req_lit_prefix;
         ReProgram re;
         PcreProgram pcre;
     };
@@ -868,7 +869,7 @@ namespace rgsearch
         return true;
     };
 
-    def mat_store_req(Matcher* m, byte* src, int len) -> void
+    def mat_store_req(Matcher* m, byte* src, int len, bool is_prefix) -> void
     {
         int j;
         byte* copy;
@@ -879,6 +880,18 @@ namespace rgsearch
         copy[len] = (byte)0;
         m.req_lit = copy;
         m.req_lit_len = len;
+        m.req_lit_prefix = is_prefix;
+    };
+
+    def mat_lit_is_prefix(byte* pat, int plen, byte* lit, int ll) -> bool
+    {
+        int i;
+        if (ll <= 0 | ll > plen) { return false; };
+        for (i = 0; i < ll; i++)
+        {
+            if (pat[i] !== lit[i]) { return false; };
+        };
+        return true;
     };
 
     def mat_setup_fast(Matcher* m, Options* o) -> void
@@ -914,7 +927,7 @@ namespace rgsearch
             if (n == 1 & all_nonempty)
             {
                 plen = s_len(o.patterns[0]);
-                mat_store_req(m, o.patterns[0], plen);
+                mat_store_req(m, o.patterns[0], plen, true);
             };
             return;
         };
@@ -929,11 +942,11 @@ namespace rgsearch
                 mat_store_lits(m, o);
                 return;
             };
-            mat_store_req(m, pat, plen);
+            mat_store_req(m, pat, plen, true);
             return;
         };
         rl = extract_req_lit(pat, plen, @tmp[0], 256);
-        if (rl > 0) { mat_store_req(m, @tmp[0], rl); };
+        if (rl > 0) { mat_store_req(m, @tmp[0], rl, mat_lit_is_prefix(pat, plen, @tmp[0], rl)); };
     };
 
     def mat_lit_find(Matcher* m, byte* hay, int len, int start, Span* out) -> bool
@@ -978,6 +991,7 @@ namespace rgsearch
         m.lit_lens = (int*)0;
         m.req_lit = (byte*)0;
         m.req_lit_len = 0;
+        m.req_lit_prefix = false;
         m.is_pcre = o.pcre2;
         m.invert = o.invert_match;
         m.multiline = o.multiline & !o.stop_on_nonmatch;
@@ -1050,9 +1064,7 @@ namespace rgsearch
             return true;
         };
         ReMatch rm;
-        if (!re_find_at(@m.re, hay, len, start, @rm)) { return false; };
-        out.start = rm.start;
-        out.end = rm.end;
+        if (!re_find_span(@m.re, hay, len, start, @out.start, @out.end)) { return false; };
         return true;
     };
 
@@ -1877,9 +1889,9 @@ namespace rgsearch
         };
     };
 
-    def scan_line(Matcher* m, LineStore* ls, int idx) -> void
+    def scan_line_from(Matcher* m, LineStore* ls, int idx, int start_pos) -> void
     {
-        int pos = 0;
+        int pos = start_pos;
         int last_end = -1;
         bool done = false;
         Span sp;
@@ -1933,6 +1945,11 @@ namespace rgsearch
             ls.lines[idx].matched = covered;
         };
         ls.lines[idx].start_matched = ls.lines[idx].matched;
+    };
+
+    def scan_line(Matcher* m, LineStore* ls, int idx) -> void
+    {
+        scan_line_from(m, ls, idx, 0);
     };
 
     // Scans the whole buffer for matches, marks line coverage and records
@@ -4013,7 +4030,14 @@ namespace rgsearch
             };
             old_spans = ls.nspans;
             idx = ls_add_line(ls, src + lstart, content_len, line_no, (i64)lstart, raw_len, (i64)lstart, had_cr);
-            scan_line(@st.m, ls, idx);
+            if (st.m.req_lit_prefix & p >= lstart & p - lstart <= content_len)
+            {
+                scan_line_from(@st.m, ls, idx, p - lstart);
+            }
+            else
+            {
+                scan_line(@st.m, ls, idx);
+            };
             if (ls.lines[idx].matched)
             {
                 matched_lines++;

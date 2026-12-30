@@ -147,6 +147,19 @@ def main(int argc, byte** argv) -> int
     else
     {
         re_iter_init(@it, 0);
+        if (mode == 0)
+        {
+            int fs;
+            int fe;
+            while (re_iter_next_span(@prog, inbuf.buf, inbuf.len, @it, @fs, @fe))
+            {
+                print_sp(fs);
+                print_int(fe);
+                write(1, "\n", (size_t)1);
+            };
+        }
+        else
+        {
         while (re_iter_next(@prog, inbuf.buf, inbuf.len, @it, @m))
         {
             if (mode == 0)
@@ -174,6 +187,7 @@ def main(int argc, byte** argv) -> int
                     write(1, "\n", (size_t)1);
                 };
             };
+        };
         };
     };
     re_free(@prog);

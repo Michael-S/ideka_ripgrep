@@ -16,6 +16,13 @@
 
 using rguni;
 
+extern
+{
+    def !!
+        malloc(size_t) -> void*,
+        free(void*) -> void;
+};
+
 namespace rgpat
 {
     #def RE_MAX_INST 65536;
@@ -116,6 +123,111 @@ namespace rgpat
         int gen;
     };
 
+    // Slot-less Pike VM thread list: only pcs and per-thread start offsets.
+    struct ReSpanList
+    {
+        int* pcs;
+        int* starts;
+        int* seen;
+        int n;
+        int cap;
+        int gen;
+    };
+
+    // ------------------------------------------------------------------
+    // Lazy byte DFA (Phase 2 fast path)
+    // ------------------------------------------------------------------
+
+    #def DI_BYTE 1;
+    #def DI_SPLIT 2;
+    #def DI_MATCH 3;
+
+    #def DFA_MAX_STATES 1024;
+    #def DFA_MAX_TRANS 65536;
+    #def DFA_MAX_PARENT_CELLS 500000;
+    #def DFA_MAX_DINST 2048;
+    #def DFA_HASH_SIZE 4096;
+
+    struct DInst
+    {
+        int op;
+        int a;
+        int b;
+        int c;
+    };
+
+    struct DfaTrans
+    {
+        int next;
+        int msrc;
+        int* parent;
+        int nparent;
+    };
+
+    struct DfaState
+    {
+        int* pcs;
+        int npcs;
+        int is_match;
+        int no_start;
+        int* tcache;
+    };
+
+    struct DfaProg
+    {
+        DInst* dinst;
+        int ndinst;
+        int dinst_cap;
+        int[256] class_of;
+        int nclasses;
+        DfaState* states;
+        int nstates;
+        int states_cap;
+        DfaTrans* trans;
+        int ntrans;
+        int trans_cap;
+        int* htab;
+        int* seen;
+        int seen_cap;
+        int seen_gen;
+        int* tmp_pcs;
+        int* tmp_par;
+        int tmp_cap;
+        int tmp_n;
+        int start_entry;
+        int start_state;
+        int total_parent_cells;
+        bool failed;
+        int* st_a;
+        int* st_b;
+        int st_cap;
+    };
+
+    struct DfaPatchList
+    {
+        int* loc;
+        int* field;
+        int* target;
+        int n;
+        int cap;
+    };
+
+    struct DfaSeqList
+    {
+        int* first;
+        int n;
+        int cap;
+    };
+
+    struct DfaBuild
+    {
+        ReProgram* p;
+        DfaProg* d;
+        int* entry;
+        DfaPatchList patches;
+        DfaSeqList seqs;
+    };
+
     struct ReProgram
     {
         ReInst* inst;
@@ -135,6 +247,9 @@ namespace rgpat
         bool vm_ready;
         ReThreadList l1;
         ReThreadList l2;
+        ReSpanList sl1;
+        ReSpanList sl2;
+        DfaProg* dfa;
         // Named capture groups: slot g (1-based) at g*64, NUL-terminated.
         byte[4160] gname_buf;
     };
@@ -265,6 +380,15 @@ namespace rgpat
     def tl_free(ReThreadList* t) -> void;
     def tl_clear(ReThreadList* t) -> void;
     def re_find_at(ReProgram* p, byte* hay, int len, int start, ReMatch* m) -> bool;
+    def re_find_span(ReProgram* p, byte* hay, int len, int start, int* s, int* e) -> bool;
+    def re_iter_next_span(ReProgram* p, byte* hay, int len, ReIter* it, int* s, int* e) -> bool;
+    def dfa_build(ReProgram* p) -> void;
+    def dfa_free(DfaProg* d) -> void;
+    def dfa_find_span(DfaProg* d, byte* hay, int len, int start, int* s, int* e) -> int;
+    def svl_free(ReSpanList* t) -> void;
+    def re_find_span_vm(ReProgram* p, byte* hay, int len, int start, int* s, int* e) -> bool;
+    def svl_init(ReSpanList* t, int cap) -> bool;
+    def svl_clear(ReSpanList* t) -> void;
 
     // ------------------------------------------------------------------
     // Small string helpers
@@ -593,6 +717,19 @@ namespace rgpat
         p.l2.cap = 0;
         p.l2.nslots = 0;
         p.l2.gen = 0;
+        p.sl1.pcs = (int*)0;
+        p.sl1.starts = (int*)0;
+        p.sl1.seen = (int*)0;
+        p.sl1.n = 0;
+        p.sl1.cap = 0;
+        p.sl1.gen = 0;
+        p.sl2.pcs = (int*)0;
+        p.sl2.starts = (int*)0;
+        p.sl2.seen = (int*)0;
+        p.sl2.n = 0;
+        p.sl2.cap = 0;
+        p.sl2.gen = 0;
+        p.dfa = (DfaProg*)0;
         for (gi = 0; gi < 4160; gi++) { p.gname_buf[gi] = (byte)0; };
     };
 
@@ -617,6 +754,9 @@ namespace rgpat
         if (p.classes !== (ReClass*)0) { ffree((void*)p.classes); };
         tl_free(@p.l1);
         tl_free(@p.l2);
+        svl_free(@p.sl1);
+        svl_free(@p.sl2);
+        if (p.dfa !== (DfaProg*)0) { dfa_free(p.dfa); };
         prog_init(p);
     };
 
@@ -625,6 +765,8 @@ namespace rgpat
         if (p.inst !== (ReInst*)0) { ffree((void*)p.inst); };
         if (p.ranges !== (ReRange*)0) { ffree((void*)p.ranges); };
         if (p.classes !== (ReClass*)0) { ffree((void*)p.classes); };
+        if (p.dfa !== (DfaProg*)0) { dfa_free(p.dfa); };
+        p.dfa = (DfaProg*)0;
         p.inst = (ReInst*)0;
         p.ninst = 0;
         p.inst_cap = 0;
@@ -2743,6 +2885,1186 @@ namespace rgpat
     };
 
     // ------------------------------------------------------------------
+    // Lazy byte DFA implementation
+    // ------------------------------------------------------------------
+
+    def dfa_zero_prog(DfaProg* d) -> void
+    {
+        int i;
+        d.dinst = (DInst*)0;
+        d.ndinst = 0;
+        d.dinst_cap = 0;
+        for (i = 0; i < 256; i++) { d.class_of[i] = 0; };
+        d.nclasses = 0;
+        d.states = (DfaState*)0;
+        d.nstates = 0;
+        d.states_cap = 0;
+        d.trans = (DfaTrans*)0;
+        d.ntrans = 0;
+        d.trans_cap = 0;
+        d.htab = (int*)0;
+        d.seen = (int*)0;
+        d.seen_cap = 0;
+        d.seen_gen = 0;
+        d.tmp_pcs = (int*)0;
+        d.tmp_par = (int*)0;
+        d.tmp_cap = 0;
+        d.tmp_n = 0;
+        d.start_entry = -1;
+        d.start_state = 0;
+        d.total_parent_cells = 0;
+        d.failed = false;
+        d.st_a = (int*)0;
+        d.st_b = (int*)0;
+        d.st_cap = 0;
+    };
+
+    def dfa_free(DfaProg* d) -> void
+    {
+        int i;
+        if (d == (DfaProg*)0) { return; };
+        if (d.dinst !== (DInst*)0) { free((void*)d.dinst); };
+        if (d.states !== (DfaState*)0)
+        {
+            for (i = 0; i < d.nstates; i++)
+            {
+                if (d.states[i].pcs !== (int*)0) { free((void*)d.states[i].pcs); };
+                if (d.states[i].tcache !== (int*)0) { free((void*)d.states[i].tcache); };
+            };
+            free((void*)d.states);
+        };
+        if (d.trans !== (DfaTrans*)0)
+        {
+            for (i = 0; i < d.ntrans; i++)
+            {
+                if (d.trans[i].parent !== (int*)0) { free((void*)d.trans[i].parent); };
+            };
+            free((void*)d.trans);
+        };
+        if (d.htab !== (int*)0) { free((void*)d.htab); };
+        if (d.seen !== (int*)0) { free((void*)d.seen); };
+        if (d.tmp_pcs !== (int*)0) { free((void*)d.tmp_pcs); };
+        if (d.tmp_par !== (int*)0) { free((void*)d.tmp_par); };
+        if (d.st_a !== (int*)0) { free((void*)d.st_a); };
+        if (d.st_b !== (int*)0) { free((void*)d.st_b); };
+        free((void*)d);
+    };
+
+    def dfa_patch_add(DfaBuild* b, int loc, int field, int tgt) -> bool
+    {
+        DfaPatchList* pl = @b.patches;
+        int cap;
+        int* nl;
+        int* nf;
+        int* nt;
+        int i;
+        if (pl.n >= pl.cap)
+        {
+            cap = pl.cap;
+            if (cap < 16) { cap = 16; } else { cap = cap * 2; };
+            nl = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+            nf = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+            nt = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+            if (nl == (int*)0 | nf == (int*)0 | nt == (int*)0)
+            {
+                if (nl !== (int*)0) { free((void*)nl); };
+                if (nf !== (int*)0) { free((void*)nf); };
+                if (nt !== (int*)0) { free((void*)nt); };
+                b.d.failed = true;
+                return false;
+            };
+            for (i = 0; i < pl.n; i++)
+            {
+                nl[i] = pl.loc[i];
+                nf[i] = pl.field[i];
+                nt[i] = pl.target[i];
+            };
+            if (pl.loc !== (int*)0) { free((void*)pl.loc); };
+            if (pl.field !== (int*)0) { free((void*)pl.field); };
+            if (pl.target !== (int*)0) { free((void*)pl.target); };
+            pl.loc = nl;
+            pl.field = nf;
+            pl.target = nt;
+            pl.cap = cap;
+        };
+        pl.loc[pl.n] = loc;
+        pl.field[pl.n] = field;
+        pl.target[pl.n] = tgt;
+        pl.n = pl.n + 1;
+        return true;
+    };
+
+    def dfa_seq_add(DfaBuild* b, int first) -> bool
+    {
+        DfaSeqList* sl = @b.seqs;
+        int cap;
+        int* nf;
+        int i;
+        if (sl.n >= sl.cap)
+        {
+            cap = sl.cap;
+            if (cap < 16) { cap = 16; } else { cap = cap * 2; };
+            nf = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+            if (nf == (int*)0) { b.d.failed = true; return false; };
+            for (i = 0; i < sl.n; i++) { nf[i] = sl.first[i]; };
+            if (sl.first !== (int*)0) { free((void*)sl.first); };
+            sl.first = nf;
+            sl.cap = cap;
+        };
+        sl.first[sl.n] = first;
+        sl.n = sl.n + 1;
+        return true;
+    };
+
+    def dfa_emit(DfaProg* d, int op, int a, int b, int c) -> int
+    {
+        int cap;
+        int i;
+        int idx;
+        DInst* nd;
+        if (d.failed) { return -1; };
+        if (d.ndinst >= DFA_MAX_DINST) { d.failed = true; return -1; };
+        if (d.ndinst >= d.dinst_cap)
+        {
+            cap = d.dinst_cap;
+            if (cap < 32) { cap = 32; } else { cap = cap * 2; };
+            if (cap > DFA_MAX_DINST) { cap = DFA_MAX_DINST; };
+            if (cap <= d.ndinst) { d.failed = true; return -1; };
+            nd = (DInst*)malloc((size_t)((sizeof(DInst) / 8) * cap));
+            if (nd == (DInst*)0) { d.failed = true; return -1; };
+            for (i = 0; i < d.ndinst; i++)
+            {
+                nd[i].op = d.dinst[i].op;
+                nd[i].a = d.dinst[i].a;
+                nd[i].b = d.dinst[i].b;
+                nd[i].c = d.dinst[i].c;
+            };
+            if (d.dinst !== (DInst*)0) { free((void*)d.dinst); };
+            d.dinst = nd;
+            d.dinst_cap = cap;
+        };
+        idx = d.ndinst;
+        d.ndinst = idx + 1;
+        d.dinst[idx].op = op;
+        d.dinst[idx].a = a;
+        d.dinst[idx].b = b;
+        d.dinst[idx].c = c;
+        return idx;
+    };
+
+    def dfa_emit_seq(DfaBuild* b, int* clo, int* chi, int n, int cont_pc) -> bool
+    {
+        int i;
+        int idx;
+        int first = -1;
+        int prev = -1;
+        for (i = 0; i < n; i++)
+        {
+            idx = dfa_emit(b.d, DI_BYTE, clo[i], chi[i], -1);
+            if (idx < 0) { return false; };
+            if (prev >= 0) { b.d.dinst[prev].c = idx; } else { first = idx; };
+            prev = idx;
+        };
+        if (prev < 0) { return true; };
+        if (!dfa_patch_add(b, prev, 0, cont_pc)) { return false; };
+        return dfa_seq_add(b, first);
+    };
+
+    def dfa_emit_cp_rec(DfaBuild* b, int n, int pos, int* clo, int* chi, int lo, int hi, int cont_pc) -> bool
+    {
+        int shift;
+        int vlo;
+        int vhi;
+        int base;
+        int j;
+        int mask;
+        int hi_part;
+        int lo_part;
+        bool ok;
+        if (pos >= n) { return dfa_emit_seq(b, clo, chi, n, cont_pc); };
+        shift = 6 * (n - 1 - pos);
+        mask = (1 << shift) - 1;
+        if (pos == 0)
+        {
+            vlo = lo >> shift;
+            vhi = hi >> shift;
+            if (n == 2) { base = 192; }
+            elif (n == 3) { base = 224; }
+            else { base = 240; };
+        }
+        else
+        {
+            vlo = (lo >> shift) `& 63;
+            vhi = (hi >> shift) `& 63;
+            base = 128;
+        };
+        if (vlo == vhi)
+        {
+            clo[pos] = base + vlo;
+            chi[pos] = base + vlo;
+            return dfa_emit_cp_rec(b, n, pos + 1, clo, chi, lo, hi, cont_pc);
+        };
+        clo[pos] = base + vlo;
+        chi[pos] = base + vlo;
+        hi_part = lo - (lo `& mask) + mask;
+        ok = dfa_emit_cp_rec(b, n, pos + 1, clo, chi, lo, hi_part, cont_pc);
+        if (!ok) { return false; };
+        if (vlo + 1 <= vhi - 1)
+        {
+            clo[pos] = base + vlo + 1;
+            chi[pos] = base + vhi - 1;
+            for (j = pos + 1; j < n; j++) { clo[j] = 128; chi[j] = 191; };
+            ok = dfa_emit_seq(b, clo, chi, n, cont_pc);
+            if (!ok) { return false; };
+        };
+        clo[pos] = base + vhi;
+        chi[pos] = base + vhi;
+        lo_part = hi - (hi `& mask);
+        return dfa_emit_cp_rec(b, n, pos + 1, clo, chi, lo_part, hi, cont_pc);
+    };
+
+    def dfa_emit_cp_len(DfaBuild* b, int lo, int hi, int n, int cont_pc) -> bool
+    {
+        int[4] clo;
+        int[4] chi;
+        if (lo > hi) { return true; };
+        if (n == 1)
+        {
+            clo[0] = lo;
+            chi[0] = hi;
+            return dfa_emit_seq(b, @clo[0], @chi[0], 1, cont_pc);
+        };
+        return dfa_emit_cp_rec(b, n, 0, @clo[0], @chi[0], lo, hi, cont_pc);
+    };
+
+    def dfa_emit_cp_range(DfaBuild* b, int lo, int hi, int cont_pc) -> bool
+    {
+        int a;
+        int e;
+        int p;
+        int q;
+        if (lo < 0 | hi < 0 | lo > UNI_MAX_CP | hi > UNI_MAX_CP)
+        {
+            b.d.failed = true;
+            return false;
+        };
+        if (lo > hi) { return true; };
+        if (lo <= 127)
+        {
+            a = lo;
+            if (a < 0) { a = 0; };
+            e = hi;
+            if (e > 127) { e = 127; };
+            if (!dfa_emit_cp_len(b, a, e, 1, cont_pc)) { return false; };
+            lo = 128;
+        };
+        if (lo <= hi & lo <= 2047)
+        {
+            a = lo;
+            if (a < 128) { a = 128; };
+            e = hi;
+            if (e > 2047) { e = 2047; };
+            if (!dfa_emit_cp_len(b, a, e, 2, cont_pc)) { return false; };
+            lo = 2048;
+        };
+        if (lo <= hi & lo <= 65535)
+        {
+            a = lo;
+            if (a < 2048) { a = 2048; };
+            e = hi;
+            if (e > 65535) { e = 65535; };
+            p = a;
+            if (p <= 55295)
+            {
+                q = e;
+                if (q > 55295) { q = 55295; };
+                if (!dfa_emit_cp_len(b, p, q, 3, cont_pc)) { return false; };
+                p = 55296;
+            };
+            if (p < 57344) { p = 57344; };
+            if (p <= e)
+            {
+                if (!dfa_emit_cp_len(b, p, e, 3, cont_pc)) { return false; };
+            };
+            lo = 65536;
+        };
+        if (lo <= hi & lo <= UNI_MAX_CP)
+        {
+            a = lo;
+            if (a < 65536) { a = 65536; };
+            e = hi;
+            if (e > UNI_MAX_CP) { e = UNI_MAX_CP; };
+            if (!dfa_emit_cp_len(b, a, e, 4, cont_pc)) { return false; };
+        };
+        return true;
+    };
+
+    def dfa_emit_byte_seq(DfaBuild* b, int lo, int hi, int cont_pc) -> bool
+    {
+        int[1] clo;
+        int[1] chi;
+        clo[0] = lo;
+        chi[0] = hi;
+        return dfa_emit_seq(b, @clo[0], @chi[0], 1, cont_pc);
+    };
+
+    def dfa_combine_from(DfaBuild* b, int seq_start, int* out_entry) -> bool
+    {
+        int cnt = b.seqs.n - seq_start;
+        int cur;
+        int i;
+        int idx;
+        if (cnt <= 0) { *out_entry = -1; return true; };
+        cur = b.seqs.first[seq_start + cnt - 1];
+        for (i = cnt - 2; i >= 0; i--)
+        {
+            idx = dfa_emit(b.d, DI_SPLIT, b.seqs.first[seq_start + i], cur, 0);
+            if (idx < 0) { return false; };
+            cur = idx;
+        };
+        *out_entry = cur;
+        return true;
+    };
+
+    def dfa_resolve(ReProgram* p, int pc) -> int
+    {
+        int cur = pc;
+        int steps = 0;
+        int op;
+        while (cur >= 0 & cur < p.ninst & steps <= p.ninst)
+        {
+            op = p.inst[cur].op;
+            if (op == OP_JMP) { cur = p.inst[cur].x; }
+            elif (op == OP_SAVE) { cur = p.inst[cur].y; }
+            else { return cur; };
+            steps++;
+        };
+        return -1;
+    };
+
+    def dfa_closure_rec(DfaProg* d, int pc, int parent, int* match, int* msrc) -> void
+    {
+        int op;
+        int n;
+        if (pc < 0 | pc >= d.ndinst) { return; };
+        if (d.failed) { return; };
+        if (d.seen[pc] == d.seen_gen) { return; };
+        d.seen[pc] = d.seen_gen;
+        op = d.dinst[pc].op;
+        if (op == DI_MATCH)
+        {
+            *match = 1;
+            *msrc = parent;
+            return;
+        };
+        if (op == DI_SPLIT)
+        {
+            dfa_closure_rec(d, d.dinst[pc].a, parent, match, msrc);
+            if (*match !== 0) { return; };
+            dfa_closure_rec(d, d.dinst[pc].b, parent, match, msrc);
+            return;
+        };
+        if (op == DI_BYTE)
+        {
+            if (d.tmp_n >= d.tmp_cap) { d.failed = true; return; };
+            n = d.tmp_n;
+            d.tmp_pcs[n] = pc;
+            d.tmp_par[n] = parent;
+            d.tmp_n = n + 1;
+        };
+    };
+
+    def dfa_ensure_tmp(DfaProg* d, int need) -> bool
+    {
+        int cap;
+        int i;
+        int* np;
+        int* nq;
+        if (need <= d.tmp_cap) { return true; };
+        cap = d.tmp_cap;
+        if (cap < 64) { cap = 64; };
+        while (cap < need) { cap = cap * 2; };
+        np = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+        nq = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+        if (np == (int*)0 | nq == (int*)0)
+        {
+            if (np !== (int*)0) { free((void*)np); };
+            if (nq !== (int*)0) { free((void*)nq); };
+            d.failed = true;
+            return false;
+        };
+        for (i = 0; i < d.tmp_cap; i++) { np[i] = d.tmp_pcs[i]; nq[i] = d.tmp_par[i]; };
+        if (d.tmp_pcs !== (int*)0) { free((void*)d.tmp_pcs); };
+        if (d.tmp_par !== (int*)0) { free((void*)d.tmp_par); };
+        d.tmp_pcs = np;
+        d.tmp_par = nq;
+        d.tmp_cap = cap;
+        return true;
+    };
+
+    def dfa_ensure_scratch(DfaProg* d, int need) -> bool
+    {
+        int cap;
+        int i;
+        int* na;
+        int* nb;
+        if (need <= d.st_cap) { return true; };
+        cap = d.st_cap;
+        if (cap < 16) { cap = 16; };
+        while (cap < need) { cap = cap * 2; };
+        na = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+        nb = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+        if (na == (int*)0 | nb == (int*)0)
+        {
+            if (na !== (int*)0) { free((void*)na); };
+            if (nb !== (int*)0) { free((void*)nb); };
+            d.failed = true;
+            return false;
+        };
+        for (i = 0; i < d.st_cap; i++) { na[i] = d.st_a[i]; };
+        if (d.st_a !== (int*)0) { free((void*)d.st_a); };
+        if (d.st_b !== (int*)0) { free((void*)d.st_b); };
+        d.st_a = na;
+        d.st_b = nb;
+        d.st_cap = cap;
+        return true;
+    };
+
+    def dfa_intern_state(DfaProg* d, int n, int is_match, int no_start, int* out_id) -> bool
+    {
+        int h;
+        int i;
+        int slot;
+        int id;
+        DfaState* ns;
+        int* pcs;
+        int* tc;
+        bool same;
+        int cap;
+        if (d.failed) { return false; };
+        h = 17;
+        for (i = 0; i < n; i++) { h = h * 31 + d.tmp_pcs[i]; };
+        h = h * 31 + is_match * 2 + no_start;
+        if (h < 0) { h = -h; };
+        slot = h `& (DFA_HASH_SIZE - 1);
+        while (true)
+        {
+            id = d.htab[slot];
+            if (id < 0) { break; };
+            same = false;
+            if (d.states[id].npcs == n & d.states[id].is_match == is_match &
+                d.states[id].no_start == no_start)
+            {
+                same = true;
+                for (i = 0; i < n; i++)
+                {
+                    if (d.states[id].pcs[i] !== d.tmp_pcs[i]) { same = false; break; };
+                };
+            };
+            if (same) { *out_id = id; return true; };
+            slot = (slot + 1) `& (DFA_HASH_SIZE - 1);
+        };
+        if (d.nstates >= DFA_MAX_STATES) { d.failed = true; return false; };
+        if (d.nstates >= d.states_cap)
+        {
+            cap = d.states_cap;
+            if (cap < 16) { cap = 16; } else { cap = cap * 2; };
+            ns = (DfaState*)malloc((size_t)((sizeof(DfaState) / 8) * cap));
+            if (ns == (DfaState*)0) { d.failed = true; return false; };
+            for (i = 0; i < d.nstates; i++) { ns[i] = d.states[i]; };
+            if (d.states !== (DfaState*)0) { free((void*)d.states); };
+            d.states = ns;
+            d.states_cap = cap;
+        };
+        pcs = (int*)malloc((size_t)((sizeof(int) / 8) * (n + 1)));
+        tc = (int*)malloc((size_t)((sizeof(int) / 8) * d.nclasses));
+        if (pcs == (int*)0 | tc == (int*)0)
+        {
+            if (pcs !== (int*)0) { free((void*)pcs); };
+            if (tc !== (int*)0) { free((void*)tc); };
+            d.failed = true;
+            return false;
+        };
+        for (i = 0; i < n; i++) { pcs[i] = d.tmp_pcs[i]; };
+        for (i = 0; i < d.nclasses; i++) { tc[i] = -1; };
+        id = d.nstates;
+        d.states[id].pcs = pcs;
+        d.states[id].npcs = n;
+        d.states[id].is_match = is_match;
+        d.states[id].no_start = no_start;
+        d.states[id].tcache = tc;
+        d.nstates = id + 1;
+        d.htab[slot] = id;
+        *out_id = id;
+        return true;
+    };
+
+    def dfa_make_trans(DfaProg* d, int sid, int cls, int* out_tid) -> bool
+    {
+        int n_pcs;
+        int i;
+        int pc;
+        int match;
+        int msrc;
+        int next_id;
+        int tid;
+        int j;
+        int cap;
+        int np;
+        int* par;
+        DfaTrans* nt;
+        DfaState* st;
+        if (d.failed) { return false; };
+        d.seen_gen = d.seen_gen + 1;
+        if (d.seen_gen >= 2000000000)
+        {
+            for (j = 0; j < d.seen_cap; j++) { d.seen[j] = 0; };
+            d.seen_gen = 1;
+        };
+        d.tmp_n = 0;
+        match = 0;
+        msrc = -1;
+        n_pcs = d.states[sid].npcs;
+        for (i = 0; i < n_pcs; i++)
+        {
+            pc = d.states[sid].pcs[i];
+            if (cls >= d.dinst[pc].a & cls <= d.dinst[pc].b)
+            {
+                if (!dfa_ensure_tmp(d, d.tmp_n + 1)) { return false; };
+                dfa_closure_rec(d, d.dinst[pc].c, i, @match, @msrc);
+                if (d.failed) { return false; };
+                if (match !== 0) { break; };
+            };
+        };
+        if (match == 0 & d.states[sid].no_start == 0)
+        {
+            if (!dfa_ensure_tmp(d, d.tmp_n + 1)) { return false; };
+            dfa_closure_rec(d, d.start_entry, -2, @match, @msrc);
+            if (d.failed) { return false; };
+        };
+        if (!dfa_intern_state(d, d.tmp_n, match, d.states[sid].no_start | match, @next_id))
+        {
+            return false;
+        };
+        if (d.ntrans >= DFA_MAX_TRANS) { d.failed = true; return false; };
+        if (d.ntrans >= d.trans_cap)
+        {
+            cap = d.trans_cap;
+            if (cap < 16) { cap = 16; } else { cap = cap * 2; };
+            nt = (DfaTrans*)malloc((size_t)((sizeof(DfaTrans) / 8) * cap));
+            if (nt == (DfaTrans*)0) { d.failed = true; return false; };
+            for (j = 0; j < d.ntrans; j++) { nt[j] = d.trans[j]; };
+            if (d.trans !== (DfaTrans*)0) { free((void*)d.trans); };
+            d.trans = nt;
+            d.trans_cap = cap;
+        };
+        np = d.tmp_n;
+        par = (int*)0;
+        if (np > 0)
+        {
+            if (d.total_parent_cells + np > DFA_MAX_PARENT_CELLS)
+            {
+                d.failed = true;
+                return false;
+            };
+            par = (int*)malloc((size_t)((sizeof(int) / 8) * np));
+            if (par == (int*)0) { d.failed = true; return false; };
+            for (j = 0; j < np; j++) { par[j] = d.tmp_par[j]; };
+            d.total_parent_cells = d.total_parent_cells + np;
+        };
+        tid = d.ntrans;
+        d.trans[tid].next = next_id;
+        d.trans[tid].msrc = msrc;
+        d.trans[tid].parent = par;
+        d.trans[tid].nparent = np;
+        d.ntrans = tid + 1;
+        st = @d.states[sid];
+        st.tcache[cls] = tid;
+        *out_tid = tid;
+        return true;
+    };
+
+    def dfa_find_span(DfaProg* d, byte* hay, int len, int start, int* s, int* e) -> int
+    {
+        int sid;
+        int pos;
+        int best_end;
+        int best_start;
+        int cur_ms;
+        int n;
+        int j;
+        int cls;
+        int tid;
+        int* oldst;
+        int* newst;
+        int* tmpp;
+        int* par;
+        int parent;
+        int next_id;
+        int msrc;
+        int is_m;
+        int np;
+        int* c_of;
+        if (d == (DfaProg*)0) { return -1; };
+        if (d.failed) { return -1; };
+        if (len < 0) { len = 0; };
+        if (start < 0) { start = 0; };
+        if (start > len) { return 0; };
+        if (hay == (byte*)0 & len > 0) { return 0; };
+        sid = d.start_state;
+        pos = start;
+        best_end = -1;
+        best_start = -1;
+        cur_ms = -1;
+        c_of = @d.class_of[0];
+        n = d.states[sid].npcs;
+        if (!dfa_ensure_scratch(d, n)) { return -1; };
+        for (j = 0; j < n; j++) { d.st_a[j] = start; };
+        if (d.states[sid].is_match !== 0) { cur_ms = start; };
+        while (true)
+        {
+            is_m = d.states[sid].is_match;
+            if (is_m !== 0)
+            {
+                best_end = pos;
+                best_start = cur_ms;
+            };
+            if (pos >= len) { break; };
+            np = d.states[sid].npcs;
+            if (np == 0) { break; };
+            cls = c_of[(int)hay[pos]];
+            tid = d.states[sid].tcache[cls];
+            if (tid < 0)
+            {
+                if (!dfa_make_trans(d, sid, cls, @tid)) { return -1; };
+            };
+            next_id = d.trans[tid].next;
+            par = d.trans[tid].parent;
+            n = d.trans[tid].nparent;
+            msrc = d.trans[tid].msrc;
+            if (n > d.st_cap)
+            {
+                if (!dfa_ensure_scratch(d, n)) { return -1; };
+            };
+            oldst = d.st_a;
+            newst = d.st_b;
+            if (n == 1)
+            {
+                parent = par[0];
+                if (parent < 0) { newst[0] = pos + 1; }
+                else { newst[0] = oldst[parent]; };
+            }
+            else if (n > 1)
+            {
+                for (j = 0; j < n; j++)
+                {
+                    parent = par[j];
+                    if (parent < 0) { newst[j] = pos + 1; }
+                    else { newst[j] = oldst[parent]; };
+                };
+            };
+            if (d.states[next_id].is_match !== 0)
+            {
+                if (msrc == -2) { cur_ms = pos + 1; }
+                elif (msrc >= 0) { cur_ms = oldst[msrc]; }
+                else { cur_ms = start; };
+            };
+            tmpp = d.st_a;
+            d.st_a = d.st_b;
+            d.st_b = tmpp;
+            sid = next_id;
+            pos++;
+        };
+        if (best_end < 0) { return 0; };
+        if (best_start < 0) { best_start = start; };
+        *s = best_start;
+        *e = best_end;
+        if (*e < *s) { *e = *s; };
+        return 1;
+    };
+
+    def dfa_build(ReProgram* p) -> void
+    {
+        DfaProg* d;
+        DfaBuild b;
+        int i;
+        int pc;
+        int op;
+        int idx;
+        int rp;
+        int seq_start;
+        int entry_idx;
+        int nb;
+        int cur;
+        int cls;
+        int word;
+        int a;
+        int e;
+        DfaPatchList* pl;
+        byte* splitb;
+        byte[257] split_flags;
+        if (p.dfa !== (DfaProg*)0) { dfa_free(p.dfa); p.dfa = (DfaProg*)0; };
+        if (p.start_pc < 0 | p.ninst <= 0) { return; };
+        for (i = 0; i < p.ninst; i++)
+        {
+            if (p.inst[i].op == OP_ASSERT) { return; };
+        };
+        d = (DfaProg*)malloc((size_t)(sizeof(DfaProg) / 8));
+        if (d == (DfaProg*)0) { return; };
+        dfa_zero_prog(d);
+        b.p = p;
+        b.d = d;
+        b.entry = (int*)malloc((size_t)((sizeof(int) / 8) * p.ninst));
+        b.patches.loc = (int*)0;
+        b.patches.field = (int*)0;
+        b.patches.target = (int*)0;
+        b.patches.n = 0;
+        b.patches.cap = 0;
+        b.seqs.first = (int*)0;
+        b.seqs.n = 0;
+        b.seqs.cap = 0;
+        if (b.entry == (int*)0) { dfa_free(d); return; };
+        for (i = 0; i < p.ninst; i++) { b.entry[i] = -1; };
+        for (pc = 0; pc < p.ninst; pc++)
+        {
+            op = p.inst[pc].op;
+            if (op == OP_JMP | op == OP_SAVE) { continue; };
+            if (op == OP_SPLIT)
+            {
+                idx = dfa_emit(d, DI_SPLIT, -1, -1, 0);
+                if (idx < 0) { break; };
+                b.entry[pc] = idx;
+                if (!dfa_patch_add(@b, idx, 1, p.inst[pc].x)) { break; };
+                if (!dfa_patch_add(@b, idx, 2, p.inst[pc].y)) { break; };
+                continue;
+            };
+            if (op == OP_MATCH)
+            {
+                idx = dfa_emit(d, DI_MATCH, 0, 0, 0);
+                if (idx < 0) { break; };
+                b.entry[pc] = idx;
+                continue;
+            };
+            if (op !== OP_CHAR & op !== OP_CLASS & op !== OP_ANY)
+            {
+                d.failed = true;
+                break;
+            };
+            seq_start = b.seqs.n;
+            e = p.inst[pc].y;
+            if (op == OP_CHAR)
+            {
+                cur = p.inst[pc].x;
+                if (p.unicode)
+                {
+                    if (p.inst[pc].z !== 0) { d.failed = true; break; };
+                    if (cur > UNI_MAX_CP | cur < 0 | (cur >= 55296 & cur <= 57343))
+                    {
+                        d.failed = true;
+                        break;
+                    };
+                    if (!dfa_emit_cp_range(@b, cur, cur, e)) { break; };
+                }
+                else
+                {
+                    if (cur < 0 | cur > 255) { d.failed = true; break; };
+                    if (p.inst[pc].z == 0)
+                    {
+                        if (!dfa_emit_byte_seq(@b, cur, cur, e)) { break; };
+                    }
+                    elif (cur >= 65 & cur <= 90)
+                    {
+                        if (!dfa_emit_byte_seq(@b, cur, cur, e)) { break; };
+                        if (!dfa_emit_byte_seq(@b, cur + 32, cur + 32, e)) { break; };
+                    }
+                    elif (cur >= 97 & cur <= 122)
+                    {
+                        if (!dfa_emit_byte_seq(@b, cur, cur, e)) { break; };
+                        if (!dfa_emit_byte_seq(@b, cur - 32, cur - 32, e)) { break; };
+                    }
+                    else
+                    {
+                        if (!dfa_emit_byte_seq(@b, cur, cur, e)) { break; };
+                    };
+                };
+            }
+            elif (op == OP_CLASS)
+            {
+                cls = p.inst[pc].x;
+                if (cls < 0 | cls >= p.nclasses) { d.failed = true; break; };
+                a = p.classes[cls].off;
+                nb = p.classes[cls].n;
+                for (i = 0; i < nb; i++)
+                {
+                    word = p.ranges[a + i].lo;
+                    cur = p.ranges[a + i].hi;
+                    if (p.unicode)
+                    {
+                        if (!dfa_emit_cp_range(@b, word, cur, e)) { break; };
+                    }
+                    else
+                    {
+                        if (word < 0 | cur > 255) { d.failed = true; break; };
+                        if (!dfa_emit_byte_seq(@b, word, cur, e)) { break; };
+                    };
+                };
+                if (d.failed) { break; };
+            }
+            else
+            {
+                if (p.unicode)
+                {
+                    if (p.inst[pc].x == 0)
+                    {
+                        if (!dfa_emit_cp_range(@b, 0, 9, e)) { break; };
+                        if (!dfa_emit_cp_range(@b, 11, UNI_MAX_CP, e)) { break; };
+                    }
+                    else
+                    {
+                        if (!dfa_emit_cp_range(@b, 0, UNI_MAX_CP, e)) { break; };
+                    };
+                }
+                else
+                {
+                    if (p.inst[pc].x == 0)
+                    {
+                        if (!dfa_emit_byte_seq(@b, 0, 9, e)) { break; };
+                        if (!dfa_emit_byte_seq(@b, 11, 255, e)) { break; };
+                    }
+                    else
+                    {
+                        if (!dfa_emit_byte_seq(@b, 0, 255, e)) { break; };
+                    };
+                };
+            };
+            if (d.failed) { break; };
+            if (!dfa_combine_from(@b, seq_start, @entry_idx)) { break; };
+            b.entry[pc] = entry_idx;
+        };
+        if (!d.failed)
+        {
+            pl = @b.patches;
+            for (i = 0; i < pl.n; i++)
+            {
+                rp = dfa_resolve(p, pl.target[i]);
+                idx = -1;
+                if (rp >= 0 & rp < p.ninst) { idx = b.entry[rp]; };
+                if (pl.field[i] == 0) { d.dinst[pl.loc[i]].c = idx; }
+                elif (pl.field[i] == 1) { d.dinst[pl.loc[i]].a = idx; }
+                else { d.dinst[pl.loc[i]].b = idx; };
+            };
+            rp = dfa_resolve(p, p.start_pc);
+            if (rp < 0 | rp >= p.ninst) { d.failed = true; }
+            else
+            {
+                d.start_entry = b.entry[rp];
+                if (d.start_entry < 0) { d.failed = true; };
+            };
+        };
+        if (b.patches.loc !== (int*)0) { free((void*)b.patches.loc); };
+        if (b.patches.field !== (int*)0) { free((void*)b.patches.field); };
+        if (b.patches.target !== (int*)0) { free((void*)b.patches.target); };
+        if (b.seqs.first !== (int*)0) { free((void*)b.seqs.first); };
+        if (b.entry !== (int*)0) { free((void*)b.entry); };
+        if (d.failed | d.ndinst <= 0)
+        {
+            dfa_free(d);
+            return;
+        };
+        // Byte equivalence classes.
+        splitb = @split_flags[0];
+        for (i = 0; i < 257; i++) { splitb[i] = (byte)0; };
+        splitb[0] = (byte)1;
+        splitb[256] = (byte)1;
+        for (i = 0; i < d.ndinst; i++)
+        {
+            if (d.dinst[i].op == DI_BYTE)
+            {
+                a = d.dinst[i].a;
+                e = d.dinst[i].b;
+                if (a < 0) { a = 0; };
+                if (e > 255) { e = 255; };
+                if (a <= 255) { splitb[a] = (byte)1; };
+                if (e + 1 <= 256) { splitb[e + 1] = (byte)1; };
+            };
+        };
+        cur = 0;
+        for (i = 0; i < 256; i++)
+        {
+            d.class_of[i] = cur;
+            if (splitb[i + 1] !== (byte)0) { cur = cur + 1; };
+        };
+        d.nclasses = cur;
+        if (d.nclasses < 1) { d.nclasses = 1; };
+        for (i = 0; i < d.ndinst; i++)
+        {
+            if (d.dinst[i].op == DI_BYTE)
+            {
+                a = d.dinst[i].a;
+                e = d.dinst[i].b;
+                if (a < 0) { a = 0; };
+                if (a > 255) { a = 255; };
+                if (e < 0) { e = 0; };
+                if (e > 255) { e = 255; };
+                d.dinst[i].a = d.class_of[a];
+                d.dinst[i].b = d.class_of[e];
+            };
+        };
+        d.seen_cap = d.ndinst;
+        d.seen = (int*)malloc((size_t)((sizeof(int) / 8) * d.seen_cap));
+        d.htab = (int*)malloc((size_t)((sizeof(int) / 8) * DFA_HASH_SIZE));
+        if (d.seen == (int*)0 | d.htab == (int*)0)
+        {
+            dfa_free(d);
+            return;
+        };
+        for (i = 0; i < d.seen_cap; i++) { d.seen[i] = 0; };
+        for (i = 0; i < DFA_HASH_SIZE; i++) { d.htab[i] = -1; };
+        d.seen_gen = 1;
+        if (!dfa_ensure_tmp(d, d.ndinst + 1))
+        {
+            dfa_free(d);
+            return;
+        };
+        d.tmp_n = 0;
+        cur = 0;
+        idx = -1;
+        dfa_closure_rec(d, d.start_entry, -2, @cur, @idx);
+        if (d.failed)
+        {
+            dfa_free(d);
+            return;
+        };
+        if (!dfa_intern_state(d, d.tmp_n, cur, cur, @d.start_state))
+        {
+            dfa_free(d);
+            return;
+        };
+        p.dfa = d;
+    };
+
+    def svl_init(ReSpanList* t, int cap) -> bool
+    {
+        int i;
+        if (cap < 1) { cap = 1; };
+        t.pcs = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
+        t.starts = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
+        t.seen = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
+        t.n = 0;
+        t.cap = cap;
+        t.gen = 0;
+        if (t.pcs == (int*)0 | t.starts == (int*)0 | t.seen == (int*)0)
+        {
+            svl_free(t);
+            return false;
+        };
+        for (i = 0; i < cap; i++) { t.seen[i] = 0; };
+        return true;
+    };
+
+    def svl_free(ReSpanList* t) -> void
+    {
+        if (t.pcs !== (int*)0) { ffree((void*)t.pcs); };
+        if (t.starts !== (int*)0) { ffree((void*)t.starts); };
+        if (t.seen !== (int*)0) { ffree((void*)t.seen); };
+        t.pcs = (int*)0;
+        t.starts = (int*)0;
+        t.seen = (int*)0;
+        t.n = 0;
+        t.cap = 0;
+        t.gen = 0;
+    };
+
+    def svl_clear(ReSpanList* t) -> void
+    {
+        int i;
+        t.n = 0;
+        t.gen = t.gen + 1;
+        if (t.gen >= 2000000000)
+        {
+            for (i = 0; i < t.cap; i++) { t.seen[i] = 0; };
+            t.gen = 1;
+        };
+    };
+
+    def svl_add_rec(ReProgram* p, ReSpanList* list, int pc, int startpos,
+                    int sp, byte* hay, int len) -> void
+    {
+        int op;
+        if (pc < 0 | pc >= p.ninst) { return; };
+        if (list.seen[pc] == list.gen) { return; };
+        list.seen[pc] = list.gen;
+        op = p.inst[pc].op;
+        if (op == OP_JMP)
+        {
+            svl_add_rec(p, list, p.inst[pc].x, startpos, sp, hay, len);
+            return;
+        };
+        if (op == OP_SPLIT)
+        {
+            svl_add_rec(p, list, p.inst[pc].x, startpos, sp, hay, len);
+            svl_add_rec(p, list, p.inst[pc].y, startpos, sp, hay, len);
+            return;
+        };
+        if (op == OP_SAVE)
+        {
+            svl_add_rec(p, list, p.inst[pc].y, startpos, sp, hay, len);
+            return;
+        };
+        if (op == OP_ASSERT)
+        {
+            if (vm_assert_ok(p, p.inst[pc].x, sp, hay, len))
+            {
+                svl_add_rec(p, list, p.inst[pc].y, startpos, sp, hay, len);
+            };
+            return;
+        };
+        if (list.n < list.cap)
+        {
+            list.pcs[list.n] = pc;
+            list.starts[list.n] = startpos;
+            list.n = list.n + 1;
+        };
+    };
+
+    def re_find_span_vm(ReProgram* p, byte* hay, int len, int start, int* s, int* e) -> bool
+    {
+        int sp;
+        int idx;
+        int pc;
+        int clen;
+        int step;
+        int best_s;
+        int best_e;
+        bool matched;
+        ReSpanList* cl;
+        ReSpanList* nl;
+        ReSpanList* tmp;
+        if (!p.vm_ready) { return false; };
+        if (len < 0) { len = 0; };
+        if (start < 0) { start = 0; };
+        if (start > len) { return false; };
+        if (hay == (byte*)0 & len > 0) { return false; };
+        if (p.sl1.cap <= 0 | p.sl2.cap <= 0)
+        {
+            if (!svl_init(@p.sl1, p.ninst) | !svl_init(@p.sl2, p.ninst)) { return false; };
+        };
+        cl = @p.sl1;
+        nl = @p.sl2;
+        svl_clear(cl);
+        svl_clear(nl);
+        matched = false;
+        best_s = -1;
+        best_e = -1;
+        sp = start;
+        while (true)
+        {
+            svl_clear(nl);
+            if (!matched)
+            {
+                svl_add_rec(p, cl, p.start_pc, sp, sp, hay, len);
+            };
+            idx = 0;
+            step = 1;
+            while (idx < cl.n)
+            {
+                pc = cl.pcs[idx];
+                if (p.inst[pc].op == OP_MATCH)
+                {
+                    matched = true;
+                    best_s = cl.starts[idx];
+                    best_e = sp;
+                    break;
+                };
+                if (sp < len)
+                {
+                    clen = vm_char_match(p, pc, hay, len, sp);
+                    if (clen > 0)
+                    {
+                        step = clen;
+                        svl_add_rec(p, nl, p.inst[pc].y, cl.starts[idx],
+                                    sp + clen, hay, len);
+                    };
+                };
+                idx++;
+            };
+            if (sp == len) { break; };
+            if (matched & nl.n == 0) { break; };
+            tmp = cl;
+            cl = nl;
+            nl = tmp;
+            sp = sp + step;
+        };
+        if (!matched) { return false; };
+        if (best_s < start) { best_s = start; };
+        *s = best_s;
+        *e = best_e;
+        if (*e < *s) { *e = *s; };
+        return true;
+    };
+
+    def re_find_span(ReProgram* p, byte* hay, int len, int start, int* s, int* e) -> bool
+    {
+        int r;
+        if (p.dfa !== (DfaProg*)0 & !p.dfa.failed)
+        {
+            r = dfa_find_span(p.dfa, hay, len, start, s, e);
+            if (r == 1) { return true; };
+            if (r == 0) { return false; };
+        };
+        return re_find_span_vm(p, hay, len, start, s, e);
+    };
+
+    def re_iter_next_span(ReProgram* p, byte* hay, int len, ReIter* it, int* s, int* e) -> bool
+    {
+        int ms;
+        int me;
+        if (it.done) { return false; };
+        while (true)
+        {
+            if (it.pos > len)
+            {
+                it.done = true;
+                return false;
+            };
+            if (!re_find_span(p, hay, len, it.pos, @ms, @me))
+            {
+                it.done = true;
+                return false;
+            };
+            if (ms == me)
+            {
+                if (ms == it.last_end)
+                {
+                    if (me >= len)
+                    {
+                        it.done = true;
+                        return false;
+                    };
+                    it.pos = me + 1;
+                    continue;
+                };
+                if (ms >= len)
+                {
+                    it.done = true;
+                    return false;
+                };
+                it.last_end = me;
+                it.pos = me + 1;
+                *s = ms;
+                *e = me;
+                return true;
+            };
+            it.last_end = me;
+            it.pos = me;
+            *s = ms;
+            *e = me;
+            return true;
+        };
+        return false;
+    };
+
+    // ------------------------------------------------------------------
     // Public API
     // ------------------------------------------------------------------
 
@@ -2872,7 +4194,18 @@ namespace rgpat
             re_prog_free(p);
             return false;
         };
+        if (!svl_init(@p.sl1, p.ninst) | !svl_init(@p.sl2, p.ninst))
+        {
+            if (errcap > 0)
+            {
+                int n = 0;
+                err_append(err, errcap, @n, "regex: out of memory");
+            };
+            re_prog_free(p);
+            return false;
+        };
         p.vm_ready = true;
+        dfa_build(p);
         return true;
     };
 

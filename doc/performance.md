@@ -94,12 +94,60 @@ Timing breakdown and code inspection on the pre-step-14 binary identified:
 `--reps 1`; after numbers use `--reps 3`. Compressed runs single-threaded
 because `-z`/`--pre` fork children; tree ratios benefit from the worker pool.)
 
+## Phase 2 follow-up (doc/17) — regex byte DFA and slot-less span path
+
+Implemented the Phase 2 regular-expression fast path:
+
+- A lazy byte-level ordered-set DFA is built per compiled `ReProgram` from the
+  Pike VM bytecode (new `DInst` BYTE/SPLIT/MATCH program). Unicode literals,
+  classes and `.` are decomposed into UTF-8 byte-range transitions and byte
+  equivalence classes; surrogate and invalid-UTF-8 bytes are rejected exactly
+  like the VM. States/transitions are cached lazily with bounded tables
+  (1024 states, 65,536 transitions, 500k parent cells, 2048 DInst cap) and
+  fall back to the VM on overflow or unsupported constructs (assertions,
+  Unicode case-folded `OP_CHAR`; broad classes such as `\w` exceed the cap).
+- A slot-less Pike VM (`ReSpanList`, no capture-slot copies) backs the same
+  span API, and `search.idk` uses `re_find_span` for `mat_find_at`. When the
+  required literal is proven to be a pattern prefix, `sparse_collect_req`
+  starts scanning the candidate line at that literal occurrence.
+- Capture extraction (`-r`/`--json`/color spans) still uses the existing
+  `re_find_at` capture VM.
+
+Results (`bash scripts/bench.sh --reps 5 --gate`, Linux x86-64, 4 CPUs):
+
+| Workload | rg ms | Phase 1 ms | after ms | after ratio |
+|---|---:|---:|---:|---:|
+| literal_big | 16 | 15 | 15 | 0.93x |
+| fixed_big | 10 | 22 | 16 | 1.66x |
+| regex_big | 11 | 74 | 25 | 2.20x |
+| binary_big | 12 | 10 | 9 | 0.74x |
+| regex_tree | 10 | 18 | 9 | 0.90x |
+| compressed_tree | 22 | 73 | 61 | 2.76x |
+
+`regex_big` observed ratio ranged 2.2-3.4x across repeated runs; all gates
+pass. `/usr/bin/time -v` on `needle_[a-z]+[0-9]+ bigfile.txt` shows User
+0.02 s / System 0.00 s / 1,219 minor faults (previous user ~0.06 s).
+
+## Regex regression micro-benchmark
+
+`bash scripts/regex_microbench.sh --reps 3` generates a deterministic ~3.2 MiB
+UTF-8 fixture under `build/bench/micro/unicode.txt` and compares:
+
+| Workload | rg ms | ours ms | Notes |
+|---|---:|---:|---|
+| regex_candidates (`needle_[a-z]+[0-9]{99}` on `bigfile.txt`) | 14 | 22 | 7,547 required-literal candidate lines, zero matches |
+| unicode_class (`needle_[α-ω]+[0-9]+` on `unicode.txt`) | 10 | 59 | UTF-8 byte-class DFA; narrow Greek class |
+
 ## Remaining performance gaps
 
-- `regex_big` is ~5.8x rg (gate 8x) after Phase 1 mmap input; the remaining
-  ~60 ms user time is the Pike VM verifying each matched candidate line
-  (~7k lines); no DFA or byte-class SIMD prefilter inside the VM yet
-  (Phase 2 of `doc/17-performance-improvements.md`).
+- `regex_big` is ~2.2-3.4x rg (gate 8x) after the Phase 2 byte DFA; the
+  remaining cost is per-line candidate scanning and output formatting.
+  Broad Unicode classes exceed the DFA size cap and fall back to the slot-less
+  Pike VM (`needle_[α-ω]+[0-9]+` still ~6x rg).
+- The DFA falls back to the slot-less VM for assertions (`^`/`$`/`\b`) and
+  Unicode case-folded literals; capture extraction still uses the Pike VM.
+- Required-literal extraction/multi-literal prefilters (Phase 3) and invert /
+  context / no-match streaming (Phase 4) remain pending.
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.

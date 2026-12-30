@@ -281,6 +281,73 @@ Acceptance:
 - Add a regression micro-benchmark for candidate-heavy regexes and Unicode
   classes in `doc/performance.md`.
 
+#### Phase 2 completion record (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/pattern/regex.idk`: added a byte-level lazy DFA (`DInst` BYTE/SPLIT/MATCH
+  bytecode) built from the compiled NFA. Unicode `OP_CHAR`/`OP_CLASS`/`OP_ANY`
+  are decomposed into UTF-8 byte-range transitions (surrogate and invalid-UTF-8
+  bytes rejected exactly like the VM); byte equivalence classes collapse the
+  alphabet; ordered-subset states and transitions are built lazily per
+  `ReProgram` with bounded caches (1024 states, 65,536 transitions, 500,000
+  parent cells, 2048 DInst instructions, then fallback). Leftmost-first
+  semantics are preserved by ordered closure/truncation at the first match and
+  per-transition parent maps that track the start offsets of active threads.
+  Added `re_find_span` / `re_iter_next_span` public APIs and a slot-less Pike
+  VM (`ReSpanList`, no capture-slot copying) as the fallback path.
+- `src/pattern/regex.idk`: DFA is freed with the program (`re_prog_free`,
+  `prog_clear_pattern`), compiled per worker/matcher and never shared across
+  threads; `re_find_at` with capture slots remains unchanged for replacements,
+  JSON and colored spans.
+- `src/search/search.idk`: `mat_find_at` now uses `re_find_span`; added
+  `Matcher.req_lit_prefix` and `scan_line_from` so required-prefix literal
+  searches start the line scan at the first required-literal occurrence
+  (`sparse_collect_req`) instead of offset 0.
+- `tests/unit/regex_driver.idk`: `--spans` now exercises the span/DFA API so
+  `regex_diff.py` covers both DFA and VM fallback paths.
+- `tests/unit/regex_test.idk`: added unit coverage for DFA-built patterns,
+  anchored VM fallback presence, Unicode classes/literals/dot, empty matches,
+  byte-mode case folding, and span iteration.
+- `scripts/regex_microbench.sh`: candidate-heavy and Unicode-class regression
+  micro-benchmark; results recorded in `doc/performance.md`.
+
+Measured results (`bash scripts/bench.sh --reps 5 --gate`):
+
+| Workload | rg ms | Phase 1 ms | after ms | after ratio |
+|---|---:|---:|---:|---:|
+| literal_big | 16 | 15 | 15 | 0.93x |
+| fixed_big | 10 | 22 | 16 | 1.66x |
+| regex_big | 11 | 74 | 25 | 2.20x |
+| binary_big | 12 | 10 | 9 | 0.74x |
+| compressed_tree | 22 | 73 | 61 | 2.76x |
+| regex_tree | 10 | 18 | 9 | 0.90x |
+
+`regex_big` ratio is 2.2x in this run (observed 2.2-3.4x across runs on the
+shared host, all under the 8x gate). `/usr/bin/time -v` on
+`needle_[a-z]+[0-9]+ bigfile.txt`: User 0.02 s (was 0.06 s), System 0.00 s,
+1,219 minor faults. Micro-benchmark (`scripts/regex_microbench.sh --reps 3`):
+candidate-heavy `needle_[a-z]+[0-9]{99}` 14 ms rg / 22 ms ours; Unicode class
+`needle_[α-ω]+[0-9]+` 10 ms rg / 59 ms ours.
+
+Verification run:
+- `bash scripts/test.sh`: all unit/integration suites, release test, parallel
+  differential, manifest core 885/885 and compressed 40/40 passed;
+  `regex_diff.py` 3039/3039 now through the span API.
+- `bash scripts/bench.sh --gate`: all workloads pass.
+
+Deferred/fallback decisions from this phase (explicit):
+- The DFA falls back to the slot-less Pike VM for patterns with assertions
+  (`^`/`$`/`\b`/`\A`/`\z`), Unicode case-folded `OP_CHAR` literals, and byte
+  programs exceeding the 2048-instruction/DFA cache limits (for example broad
+  Unicode classes such as `\w` or `[[:alpha:]]`, which would otherwise create
+  tens of thousands of byte instructions). Byte-mode case-folded ASCII chars
+  are handled directly by the DFA.
+- Capture extraction (`re_find_at`, `mat_next_caps`, replacements/JSON/color
+  spans) still uses the original Pike VM; Phase 3 literal extraction and
+  multi-literal prefilters are still pending.
+
 ## Phase 3 — Literal extraction, multi-literal engine, non-matching-byte analysis
 
 Reference in ripgrep:
@@ -511,7 +578,7 @@ Acceptance for Phase 6:
 | Phase | Status | Main change | Expected benchmark impact |
 |---|---|---|---|
 | 1 | done | mmap/input view + encoding offsets + exact reserve + quiet lazy scan (non-mmap streaming remainder deferred) | literal/fixed/binary_big near 1-1.5x; regex_big passes gate at 5.77x |
-| 2 | planned | slot-less regex fast path + lazy DFA + UTF-8 byte classes | regex_big user time ~60 ms -> few ms |
+| 2 | done | slot-less regex span path + lazy byte DFA with UTF-8 byte classes, prefix-literal scan start; VM fallback for assertions/folded chars/wide classes | regex_big user time 0.06 s -> 0.02 s, ratio 74 ms -> 25 ms (2.2x; observed 2.2-3.4x) |
 | 3 | planned | richer literal extraction + AC/Teddy multi-literal + non-matching bytes | multi-pattern and complex regex prefilters |
 | 4 | planned | fast-line/invert/context streaming | invert/context/no-match large files |
 | 5 | planned | parallel -z/--pre/json/stats/quiet/sort, posix_spawn | compressed_tree and tree workloads |
