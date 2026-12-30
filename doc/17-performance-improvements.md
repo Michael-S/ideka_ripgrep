@@ -802,6 +802,70 @@ Acceptance for Phase 6:
 - Existing unit/differential suites and `scripts/bench.sh --gate` continue to
   pass; record any measurable gains in `doc/performance.md`.
 
+#### Phase 6 completion record (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/output/output.idk`: `w_byte` now appends directly into the writer buffer
+  (reserving once) instead of routing through a one-byte stack temp and
+  `w_bytes`; `w_int` formats the integer into a stack buffer and writes the
+  sign and digits in a single reserve/append pass instead of one `w_byte` call
+  per digit. Counting (`count_bytes`) semantics are unchanged.
+- `src/pattern/regex.idk`: `vm_add_thread` no longer copies the full capture
+  slot array into a `RE_MAX_SLOTS` stack temp per call; `vm_add_thread_rec`
+  already restores transient `OP_SAVE` mutations on unwind and writes new
+  thread rows separately, so caller slot arrays are passed directly.
+- `src/pattern/regex.idk`: clamped DFA growth helpers to their documented
+  bounds (`DFA_MAX_STATES`, `DFA_MAX_TRANS`, `DFA_MAX_DINST + 1` for tmp and
+  scratch arrays), rejecting oversized requests without over-allocating or
+  looping; added an exact-cap check before growth.
+- `src/search/search.idk`: `sparse_collect_lit` caches the current record's
+  start/end while consecutive literal matches stay on the same line, avoiding
+  a `memrchr` line-start lookup per match.
+- Verified already-satisfied items: binary detection uses a single `memchr`
+  scan that stops at the first NUL and reports its exact offset (unchanged
+  behavior for `--text`/`--null-data`/`-a`/JSON); non-mmap reads are pre-sized
+  exactly and early-return paths already release their `ByteBuf`; sparse
+  line-number counting already advances monotonically with one `memchr` pass
+  per delimiter range; thread lists are already allocated per program to
+  `ninst` and reused across lines/matches.
+
+Measured results (`bash scripts/bench.sh --reps 3 --gate`):
+
+| Workload | rg ms | after ms | after ratio |
+|---|---:|---:|---:|
+| literal_big | 17 | 21 | 1.22x |
+| fixed_big | 12 | 17 | 1.49x |
+| regex_big | 19 | 28 | 1.45x |
+| binary_big | 8 | 14 | 1.65x |
+| compressed_tree | 24 | 19 | 0.79x |
+| invert_big | 52 | 207 | 3.93x |
+| context_big | 17 | 42 | 2.44x |
+
+All 16 benchmark gates pass. Micro-benchmark
+(`scripts/regex_microbench.sh --reps 3`): candidate-heavy 14 rg / 21 ours,
+Unicode class 7 rg / 6 ours. As expected for small hot-path cleanups, the
+large-file numbers remain within shared-host run-to-run noise; the gains are
+in per-byte/per-digit writer overhead and per-thread VM slot copying.
+
+Verification run:
+- `bash scripts/test.sh`: all unit/integration suites passed, including
+  `output_test`, `regex_diff.py` 3039/3039, `pcre_diff.py` 4398/4398,
+  `search_diff.py` 367/367, `output_diff.py` 232/232, `encoding_diff.py`
+  501/501, `compress_diff.py` 580/580, `replace_diff.py` 66/66,
+  `json_diff.py` 104/104, `parallel_diff.py` 236/236, `test_release.py`,
+  manifest core 954/954 and compressed 40/40.
+- `bash scripts/bench.sh --reps 3 --gate`: all workloads pass.
+
+Deferred/fallback decisions from this phase (explicit):
+- Binary detection still scans the whole file when no NUL is present (needed
+  for exact binary status/offset and `--stats` byte counts); a NUL ends the
+  scan immediately. Integrating binary detection into the lazy search loop is
+  left as a possible future change.
+- Full-streaming 64 KiB line buffering for non-mmap early-exit inputs remains
+  deferred as recorded in Phases 1/4/5; regular files continue to use mmap.
+
 ## Tracking
 
 | Phase | Status | Main change | Expected benchmark impact |
@@ -811,7 +875,7 @@ Acceptance for Phase 6:
 | 3 | done | AST literal extraction (prefix/middle/alternation/small classes), AC >=16 literals + memmem cursor, non-matching-byte whole-buffer sparse path, one-pass prefilters | fixed_sel_big 100->62 ms, regex_alt_big 480->58 ms (RSS 65->40 MiB), regex_mid_big 27->29 ms |
 | 4 | done | sparse invert + sparse context (line-number grouping) + lazy line-record loop for -m/-q/--stop-on-nonmatch; invert stats matches fixed | invert_count_big 108->23 ms (RSS 71->37 MiB), context_big 106->48 ms (RSS 65->42 MiB) |
 | 5 | done | parallel `-z`/`--pre` via `posix_spawnp`, ordered stderr capture, parallel `--stats`/`--json`/`-q`/`--sort` with existing ordered flush and quiet early-stop | compressed_tree 67->19 ms (0.86x rg); other workloads within noise |
-| 6 | planned | binary early exit, allocation, writer, VM cleanup | incremental |
+| 6 | done | writer direct byte/int appends, slot-copy-free VM thread add, sparse line-start cache, DFA cache bound clamps; binary/allocation/line-number/thread-list items verified already satisfied | incremental; all 16 bench gates pass |
 
 Use this table and the completion records at the end of each phase to track
 progress; update `doc/00-index.md` progress notes when phases land.

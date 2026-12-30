@@ -239,6 +239,22 @@ UTF-8 fixture under `build/bench/micro/unicode.txt` and compares:
 | regex_candidates (`needle_[a-z]+[0-9]{99}` on `bigfile.txt`) | 14 | 22 | 7,547 required-literal candidate lines, zero matches |
 | unicode_class (`needle_[α-ω]+[0-9]+` on `unicode.txt`) | 10 | 59 | UTF-8 byte-class DFA; narrow Greek class |
 
+## Phase 6 follow-up (doc/17) — small hot-path cleanups
+
+- `src/output/output.idk`: direct buffer appends in `w_byte` and a single
+  reserve/digit pass in `w_int`.
+- `src/pattern/regex.idk`: removed the per-`vm_add_thread` full-slot stack
+  copy; DFA growth tables are clamped to their documented caps.
+- `src/search/search.idk`: sparse literal scanning reuses the current line
+  bounds while matches stay on the same line.
+
+Results (`bash scripts/bench.sh --reps 3 --gate`): all 16 workloads pass
+(`literal_big` 1.22x, `fixed_big` 1.49x, `regex_big` 1.45x, `binary_big`
+1.65x, `compressed_tree` 0.79x). Micro-benchmark
+(`scripts/regex_microbench.sh --reps 3`): `regex_candidates` 14 rg / 21 ours,
+`unicode_class` 7 rg / 6 ours. Large-file changes remain within shared-host
+noise, as expected for these incremental cleanups.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3

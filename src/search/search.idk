@@ -4453,17 +4453,26 @@ namespace rgsearch
         int e0;
         int clen;
         bool need_ln;
+        int cur_lend = -1;
         need_ln = st.line_number | st.vimgrep | st.column_on | force_lineno;
         if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
         while (mat_next(@st.m, src, len, @pos, @last_end, @done, @sp))
         {
-            r = rgbuf::mem_rfind_byte(src, sp.start, delim);
-            if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+            if (cur_lstart >= 0 & sp.start >= cur_lstart & sp.start < cur_lend)
+            {
+                lstart = cur_lstart;
+            }
+            else
+            {
+                r = rgbuf::mem_rfind_byte(src, sp.start, delim);
+                if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+            };
             if (lstart !== cur_lstart)
             {
                 if (max_lines >= 0 & matched_lines >= max_lines) { break; };
                 d = rgbuf::mem_find_byte(src + sp.start, len - sp.start, delim);
                 if (d >= 0) { delim_idx = sp.start + d; } else { delim_idx = len; };
+                cur_lend = delim_idx;
                 raw_len = delim_idx - lstart;
                 if (delim_idx < len) { raw_len++; };
                 content_len = delim_idx - lstart;

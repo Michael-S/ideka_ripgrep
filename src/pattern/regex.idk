@@ -3660,10 +3660,10 @@ namespace rgpat
 
     def vm_add_thread(ReProgram* p, ReThreadList* list, int pc, int* slots, int sp, byte* hay, int len) -> void
     {
-        int[RE_MAX_SLOTS] work;
-        int i;
-        for (i = 0; i < p.nslots; i++) { work[i] = slots[i]; };
-        vm_add_thread_rec(p, list, pc, @work[0], sp, hay, len);
+        // vm_add_thread_rec only mutates slots transiently (SAVE restores the
+        // old value on unwind) and appends captures into fresh list rows, so
+        // callers' slot arrays can be passed directly without a copy.
+        vm_add_thread_rec(p, list, pc, slots, sp, hay, len);
     };
 
     def tl_init(ReThreadList* t, int cap, int nslots) -> bool
@@ -4094,9 +4094,11 @@ namespace rgpat
         int* np;
         int* nq;
         if (need <= d.tmp_cap) { return true; };
+        if (need > DFA_MAX_DINST + 1) { d.failed = true; return false; };
         cap = d.tmp_cap;
         if (cap < 64) { cap = 64; };
         while (cap < need) { cap = cap * 2; };
+        if (cap > DFA_MAX_DINST + 1) { cap = DFA_MAX_DINST + 1; };
         np = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
         nq = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
         if (np == (int*)0 | nq == (int*)0)
@@ -4122,9 +4124,11 @@ namespace rgpat
         int* na;
         int* nb;
         if (need <= d.st_cap) { return true; };
+        if (need > DFA_MAX_DINST + 1) { d.failed = true; return false; };
         cap = d.st_cap;
         if (cap < 16) { cap = 16; };
         while (cap < need) { cap = cap * 2; };
+        if (cap > DFA_MAX_DINST + 1) { cap = DFA_MAX_DINST + 1; };
         na = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
         nb = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
         if (na == (int*)0 | nb == (int*)0)
@@ -4182,6 +4186,8 @@ namespace rgpat
         {
             cap = d.states_cap;
             if (cap < 16) { cap = 16; } else { cap = cap * 2; };
+            if (cap > DFA_MAX_STATES) { cap = DFA_MAX_STATES; };
+            if (cap <= d.nstates) { d.failed = true; return false; };
             ns = (DfaState*)malloc((size_t)((sizeof(DfaState) / 8) * cap));
             if (ns == (DfaState*)0) { d.failed = true; return false; };
             for (i = 0; i < d.nstates; i++) { ns[i] = d.states[i]; };
@@ -4264,6 +4270,8 @@ namespace rgpat
         {
             cap = d.trans_cap;
             if (cap < 16) { cap = 16; } else { cap = cap * 2; };
+            if (cap > DFA_MAX_TRANS) { cap = DFA_MAX_TRANS; };
+            if (cap <= d.ntrans) { d.failed = true; return false; };
             nt = (DfaTrans*)malloc((size_t)((sizeof(DfaTrans) / 8) * cap));
             if (nt == (DfaTrans*)0) { d.failed = true; return false; };
             for (j = 0; j < d.ntrans; j++) { nt[j] = d.trans[j]; };

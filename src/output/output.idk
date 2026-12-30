@@ -86,9 +86,14 @@ namespace rgout
 
     def w_byte(Writer* w, byte b) -> void
     {
-        byte[1] one;
-        one[0] = b;
-        w_bytes(w, @one[0], 1);
+        if (w.failed) { return; };
+        if (w.len + 1 > w.cap)
+        {
+            if (!w_reserve(w, 1)) { return; };
+        };
+        w.buf[w.len] = b;
+        w.len = w.len + 1;
+        if (w.count_bytes) { w.counted = w.counted + (i64)1; };
     };
 
     def w_slen(byte* s) -> int
@@ -108,20 +113,39 @@ namespace rgout
         byte[32] tmp;
         int n = 0;
         int i;
+        int total;
+        bool neg = false;
         i64 x = v;
-        if (x < (i64)0) { w_byte(w, (byte)'-'); x = -x; };
+        if (x < (i64)0) { neg = true; x = -x; };
         if (x == (i64)0)
         {
-            w_byte(w, (byte)'0');
-            return;
-        };
-        while (x > (i64)0 & n < 31)
+            tmp[0] = (byte)'0';
+            n = 1;
+        }
+        else
         {
-            tmp[n] = (byte)((int)(x % (i64)10) + 48);
-            x = x / (i64)10;
-            n++;
+            while (x > (i64)0 & n < 31)
+            {
+                tmp[n] = (byte)((int)(x % (i64)10) + 48);
+                x = x / (i64)10;
+                n++;
+            };
         };
-        for (i = n - 1; i >= 0; i--) { w_byte(w, tmp[i]); };
+        total = n;
+        if (neg) { total = total + 1; };
+        if (w.failed) { return; };
+        if (!w_reserve(w, total)) { return; };
+        if (neg)
+        {
+            w.buf[w.len] = (byte)'-';
+            w.len = w.len + 1;
+        };
+        for (i = n - 1; i >= 0; i--)
+        {
+            w.buf[w.len] = tmp[i];
+            w.len = w.len + 1;
+        };
+        if (w.count_bytes) { w.counted = w.counted + (i64)total; };
     };
 
     def w_flush_fd(Writer* w, int fd) -> void

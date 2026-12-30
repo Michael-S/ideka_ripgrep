@@ -91,7 +91,8 @@ phases 1 (mmap/input view), 2 (slot-less regex span path + lazy byte DFA),
 4 (sparse invert/context line stores, lazy line-record loop for early
 exit) and 5 (parallel `-z`/`--pre` via `posix_spawnp`, ordered stderr capture,
 parallel `--stats`/`--json`/`-q`/`--sort` with quiet early-stop; compressed_tree
-67->19 ms) are implemented; phase 6 remains planned.
+67->19 ms) and 6 (writer/VM/sparse hot-path cleanups and DFA cache bound
+clamps) are implemented.
 
 ## Global definition of done
 
