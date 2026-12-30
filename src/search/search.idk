@@ -5012,18 +5012,21 @@ namespace rgsearch
         *fm = out_count > 0;
     };
 
-    // Phase 4: sparse context store. Only matched lines and their -A/-B/-C
-    // context lines are materialized (records carry absolute line numbers and
-    // emit_store_output groups them by line number).
+    // Phase A (doc/20): sparse context store. Only matched lines and their
+    // -A/-B/-C context lines are materialized. Windows are expanded from the
+    // matched records with memrchr/memchr stepping around each group instead
+    // of walking every line of the file; records carry absolute line numbers
+    // and emit_store_output groups/emits them by line number.
     def sparse_context_collect(SearchState* st, LineStore* tmp, LineStore* ls, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
     {
         GroupList rgl;
         int i;
+        int g;
         int gs;
         int ge;
-        int cur_off = 0;
-        int lineno = 1;
-        int ri = 0;
+        int cur_off;
+        int cur_lineno;
+        int ri;
         int mi = 0;
         int raw_len;
         int content_len;
@@ -5035,6 +5038,8 @@ namespace rgsearch
         int lc = 0;
         int mc = 0;
         bool is_matched;
+        byte delim;
+        if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
         ls.sparse_ctx = true;
         if (tmp.n == 0)
         {
@@ -5051,14 +5056,27 @@ namespace rgsearch
             ge = tmp.lines[i].lineno + st.after;
             gl_add(@rgl, gs, ge);
         };
-        while (cur_off < len & ri < rgl.n)
+        for (g = 0; g < rgl.n; g++)
         {
-            line_bounds(src, len, cur_off, o, @raw_len, @content_len, @had_cr);
-            while (ri < rgl.n & lineno > rgl.items[ri].end) { ri++; };
-            if (ri >= rgl.n) { break; };
-            if (lineno >= rgl.items[ri].start)
+            gs = rgl.items[g].start;
+            ge = rgl.items[g].end;
+            while (mi < tmp.n & tmp.lines[mi].lineno < gs) { mi++; };
+            if (mi >= tmp.n) { break; };
+            // Walk backward from the group's first matched line to the
+            // group start line.
+            cur_off = (int)tmp.lines[mi].file_offset;
+            k = tmp.lines[mi].lineno - gs;
+            while (k > 0 & cur_off > 0)
             {
-                idx = ls_add_line(ls, src + cur_off, content_len, lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
+                ri = rgbuf::mem_rfind_byte(src, cur_off - 1, delim);
+                if (ri >= 0) { cur_off = ri + 1; } else { cur_off = 0; };
+                k--;
+            };
+            cur_lineno = gs;
+            while (cur_lineno <= ge & cur_off < len)
+            {
+                line_bounds(src, len, cur_off, o, @raw_len, @content_len, @had_cr);
+                idx = ls_add_line(ls, src + cur_off, content_len, cur_lineno, (i64)cur_off, raw_len, (i64)cur_off, had_cr);
                 is_matched = false;
                 if (mi < tmp.n & (int)tmp.lines[mi].file_offset == cur_off)
                 {
@@ -5082,9 +5100,9 @@ namespace rgsearch
                     mi++;
                 };
                 if (ls.lines[idx].matched) { lc++; mc = mc + ls.lines[idx].raw_matches; };
+                cur_off = cur_off + raw_len;
+                cur_lineno++;
             };
-            cur_off = cur_off + raw_len;
-            lineno++;
         };
         gl_free(@rgl);
         *cl = lc;

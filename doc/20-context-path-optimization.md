@@ -233,7 +233,57 @@ Only pursue after Phases A-C and re-measuring with `scripts/bench.sh`.
 
 | Phase | Status | Main change | Expected benchmark impact |
 |---|---|---|---|
-| A | todo | Single-pass sparse context construction via neighbor expansion | removes second full-file pass; context_big ~40 ms -> ~21-25 ms |
+| A | done | Single-pass sparse context construction via neighbor expansion | removes second full-file pass; context_big 42-48 ms -> 26 ms, ratio 1.30x (was 2.4-2.8x) |
 | B | todo | Emit context windows directly without regrouping | removes second record scan / GroupList rebuild |
 | C | todo | Plain context fast renderer (single reserve + memcpy per line) | context_big target ~15 ms, ratio < 1.0 vs rg |
 | D | todo | Micro cleanups: single line-number pass, optional NUL scan revisit | incremental; keep all gates passing |
+
+## Completion records
+
+### Phase A — single-pass sparse context construction (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/search/search.idk`: rewrote `sparse_context_collect` to build the
+  context `LineStore` by stepping only inside merged context groups instead of
+  walking every line of the file. It still builds the merged `GroupList` of
+  `[lineno-before, lineno+after]` windows from `tmp`, then for each group walks
+  backward from the group's first matched line to the group start with
+  `memrchr` and forward through `ge` lines with `line_bounds`, adding
+  matched/context records and copying matched spans exactly as before. Context
+  line numbers are carried by the group cursor, and the matched-line cursor is
+  matched by byte offset within the group so adjacent/overlapping windows
+  classify matched lines correctly.
+- `tests/differential/manifest.jsonl`: added 5 `phaseA_*` core cases covering
+  adjacent/overlapping `-C1` windows, `-A2 -B2` overlap, context clipped at
+  file start, no-trailing-newline context, and regex sparse context.
+
+Measured results (`bash scripts/bench.sh --reps 5 --gate`, current tree):
+
+| Workload | rg ms | ours ms | ratio | rg RSS KiB | our RSS KiB |
+|---|---:|---:|---:|---:|---:|
+| context_big (`-C1 -n`) | 20 | 26 | 1.30 | 40400 | 38608 |
+
+Before Phase A, `context_big` was 42-48 ms / 2.4-2.8x rg in
+`doc/performance.md`; the second full-file line walk (~400k `line_bounds`
+calls) is gone. `/usr/bin/time -v -C1 -n`: wall 0.03 s, user 0.02 s, sys 0.00 s,
+peak RSS 38,608 KiB, 1,263 minor faults. All other workloads stayed within
+shared-host noise and the gate passes.
+
+Verification run:
+- `bash scripts/build.sh` succeeded.
+- `bash scripts/test.sh`: all unit/integration suites passed, including
+  `search_diff.py` 367/367, `output_diff.py` 232/232, `parallel_diff.py`
+  306/306, `test_release.py`, manifest core 1006/1006 and compressed 40/40
+  (the 5 new phaseA cases included).
+- `python3 scripts/differential.py --suite all`: 1061/1061 passed
+  (core 1006, compressed 40, slow 8, perf 7); same after
+  `bash scripts/release.sh` with `--binary "$PWD/dist/rg"` 1061/1061.
+- `bash scripts/bench.sh --reps 5 --gate`: all 16 workloads pass.
+
+Deferred/fallback decisions:
+- `emit_store_output` still rebuilds a `GroupList` for the sparse context
+  record list (Phase B).
+- Plain context output still goes through the generic `emit_record` path
+  (Phase C). Phases B-D remain open.

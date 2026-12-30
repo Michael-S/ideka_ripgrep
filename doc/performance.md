@@ -619,6 +619,17 @@ warm cache):
   6,210-6,211 faults; `-r FOO` 0.06-0.07 s / 58,320 KiB / 6,192-6,194
   faults; `-C1 -n` 0.04 s / 38,352 KiB / 1,260 faults.
 
+## doc/20 Phase A — single-pass sparse context
+
+- `context_big` (`-C1 -n`, 34 MiB fixture): rg 20 ms vs ours 26 ms (ratio
+  1.30x, rg RSS 40,400 vs ours 38,608 KiB); previously 42-48 ms / 2.4-2.8x.
+  `/usr/bin/time -v`: wall 0.03 s, user 0.02 s, sys 0.00 s, 1,263 minor
+  faults.
+- `sparse_context_collect` now expands `-A/-B/-C` windows from the matched
+  records with `memrchr`/`line_bounds` stepping instead of walking every line
+  in the file; adds 5 `phaseA_*` differential cases. Full suite:
+  `scripts/differential.py --suite all` 1061/1061, bench gate passes.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2
@@ -640,7 +651,9 @@ warm cache):
   grow via `realloc` without a second-generation copy (doc/19 Phase 4); JSON
   and replacement paths still build whole-file line stores. Invert output now
   derives complement ranges directly from the matched-line records and skips
-  matched lines instead of walking every line (doc/19 Phase 5).
+  matched lines instead of walking every line (doc/19 Phase 5), and sparse
+  context windows are now expanded only around matched groups rather than by
+  walking the whole file (doc/20 Phase A).
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.
