@@ -119,6 +119,12 @@ Phase B (one-pass Aho-Corasick for small literal sets with root-byte skipping
 and density-based AC/memmem engine selection) and Phase C (plain match-line
 emitter and direct literal line/count emission) implemented.
 
+A further follow-up plan, `doc/22-candidate-regex-path-optimization.md`,
+targets the candidate-regex line-verification gap (`regex_mid_big`,
+`regex_big`). Status: planned (Phases A-D pending): direct candidate-regex
+line/count/files emission, half-match DFA verifier, and ripgrep-style lazy
+binary detection.
+
 ## Global definition of done
 
 A step is complete only when:
