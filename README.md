@@ -115,7 +115,7 @@ install -Dm644 dist/completions/rg.bash /usr/share/bash-completion/completions/r
 - `doc/21-multi-literal-scan-optimization.md` — multi-literal fixed-pattern
   scan optimization (phases A–C implemented)
 - `doc/22-candidate-regex-path-optimization.md` — candidate-regex line
-  verification optimization (planned)
+  verification optimization (phases A–C implemented)
 
 ## Repository layout
 

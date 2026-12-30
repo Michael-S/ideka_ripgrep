@@ -774,17 +774,70 @@ warm cache):
   color/CRLF fallbacks, files-with); full differential 1089/1089 and
   `scripts/test.sh` pass.
 
+## doc/22 Phase A — direct candidate-regex line/count/files paths
+
+- `sparse_emit_plain_req`, `sparse_count_plain_req` and `sparse_early_req`
+  (`src/search/search.idk`) iterate the required-literal candidate lines via
+  `mat_cand_find` and verify each line once; they skip LineStore records,
+  spans and the second emission loop for plain output, `-c`/`--count-matches`
+  and quiet/files-with/files-without. `scan_line_from` gained a
+  `cand_verified` flag so `sparse_collect_req` does not repeat the line
+  prefilter. `-l`/`-q` now stop at the first matching line. Verified
+  byte-identical to rg on `bigfile.txt` for plain/`-n`/`-c`/`--count-matches`/
+  `-l`/`-L`/`-q`/`-o`. Targeted medians: `-c` 21.8 -> 16.6 ms, `-l` 21.4 ->
+  7.3 ms before Phase B/C.
+
+## doc/22 Phase B — half-match DFA verifier
+
+- `dfa_half_match`/`dfa_half_ensure` (`src/pattern/regex.idk`) traverse the
+  existing lazy DFA state graph without start-tag/parent/msrc bookkeeping,
+  return on the first match state, and cache transitions in a flat
+  `(next_state << 2 | is_match << 1 | dead)` libc-malloc'd table (freed in
+  `dfa_free`). `re_has_match` falls back to the slot-less VM for assertions,
+  unsupported constructs or DFA failure; `mat_has_match` dispatches
+  literal/PCRE2/regex. New unit checks in `tests/unit/regex_test.idk` compare
+  `re_has_match` with `re_find_span` for every start offset across
+  DFA and VM-fallback patterns. `-c` 16.6 -> 13.0 ms, full 16.7 -> 13.7 ms.
+
+## doc/22 Phase C — lazy mmap binary detection
+
+- For mapped sparse-normal searches `process_file` checks only the first
+  `min(len, 65536)` bytes for NUL up front (rg's `SliceByLine` capacity) and
+  `st_line_has_nul` checks each matched line while scanning, recording the
+  first NUL offset and stopping after that line. Non-mmap/invert/context/
+  JSON/multiline paths keep the full-buffer check. On an 83,927-byte file
+  with a late non-matching NUL, output now matches rg (prints the matched
+  line) instead of reporting the binary message; late NUL on a matched line
+  prints prior lines then the binary message. This removes the 2.3 ms
+  whole-file NUL pass and makes `-q`/`-l` early exit real.
+- Targeted 25-run medians (`bigfile.txt`): `-c` 10.2 vs rg 11.4 ms (0.90x),
+  full 9.0 vs 10.5 ms (0.86x), `-n` 13.6 vs 14.2 ms (0.96x), `-l` 2.0 vs
+  4.9 ms (0.41x), `-q` 2.2 vs 5.2 ms (0.42x), `-c -F _` 9.1 vs 11.1 ms
+  (0.82x). Interleaved 12-run medians over all 16 bench workloads against
+  the `1d74e58` baseline put `regex_mid_big` at 0.81x rg / 0.42x baseline
+  (21.6 -> 9.1 ms vs rg 11.3), `regex_alt_big` 0.67x / 0.51x, `regex_big`
+  1.10x / 0.56x, `regex_tree` 1.12x / 0.93x; other workloads stayed within
+  noise of baseline and under all gates. `--count-matches` remains ~1.34x
+  (16.9 vs 12.6 ms) because it still enumerates every match in a line.
+- Added 34 `doc22_*` differential cases (regex modes plus 8 lazy-binary
+  late-NUL >64 KiB cases); `bash scripts/test.sh`, full differential
+  1123/1123 (core 1068, compressed 40, slow 8, perf 7), `release.sh` +
+  dist differential 1123/1123, and `bench.sh --reps 5 --gate` (all 16 gates,
+  `regex_mid_big` 21 vs 13 ms, 0.63x) all pass.
+
 ## Remaining performance gaps
 
-- `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2
-  byte DFA and Phase 3 literal extraction; the remaining cost is per-line
-  candidate scanning and output formatting. `fixed_sel_big` improved from
-  ~2.2-2.6x to ~0.9-1.4x with doc/21 Phases A-B (gate 5x); sparse/disjoint
-  multi-literal sets now use the one-pass AC (six non-matching literals 9 ms),
-  while dense-root small sets stay on the SIMD memmem scan set. `regex_mid_big`
-  is ~2.0-2.9x (gate 8x) and `regex_alt_big` ~1.0-1.6x. Broad Unicode classes
-  exceed the DFA size cap and fall back to the slot-less Pike VM, though
-  non-ASCII prefix literals are now extracted
+- `regex_mid_big` is now ~0.63-0.90x rg (gate 8x) after doc/22 Phases A-C;
+  `regex_alt_big` ~0.5-1.1x and `regex_big` ~0.6-1.7x across noisy runs
+  (interleaved median 1.10x) with the same candidate-regex verifier.
+  `--count-matches` on candidate regexes stays ~1.3x because it enumerates
+  every match per line; optional Phase D micro-cleanups (line-bound reuse,
+  span-free count-matches) remain if that mode becomes a target.
+  `fixed_sel_big` improved from ~2.2-2.6x to ~0.9-1.4x with doc/21
+  Phases A-B (gate 5x); sparse/disjoint multi-literal sets use the one-pass
+  AC, while dense-root small sets stay on the SIMD memmem scan set. Broad
+  Unicode classes exceed the DFA size cap and fall back to the slot-less
+  Pike VM, though non-ASCII prefix literals are now extracted
   (`needle_[α-ω]+[0-9]+` micro-benchmark is ~8 vs 10 ms).
 - The DFA falls back to the slot-less VM for assertions (`^`/`$`/`\b`) and
   Unicode case-folded literals; capture extraction still uses the Pike VM.

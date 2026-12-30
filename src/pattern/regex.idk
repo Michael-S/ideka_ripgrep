@@ -201,6 +201,10 @@ namespace rgpat
         int* st_a;
         int* st_b;
         int st_cap;
+        // Phase B (doc/22): flat half-match transition cache:
+        // value = (next_state << 2) | (is_match << 1) | dead, -1 = unbuilt.
+        int* half_tab;
+        int half_states_cap;
     };
 
     struct DfaPatchList
@@ -407,6 +411,8 @@ namespace rgpat
     def dfa_build(ReProgram* p) -> void;
     def dfa_free(DfaProg* d) -> void;
     def dfa_find_span(DfaProg* d, byte* hay, int len, int start, int* s, int* e) -> int;
+    def dfa_half_match(DfaProg* d, byte* hay, int len, int start) -> int;
+    def re_has_match(ReProgram* p, byte* hay, int len, int start) -> bool;
     def svl_free(ReSpanList* t) -> void;
     def re_find_span_vm(ReProgram* p, byte* hay, int len, int start, int* s, int* e) -> bool;
     def svl_init(ReSpanList* t, int cap) -> bool;
@@ -3730,6 +3736,8 @@ namespace rgpat
         d.st_a = (int*)0;
         d.st_b = (int*)0;
         d.st_cap = 0;
+        d.half_tab = (int*)0;
+        d.half_states_cap = 0;
     };
 
     def dfa_free(DfaProg* d) -> void
@@ -3760,6 +3768,7 @@ namespace rgpat
         if (d.tmp_par !== (int*)0) { free((void*)d.tmp_par); };
         if (d.st_a !== (int*)0) { free((void*)d.st_a); };
         if (d.st_b !== (int*)0) { free((void*)d.st_b); };
+        if (d.half_tab !== (int*)0) { free((void*)d.half_tab); };
         free((void*)d);
     };
 
@@ -4305,6 +4314,89 @@ namespace rgpat
         return true;
     };
 
+    // Phase B (doc/22): grow/flatten the half-match transition cache for all
+    // current states. Entries are (next_state << 2) | (is_match << 1) | dead.
+    def dfa_half_ensure(DfaProg* d) -> bool
+    {
+        int need;
+        int cap;
+        int ncls;
+        int oldcells;
+        int cells;
+        int i;
+        int* nt;
+        need = d.nstates;
+        if (need <= d.half_states_cap) { return true; };
+        ncls = d.nclasses;
+        if (ncls < 1) { ncls = 1; };
+        cap = d.half_states_cap;
+        if (cap < 16) { cap = 16; };
+        while (cap < need) { cap = cap * 2; };
+        if (cap > DFA_MAX_STATES) { cap = DFA_MAX_STATES; };
+        if (cap < need) { d.failed = true; return false; };
+        cells = cap * ncls;
+        oldcells = d.half_states_cap * ncls;
+        nt = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cells));
+        if (nt == (int*)0) { d.failed = true; return false; };
+        for (i = 0; i < oldcells; i++) { nt[i] = d.half_tab[i]; };
+        for (i = oldcells; i < cells; i++) { nt[i] = -1; };
+        if (d.half_tab !== (int*)0) { free((void*)d.half_tab); };
+        d.half_tab = nt;
+        d.half_states_cap = cap;
+        return true;
+    };
+
+    // Phase B (doc/22): yes/no regex search over the same lazy DFA state graph
+    // without start-tag/parent bookkeeping. Returns 1 on any match at or after
+    // `start`, 0 when none exists, -1 if the DFA failed (caller falls back to
+    // the slot-less VM). Stops at the first match state, like a shortest-match
+    // search; lines only need matched/not-matched.
+    def dfa_half_match(DfaProg* d, byte* hay, int len, int start) -> int
+    {
+        int sid;
+        int pos;
+        int ncls;
+        int cls;
+        int tid;
+        int ns;
+        int v;
+        int* c_of;
+        if (d == (DfaProg*)0) { return -1; };
+        if (d.failed) { return -1; };
+        if (len < 0) { len = 0; };
+        if (start < 0) { start = 0; };
+        if (start > len) { return 0; };
+        if (hay == (byte*)0 & len > 0) { return 0; };
+        if (!dfa_half_ensure(d)) { return -1; };
+        sid = d.start_state;
+        if (d.states[sid].is_match !== 0) { return 1; };
+        if (d.states[sid].npcs == 0) { return 0; };
+        ncls = d.nclasses;
+        if (ncls < 1) { ncls = 1; };
+        c_of = @d.class_of[0];
+        pos = start;
+        while (pos < len)
+        {
+            cls = c_of[(int)hay[pos]];
+            v = d.half_tab[sid * ncls + cls];
+            if (v < 0)
+            {
+                if (!dfa_make_trans(d, sid, cls, @tid)) { return -1; };
+                ns = d.trans[tid].next;
+                if (!dfa_half_ensure(d)) { return -1; };
+                v = ns << 2;
+                if (d.states[ns].is_match !== 0) { v = v `| 2; };
+                if (d.states[ns].npcs == 0) { v = v `| 1; };
+                d.half_tab[sid * ncls + cls] = v;
+            };
+            if ((v `& 2) !== 0) { return 1; };
+            if ((v `& 1) !== 0) { return 0; };
+            sid = v >> 2;
+            pos++;
+        };
+        return 0;
+    };
+
     def dfa_find_span(DfaProg* d, byte* hay, int len, int start, int* s, int* e) -> int
     {
         int sid;
@@ -4834,6 +4926,25 @@ namespace rgpat
             if (r == 0) { return false; };
         };
         return re_find_span_vm(p, hay, len, start, s, e);
+    };
+
+    // Phase B (doc/22): yes/no regex search. Uses the half-match DFA traversal
+    // when available; falls back to the slot-less Pike VM for assertions,
+    // unsupported constructs, or DFA failure.
+    def re_has_match(ReProgram* p, byte* hay, int len, int start) -> bool
+    {
+        int r;
+        int s;
+        int e;
+        if (p.dfa !== (DfaProg*)0 & !p.dfa.failed)
+        {
+            r = dfa_half_match(p.dfa, hay, len, start);
+            if (r == 1) { return true; };
+            if (r == 0) { return false; };
+        };
+        s = 0;
+        e = 0;
+        return re_find_span_vm(p, hay, len, start, @s, @e);
     };
 
     def re_iter_next_span(ReProgram* p, byte* hay, int len, ReIter* it, int* s, int* e) -> bool

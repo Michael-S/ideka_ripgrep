@@ -243,6 +243,54 @@ def span_first_is(byte* pat, byte* text, int ws, int we, bool want_dfa, byte* ms
     return 0;
 };
 
+// Phase B (doc/22): re_has_match must agree with re_find_span for every start
+// offset (DFA half-match path and VM fallback).
+def has_match_agrees(byte* pat, byte* text, bool want_dfa, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    int s;
+    int e;
+    int start;
+    int len;
+    bool want;
+    bool got;
+    byte[512] err;
+    opt_default(@o);
+    if (!do_compile(@p, pat, @o, @err[0]))
+    {
+        println("compile failed: ");
+        println(pat);
+        return fail(msg);
+    };
+    if ((p.dfa !== (DfaProg*)0) !== want_dfa)
+    {
+        re_free(@p);
+        println("dfa presence mismatch: ");
+        println(pat);
+        return fail(msg);
+    };
+    len = slen(text);
+    start = 0;
+    while (start <= len)
+    {
+        want = re_find_span(@p, text, len, start, @s, @e);
+        got = re_has_match(@p, text, len, start);
+        if (want !== got)
+        {
+            re_free(@p);
+            println("has_match mismatch: ");
+            println(pat);
+            println(text);
+            println(start);
+            return fail(msg);
+        };
+        start++;
+    };
+    re_free(@p);
+    return 0;
+};
+
 def span_count(byte* pat, byte* text, int want, byte* msg) -> int
 {
     ReProgram p;
@@ -700,6 +748,16 @@ def main() -> int
     rc = nm_check("[a-z]+\0", 13, true, true, "nm class CR"); if (rc !== 0) { return rc; };
     rc = nm_check("abc\0", 10, true, false, "nm bytes newline"); if (rc !== 0) { return rc; };
     rc = nm_check("é\0", 10, true, true, "nm unicode newline"); if (rc !== 0) { return rc; };
+
+    // Phase B (doc/22): half-match DFA yes/no search parity.
+    rc = has_match_agrees("[a-z]+_[a-z]+[0-9]+\0", "alpha_beta alpha123 needle_x9 zz\0", true, "half mid"); if (rc !== 0) { return rc; };
+    rc = has_match_agrees("needle_[a-z]+[0-9]+\0", "xx needle_abc12 yy needle_9\0", true, "half prefix"); if (rc !== 0) { return rc; };
+    rc = has_match_agrees("a|\0", "bbb\0", true, "half empty alt"); if (rc !== 0) { return rc; };
+    rc = has_match_agrees("_[z]+\0", "alpha_beta alpha123\0", true, "half no match"); if (rc !== 0) { return rc; };
+    rc = has_match_agrees("^[a-z]+_[0-9]+\0", "alpha_12\nzz\nbeta_3\0", false, "half assertion fallback"); if (rc !== 0) { return rc; };
+    rc = has_match_agrees("\\bfoo\\b\0", "afoo foo bar\0", false, "half word fallback"); if (rc !== 0) { return rc; };
+    rc = has_match_agrees("é+\0", "xxééyy\0", true, "half unicode"); if (rc !== 0) { return rc; };
+    rc = has_match_agrees("a*\0", "bbb\0", true, "half nullable"); if (rc !== 0) { return rc; };
 
     println("regex tests passed");
     return 0;

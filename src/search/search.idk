@@ -325,6 +325,11 @@ namespace rgsearch
         bool heading_any;
         bool file_heading_printed;
         bool broken_pipe;
+        // Phase C (doc/22): lazy mmap binary detection state for the current
+        // file; scanners record a NUL found on a visited matched line.
+        bool file_binary;
+        i64 file_bin_off;
+        bool lazy_bin;
         i64 stat_matches;
         i64 stat_lines;
         i64 stat_files_with;
@@ -1793,6 +1798,26 @@ namespace rgsearch
         return true;
     };
 
+    // Phase B (doc/22): yes/no match test for line verification paths that do
+    // not need match spans or counts. Uses the half-match DFA traversal when
+    // available and the slot-less VM fallback otherwise.
+    def mat_has_match(Matcher* m, byte* hay, int len, int start) -> bool
+    {
+        Span lsp;
+        PcreMatch pm;
+        if (m.lit_fast)
+        {
+            if (!mat_lit_find(m, hay, len, start, @lsp)) { return false; };
+            return true;
+        };
+        if (m.is_pcre)
+        {
+            if (!pcre_find_at(@m.pcre, hay, len, start, @pm)) { return false; };
+            return true;
+        };
+        return re_has_match(@m.re, hay, len, start);
+    };
+
     // Mirrors the grep-pcre2 Matches iterator (Rust regex find_iter behaves
     // the same for the cases we need): empty matches advance one byte, an
     // empty match immediately after a previous match is suppressed, and an
@@ -2677,7 +2702,7 @@ namespace rgsearch
         };
     };
 
-    def scan_line_from(Matcher* m, LineStore* ls, int idx, int start_pos) -> void
+    def scan_line_from(Matcher* m, LineStore* ls, int idx, int start_pos, bool cand_verified) -> void
     {
         int pos = start_pos;
         int last_end = -1;
@@ -2691,7 +2716,7 @@ namespace rgsearch
         byte* text = ls.lines[idx].text;
         int len = ls.lines[idx].len;
         soff = ls.nspans;
-        if (m.cand_valid & !m.lit_fast)
+        if (m.cand_valid & !m.lit_fast & !cand_verified)
         {
             if (!mat_cand_present(m, text, len))
             {
@@ -2737,7 +2762,7 @@ namespace rgsearch
 
     def scan_line(Matcher* m, LineStore* ls, int idx) -> void
     {
-        scan_line_from(m, ls, idx, 0);
+        scan_line_from(m, ls, idx, 0, false);
     };
 
     // Scans the whole buffer for matches, marks line coverage and records
@@ -4792,6 +4817,23 @@ namespace rgsearch
         };
     };
 
+    // Phase C (doc/22): lazy mmap binary detection. The first 64 KiB was
+    // checked up front; scanners call this for each matched line and record
+    // the NUL offset when one is found (matching ripgrep's SliceByLine
+    // behavior). Returns true and clears lazy_bin once a NUL is recorded.
+    def st_line_has_nul(SearchState* st, byte* src, int start, int end) -> bool
+    {
+        int idx;
+        if (!st.lazy_bin) { return false; };
+        if (end <= start) { return false; };
+        idx = rgbuf::mem_find_byte(src + start, end - start, (byte)0);
+        if (idx < 0) { return false; };
+        st.file_binary = true;
+        st.file_bin_off = (i64)start + (i64)idx;
+        st.lazy_bin = false;
+        return true;
+    };
+
     // Line-store scan for literal fast-path matches over the whole buffer.
     // Literal patterns have no metacharacters and cannot cross the record
     // delimiter in line mode, so whole-buffer non-overlapping literal matches
@@ -4823,6 +4865,7 @@ namespace rgsearch
         bool need_ln;
         int cur_lend = -1;
         bool need_spans;
+        bool stop_line = false;
         need_ln = st.line_number | st.vimgrep | st.column_on | force_lineno;
         need_spans = !match_plain_fast_eligible(st, o);
         if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
@@ -4839,6 +4882,7 @@ namespace rgsearch
             };
             if (lstart !== cur_lstart)
             {
+                if (stop_line) { break; };
                 if (max_lines >= 0 & matched_lines >= max_lines) { break; };
                 d = rgbuf::mem_find_byte(src + sp.start, len - sp.start, delim);
                 if (d >= 0) { delim_idx = sp.start + d; } else { delim_idx = len; };
@@ -4856,6 +4900,7 @@ namespace rgsearch
                 {
                     sparse_advance_lineno(src, delim, lstart, @counted, @line_no);
                 };
+                if (st_line_has_nul(st, src, lstart, delim_idx)) { stop_line = true; };
                 cur_idx = ls_add_line(ls, src + lstart, content_len, line_no, (i64)lstart, raw_len, (i64)lstart, had_cr);
                 ls.lines[cur_idx].covered = true;
                 ls.lines[cur_idx].matched = true;
@@ -4929,6 +4974,11 @@ namespace rgsearch
                 {
                     sparse_advance_lineno(src, (byte)'\n', lstart, @counted, @line_no);
                 };
+                if (st_line_has_nul(st, src, lstart, delim_idx))
+                {
+                    matched_lines++;
+                    break;
+                };
                 w_plain_line(@st.w, line_no, need_ln, (byte)':', src + lstart, content_len);
                 cur_lstart = lstart;
                 matched_lines++;
@@ -4957,6 +5007,7 @@ namespace rgsearch
         int lstart;
         int d;
         int delim_idx;
+        bool stop_line = false;
         while (mat_next(@st.m, src, len, @pos, @last_end, @done, @sp))
         {
             if (cur_lstart >= 0 & sp.start >= cur_lstart & sp.start < cur_lend)
@@ -4970,17 +5021,199 @@ namespace rgsearch
             };
             if (lstart !== cur_lstart)
             {
+                if (stop_line) { break; };
                 d = rgbuf::mem_find_byte(src + sp.start, len - sp.start, (byte)'\n');
                 if (d >= 0) { delim_idx = sp.start + d; } else { delim_idx = len; };
                 cur_lend = delim_idx;
                 cur_lstart = lstart;
                 matched_lines++;
+                if (st_line_has_nul(st, src, lstart, delim_idx)) { stop_line = true; };
             };
             cm_total++;
         };
         *cl = matched_lines;
         *cm = cm_total;
         *fm = matched_lines > 0;
+    };
+
+    // Phase A (doc/22): direct plain emission for candidate-regex patterns.
+    // Mirrors sparse_emit_plain_lit but locates candidate lines through the
+    // required-literal prefilter and verifies each line with one matcher call;
+    // no LineStore records, spans or second emission loop are built.
+    def sparse_emit_plain_req(SearchState* st, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    {
+        int search_pos = 0;
+        int counted = 0;
+        int line_no = 1;
+        int matched_lines = 0;
+        int p;
+        int plen_hit;
+        int r;
+        int lstart;
+        int d;
+        int delim_idx;
+        int next_search;
+        int content_len;
+        int start_pos;
+        Span sp;
+        bool need_ln;
+        need_ln = st.line_number;
+        while (search_pos < len)
+        {
+            if (!mat_cand_find(@st.m, src, len, search_pos, @p, @plen_hit)) { break; };
+            r = rgbuf::mem_rfind_byte(src, p, (byte)'\n');
+            if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+            d = rgbuf::mem_find_byte(src + p, len - p, (byte)'\n');
+            if (d >= 0) { delim_idx = p + d; } else { delim_idx = len; };
+            if (delim_idx < len) { next_search = delim_idx + 1; } else { next_search = len; };
+            content_len = delim_idx - lstart;
+            if (st.m.cand_prefix & p >= lstart & p - lstart <= content_len)
+            {
+                start_pos = p - lstart;
+            }
+            else
+            {
+                start_pos = 0;
+            };
+            if (mat_has_match(@st.m, src + lstart, content_len, start_pos))
+            {
+                if (st_line_has_nul(st, src, lstart, delim_idx))
+                {
+                    matched_lines++;
+                    break;
+                };
+                if (need_ln)
+                {
+                    sparse_advance_lineno(src, (byte)'\n', lstart, @counted, @line_no);
+                };
+                w_plain_line(@st.w, line_no, need_ln, (byte)':', src + lstart, content_len);
+                matched_lines++;
+            };
+            search_pos = next_search;
+        };
+        *cl = matched_lines;
+        *cm = 0;
+        *fm = matched_lines > 0;
+        if (matched_lines > 0) { st.any_group_printed = true; };
+    };
+
+    // Phase A (doc/22): direct count scan for candidate-regex patterns.
+    // MODE_COUNT only needs one yes/no test per candidate line; the
+    // MODE_COUNT_MATCHES variant still enumerates matches inside each matching
+    // line so its count matches the generic collector.
+    def sparse_count_plain_req(SearchState* st, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    {
+        int search_pos = 0;
+        int matched_lines = 0;
+        int cm_total = 0;
+        int p;
+        int plen_hit;
+        int r;
+        int lstart;
+        int d;
+        int delim_idx;
+        int next_search;
+        int content_len;
+        int start_pos;
+        Span sp;
+        int pos;
+        int last_end;
+        bool done;
+        int raw;
+        while (search_pos < len)
+        {
+            if (!mat_cand_find(@st.m, src, len, search_pos, @p, @plen_hit)) { break; };
+            r = rgbuf::mem_rfind_byte(src, p, (byte)'\n');
+            if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+            d = rgbuf::mem_find_byte(src + p, len - p, (byte)'\n');
+            if (d >= 0) { delim_idx = p + d; } else { delim_idx = len; };
+            if (delim_idx < len) { next_search = delim_idx + 1; } else { next_search = len; };
+            content_len = delim_idx - lstart;
+            if (st.m.cand_prefix & p >= lstart & p - lstart <= content_len)
+            {
+                start_pos = p - lstart;
+            }
+            else
+            {
+                start_pos = 0;
+            };
+            if (st.mode == MODE_COUNT_MATCHES)
+            {
+                pos = start_pos;
+                last_end = -1;
+                done = false;
+                raw = 0;
+                while (mat_next(@st.m, src + lstart, content_len, @pos, @last_end, @done, @sp))
+                {
+                    raw++;
+                };
+                if (raw > 0)
+                {
+                    matched_lines++;
+                    cm_total = cm_total + raw;
+                    if (st_line_has_nul(st, src, lstart, delim_idx)) { break; };
+                };
+            }
+            else
+            {
+                if (mat_has_match(@st.m, src + lstart, content_len, start_pos))
+                {
+                    matched_lines++;
+                    if (st_line_has_nul(st, src, lstart, delim_idx)) { break; };
+                };
+            };
+            search_pos = next_search;
+        };
+        *cl = matched_lines;
+        *cm = cm_total;
+        *fm = matched_lines > 0;
+    };
+
+    // Phase A (doc/22): early-exit candidate-regex path for quiet and
+    // files-with/files-without modes. Stops at the first matching line
+    // instead of collecting every match; counts are only presence markers.
+    def sparse_early_req(SearchState* st, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    {
+        int search_pos = 0;
+        int p;
+        int plen_hit;
+        int r;
+        int lstart;
+        int d;
+        int delim_idx;
+        int next_search;
+        int content_len;
+        int start_pos;
+        Span sp;
+        while (search_pos < len)
+        {
+            if (!mat_cand_find(@st.m, src, len, search_pos, @p, @plen_hit)) { break; };
+            r = rgbuf::mem_rfind_byte(src, p, (byte)'\n');
+            if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+            d = rgbuf::mem_find_byte(src + p, len - p, (byte)'\n');
+            if (d >= 0) { delim_idx = p + d; } else { delim_idx = len; };
+            if (delim_idx < len) { next_search = delim_idx + 1; } else { next_search = len; };
+            content_len = delim_idx - lstart;
+            if (st.m.cand_prefix & p >= lstart & p - lstart <= content_len)
+            {
+                start_pos = p - lstart;
+            }
+            else
+            {
+                start_pos = 0;
+            };
+            if (mat_has_match(@st.m, src + lstart, content_len, start_pos))
+            {
+                *fm = true;
+                *cl = 1;
+                *cm = 1;
+                return;
+            };
+            search_pos = next_search;
+        };
+        *fm = false;
+        *cl = 0;
+        *cm = 0;
     };
 
     // Required-literal scan for regex patterns: locate candidate lines via the
@@ -5036,15 +5269,16 @@ namespace rgsearch
             idx = ls_add_line(ls, src + lstart, content_len, line_no, (i64)lstart, raw_len, (i64)lstart, had_cr);
             if (st.m.cand_prefix & p >= lstart & p - lstart <= content_len)
             {
-                scan_line_from(@st.m, ls, idx, p - lstart);
+                scan_line_from(@st.m, ls, idx, p - lstart, true);
             }
             else
             {
-                scan_line(@st.m, ls, idx);
+                scan_line_from(@st.m, ls, idx, 0, true);
             };
             if (ls.lines[idx].matched)
             {
                 matched_lines++;
+                if (st_line_has_nul(st, src, lstart, delim_idx)) { search_pos = next_search; break; };
                 if (quiet_stop & st.quiet & !o.stats & !o.json) { search_pos = next_search; break; };
             }
             else
@@ -5665,11 +5899,33 @@ namespace rgsearch
             return;
         };
 
+        bool lazy_bin;
         st.stat_files_searched = st.stat_files_searched + 1;
         text_mode = o.text | o.null_data;
         binary = false;
         bin_off = (i64)0;
-        if (!text_mode) { binary = has_nul_byte(buf.buf, buf.len, @bin_off); };
+        if (!text_mode)
+        {
+            if (buf.map_ptr !== (void*)0 & sparse_eligible(st, o))
+            {
+                int probe = buf.len;
+                if (probe > 65536) { probe = 65536; };
+                binary = has_nul_byte(buf.buf, probe, @bin_off);
+                lazy_bin = !binary;
+            }
+            else
+            {
+                binary = has_nul_byte(buf.buf, buf.len, @bin_off);
+                lazy_bin = false;
+            };
+        }
+        else
+        {
+            lazy_bin = false;
+        };
+        st.file_binary = binary;
+        st.file_bin_off = bin_off;
+        st.lazy_bin = lazy_bin;
         if (!o.json & (!binary | text_mode))
         {
             st.stat_bytes_searched = st.stat_bytes_searched + (i64)buf.len;
@@ -5763,8 +6019,29 @@ namespace rgsearch
             }
             else
             {
-                sparse_collect_req(st, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
-                                   st.m.max_count, true, false);
+                bool early_req;
+                early_req = st.m.cand_valid & !o.stats & !o.json &
+                            !(binary & !text_mode) & !o.replace & !o.only_matching &
+                            !o.vimgrep & !st.vimgrep & !o.trim & o.max_columns <= 0 &
+                            st.m.max_count < 0 & !o.crlf & !o.null_data &
+                            (st.quiet | st.mode == MODE_FILES_WITH | st.mode == MODE_FILES_WITHOUT);
+                if (st.m.cand_valid & direct_plain)
+                {
+                    sparse_emit_plain_req(st, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                }
+                else if (st.m.cand_valid & direct_count)
+                {
+                    sparse_count_plain_req(st, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                }
+                else if (early_req)
+                {
+                    sparse_early_req(st, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                }
+                else
+                {
+                    sparse_collect_req(st, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches,
+                                       st.m.max_count, true, false);
+                };
             };
         }
         else if (will_sparse_invert)
@@ -5882,6 +6159,9 @@ namespace rgsearch
         };
         };
 
+        binary = st.file_binary;
+        bin_off = st.file_bin_off;
+        st.lazy_bin = false;
         if (o.json)
         {
             bytes_searched = (i64)buf.len;

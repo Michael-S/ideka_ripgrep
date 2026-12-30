@@ -374,3 +374,110 @@ the `-c`/full path.
 5. When the phases land, update `doc/performance.md` (results section and
    "Remaining performance gaps"), and record the exact completion numbers in
    this document's completion records.
+
+## Tracking
+
+| Phase | Status | Summary |
+|---|---|---|
+| A | implemented | Direct candidate-regex plain/count/files/quiet paths and skip duplicate line prefilter |
+| B | implemented | Flat half-match DFA verifier and `mat_has_match`/`re_has_match` |
+| C | implemented | ripgrep-style lazy mmap binary detection (64 KiB prefix + matched lines) |
+| D | not needed | Benchmark target achieved without further micro-optimizations |
+
+## Completion records
+
+### Phase A — direct candidate-regex paths (`src/search/search.idk`)
+
+- Added `sparse_emit_plain_req`, `sparse_count_plain_req` and
+  `sparse_early_req`. They iterate `mat_cand_find`, locate the candidate line
+  once, verify with one matcher call (`mat_has_match` after Phase B), and for
+  plain/count/files/quiet skip the LineStore, span materialization and second
+  emission loop. `MODE_COUNT_MATCHES` still enumerates matches inside each
+  matching candidate line; output modes needing spans/captures keep
+  `sparse_collect_req`.
+- `scan_line_from` gained a `cand_verified` flag so `sparse_collect_req` no
+  longer re-runs `mat_cand_present` on a line whose candidate was already
+  found by the required-literal scanner.
+- Intended target modes only: plain normal output, `-c`/`--count-matches`
+  (`sparse_count_plain_req`), and quiet/files-with/files-without
+  (`sparse_early_req`) with the same guards as the literal direct paths
+  (no stats/JSON/replace/only-matching/vimgrep/trim/max-columns/max-count/
+  CRLF/NUL/binary non-text). Everything else keeps the existing collected
+  path.
+- Measured effect before Phase B (20-25 run medians on `bigfile.txt`):
+  `-c` 21.8 -> 16.6 ms (still ~1.5x rg 11.1 ms), full 21.8 -> 16.7 ms,
+  `-l` 21.4 -> 7.3 ms, `-q` 6.6 -> 6.9 ms (the remaining full-file NUL scan
+  was handled in Phase C).
+
+### Phase B — half-match DFA verifier (`src/pattern/regex.idk`, `src/search/search.idk`)
+
+- Added `dfa_half_match` and `dfa_half_ensure`: a lazy flat transition cache
+  (`next_state << 2 | is_match << 1 | dead`, -1 unbuilt) over the existing
+  lazy DFA state graph. The traversal skips all start-tag/parent/msrc
+  bookkeeping, returns 1 as soon as a match state is reached (shortest-match
+  confirmation), 0 at a dead state/end, and -1 if the DFA fails or is absent.
+  `DfaProg` owns the libc-malloc'd flat table (`dfa_zero_prog`/`dfa_free`).
+- Added `re_has_match` (DFA half-match, falling back to `re_find_span_vm` for
+  assertions/unsupported constructs/DFA failure) and `mat_has_match` (literal,
+  PCRE2 and regex dispatch). The Phase A direct paths use `mat_has_match`;
+  span/capture paths keep `mat_next`/`re_find_span`.
+- Added `has_match_agrees` unit checks in `tests/unit/regex_test.idk`
+  comparing `re_has_match` with `re_find_span` over every start offset for the
+  target mid/prefix patterns, empty alternatives, nullable patterns, Unicode,
+  zero-match candidates and VM-fallback assertions/word boundaries.
+- Measured effect after Phase B (25-run medians, `bigfile.txt`): `-c`
+  16.6 -> 13.0 ms (1.11x rg 11.7 ms), full 16.7 -> 13.7 ms (1.08x), `-n`
+  16.6 ms (1.25x), `regex_big` 19.6 -> 11.2 ms (1.10x rg 10.1 ms).
+
+### Phase C — lazy mmap binary detection (`src/search/search.idk`)
+
+- `SearchState` gained `file_binary`, `file_bin_off` and `lazy_bin`. For
+  mapped files on sparse-normal paths, `process_file` checks only the first
+  `min(len, 65536)` bytes up front (rg's `SliceByLine`
+  `DEFAULT_BUFFER_CAPACITY` check) instead of the whole file. `st_line_has_nul`
+  checks each matched line in the sparse literal/candidate scanners (direct
+  plain/count/early paths, `sparse_collect_lit`, `sparse_count_plain_lit`,
+  `sparse_collect_req`), records the first NUL offset, and stops the scan
+  after that line (except direct plain, which suppresses the NUL line before
+  emission). Non-mmap inputs, invert/context/json/multiline/etc. keep the
+  existing full-buffer check.
+- Behavior now matches rg on late NULs beyond 64 KiB: a match line before a
+  late non-matching NUL prints the match line, while a late NUL on a matched
+  line prints prior lines then the binary message; small files with NUL in
+  the first 64 KiB keep the existing binary-message behavior.
+- Measured effect after Phase C (25-run medians, `bigfile.txt` on this host):
+  `-c` 10.2 ms vs rg 11.4 ms (0.90x), full 9.0 vs 10.5 ms (0.86x), `-n`
+  13.6 vs 14.2 ms (0.96x), `-l` 2.0 vs 4.9 ms (0.41x), `-q` 2.2 vs 5.2 ms
+  (0.42x), `-c -F _` 9.1 vs 11.1 ms (0.82x). `--count-matches` is 16.9 vs
+  12.6 ms (1.34x) because it still enumerates every match in each matching
+  line; it is not a bench.sh workload and remains a possible follow-up.
+- Interleaved 12-run medians comparing rg, the plan baseline commit
+  `1d74e58` and this implementation over all 16 bench workloads (`our/rg`,
+  `our/base`): `regex_mid_big` 0.81x / 0.42x (21.6 -> 9.1 ms vs rg 11.3),
+  `regex_alt_big` 0.67x / 0.51x (38.3 -> 19.4 ms), `regex_big` 1.10x / 0.56x
+  (19.8 -> 11.2 ms vs rg 10.1), `regex_tree` 1.12x / 0.93x; the other
+  workloads are within noise of baseline (literal/fixed/invert/context/binary/
+  compressed all under the documented gates; worst base-relative noise was
+  `ignore_tree` 4.9 -> 5.7 ms).
+- Verification: `bash scripts/test.sh` passed; `python3
+  scripts/differential.py --suite all` 1123/1123 (core 1068, compressed 40,
+  slow 8, perf 7); `bash scripts/release.sh` reproducible build and clean-env
+  smoke; dist differential (`--binary "$PWD/dist/rg" --suite all`)
+  1123/1123; `bash scripts/bench.sh --reps 5 --gate` all 16 gates pass
+  (`regex_mid_big` 21 vs 13 ms, 0.63x; `regex_big` 12 vs 21 ms, 1.74x noisy
+  host run vs interleaved 1.10x). Added 34 `doc22_*` differential cases
+  (plain/`-n`/counts/files/quiet/`-o`/color/JSON/stats/replace/invert/
+  context/`-m`/heading/CRLF/binary/prefix/assertion/word/alternation/
+  zero-match/multi-`-e` plus 8 lazy-binary late-NUL cases).
+
+### Known gaps / remaining work
+
+- Phase D was not needed for the benchmark target: `regex_mid_big` is now at
+  or below the oracle on full/`-n`/`-c`/`-l`/`-q`. Optional micro-cleanups
+  (line-bound reuse, count-matches without per-match span work) remain
+  available if those modes become targets.
+- Lazy binary detection intentionally applies only to mmap sparse-normal
+  paths; non-mmap sources (stdin/`-z`/`--pre`/encoding transcodes) and
+  invert/context/multiline/JSON paths keep the full-buffer NUL check to avoid
+  incomplete detection. Pre-existing `--stats` "bytes searched" differences on
+  binary inputs are unchanged (differential cases normalize `stats_time`).
