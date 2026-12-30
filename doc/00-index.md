@@ -105,6 +105,13 @@ scratch) and Phase 4 (walker directory-name/result-path and ignore
 rule-pattern arenas) and Phase 5 (documentation, benchmark methodology and
 explicit stack-allocation non-goals) implemented.
 
+A further follow-up plan, `doc/19-invert-streaming-and-output-buffering.md`,
+covers the remaining `invert_big` gap: streaming plain `-v` output without a
+per-line LineStore, bounded/reusable output buffers with ordered parallel
+chunks, bulk range writes, `realloc`-friendly growth, and single-pass
+complement derivation from matched-line records. Status: planned (phases 1-5
+pending).
+
 ## Global definition of done
 
 A step is complete only when:
