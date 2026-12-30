@@ -19,6 +19,7 @@ extern
         getenv(byte*) -> byte*,
         memcpy(void*, void*, size_t) -> void*,
         malloc(size_t) -> void*,
+        realloc(void*, size_t) -> void*,
         free(void*) -> void;
 };
 
@@ -30,6 +31,8 @@ namespace rgout
 
     // Default bounded-stream flush threshold (doc/19 phase 2).
     #def W_STREAM_THRESHOLD 65536;
+    // Upper bound for Writer growth (avoids int overflow when doubling).
+    #def W_MAX_CAP 1073741824;
 
     struct Writer
     {
@@ -81,18 +84,26 @@ namespace rgout
 
     def w_reserve(Writer* w, int need) -> bool
     {
+        i64 total;
         int newcap;
         byte* nb;
-        int i;
         if (w.failed) { return false; };
-        if (w.len + need <= w.cap) { return true; };
+        total = (i64)w.len + (i64)need;
+        if (total <= (i64)w.cap) { return true; };
+        if (need < 0 | total > (i64)W_MAX_CAP) { w.failed = true; return false; };
         newcap = w.cap * 2;
         if (newcap < 4096) { newcap = 4096; };
-        while (newcap < w.len + need) { newcap = newcap * 2; };
-        nb = (byte*)malloc((size_t)newcap);
+        while ((i64)newcap < total)
+        {
+            if (newcap > W_MAX_CAP / 2) { newcap = W_MAX_CAP; break; };
+            newcap = newcap * 2;
+        };
+        if ((i64)newcap < total) { w.failed = true; return false; };
+        // realloc keeps the old buffer intact on failure and lets large
+        // mappings grow in place without a second-generation copy (doc/19
+        // phase 4).
+        nb = (byte*)realloc((void*)w.buf, (size_t)newcap);
         if (nb == (byte*)0) { w.failed = true; return false; };
-        if (w.len > 0) { memcpy((void*)nb, (void*)w.buf, (size_t)w.len); };
-        if (w.buf !== (byte*)0) { free((void*)w.buf); };
         w.buf = nb;
         w.cap = newcap;
         return true;

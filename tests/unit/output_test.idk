@@ -123,6 +123,21 @@ def main() -> int
     if (w.counted !== (i64)6 | w.len !== 7) { println("FAIL: writer uncounted"); return 1; };
     w_free(@w);
 
+    // Growth via realloc (doc/19 phase 4): content survives repeated growth
+    // and capacity covers the written bytes.
+    {
+        int k;
+        w_init(@w);
+        for (k = 0; k < 3000; k++) { w_bytes(@w, "0123456789", 10); };
+        if (w.len !== 30000 | w.cap < 30000) { println("FAIL: writer growth len/cap"); return 1; };
+        if (w.buf[0] !== (byte)'0' | w.buf[14999] !== (byte)'9' | w.buf[29999] !== (byte)'9')
+        {
+            println("FAIL: writer growth content");
+            return 1;
+        };
+        w_free(@w);
+    };
+
     // Bounded streaming flush (doc/19 phase 2): flushes in order at the
     // threshold, streams large payloads directly, keeps capacity, counts
     // bytes, reuses storage, and reports sink failure.

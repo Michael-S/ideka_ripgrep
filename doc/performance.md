@@ -515,6 +515,41 @@ Summary of measured effects across Phases 1-4 (doc/18):
   `--crlf`, regex and fixed strings, plus plain-invert large-file streaming
   cases in `tests/integration/parallel_diff.py`.
 
+## Phase 4 follow-up (doc/19) — realloc/mremap-friendly growth
+
+- `src/output/output.idk`: declared `realloc` alongside the existing libc
+  externs, added `W_MAX_CAP` (1 GiB) to guard doubled capacity, and rewrote
+  `w_reserve` to grow with `realloc`. On allocation failure the old buffer is
+  kept (no leak/lost pointer), `failed` is set, and the writer remains in its
+  previous state; capacity is clamped rather than allowing int overflow.
+- `src/search/search.idk`: declared `realloc` and converted the libc-backed
+  record stores to `realloc` once heap-backed: `LineStore.lines`
+  (`ls_add_line`), `LineStore.spans` (`ls_add_span`) and `SpanList.items`
+  (`sl_push`). The first spill from inline storage still allocates and copies
+  the inline array (with `memcpy`), and the `*_heap` ownership flags are
+  unchanged so inline arrays are never freed or passed to `realloc`.
+  `RIntervalList`, `MList`, `ChunkList` and `GroupList` were audited but left
+  on their manual growth loops: they use the stdlib `fmalloc`/`ffree`
+  allocator, which is not libc `malloc` (passing those pointers to `realloc`
+  aborts with `mremap_chunk(): invalid pointer`).
+- `tests/unit/output_test.idk`: added a Writer growth case (3000 x 10-byte
+  writes) verifying `realloc` growth preserves bytes and capacity covers the
+  written length.
+- `-j1 -v needle_token bigfile.txt` (`/usr/bin/time -v`, warm cache, this
+  host): wall 0.03 s, user 0.02 s, sys 0.00 s, peak RSS 36,940 KiB, 845 minor
+  faults (Phase 3: user 0.03 s, 36,940 KiB, 895 faults); `strace -c` shows 568
+  writes, 15 mmaps, 6 munmaps. `-v -c` stays at 0.01 s / 36,940 KiB / 846
+  faults.
+- Generic record-heavy paths improve clearly (Phase 3 -> Phase 4): `--json`
+  0.09 s / 65,128 KiB / 13,358 faults -> 0.08 s / 58,444 KiB / 6,211 faults;
+  `-r FOO` 0.11 s / 65,136 KiB / 13,340 -> 0.08 s / 58,316 KiB / 6,194;
+  `-C1 -n` 0.04 s / 38,904 KiB / 1,689 -> 0.04 s / 38,348 KiB / 1,260. The
+  fault/RSS reduction is the removal of the allocate-copy-free second
+  generation during `LineStore` growth.
+- `scripts/bench.sh --reps 3 --gate` passes all 16 workloads; `invert_big` is
+  rg 39 ms vs ours 31 ms (0.80x, rg RSS 40,448 vs ours 37,196 KiB) and
+  `invert_count_big` 24 vs 24 ms (1.00x).
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
@@ -528,9 +563,11 @@ Summary of measured effects across Phases 1-4 (doc/18):
   analysis (Phase 3) are implemented; sparse invert/context and lazy line
   records (Phase 4) are implemented. Plain `-v` output streams without a
   per-line record store (doc/19 Phase 1), the sequential and parallel
-  output writers are bounded (doc/19 Phase 2), and contiguous non-matching
-  runs are written in bulk (doc/19 Phase 3); JSON/replacement paths still
-  build whole-file line stores and their growth still copies (doc/19 Phase 4).
+  output writers are bounded (doc/19 Phase 2), contiguous non-matching
+  runs are written in bulk (doc/19 Phase 3), and libc-backed record stores
+  grow via `realloc` without a second-generation copy (doc/19 Phase 4); JSON
+  and replacement paths still build whole-file line stores and matched-record
+  complement range derivation (doc/19 Phase 5) remains.
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.

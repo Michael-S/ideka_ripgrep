@@ -325,7 +325,7 @@ Acceptance:
   matched, no lines matched, and `-m` stopping inside a run.
 - Tests/bench gate pass.
 
-## Phase 4 — realloc/mremap-friendly growth for remaining record stores
+## Phase 4 — realloc/mremap-friendly growth for remaining record stores (implemented)
 
 ### Design
 
@@ -648,3 +648,59 @@ Verification run:
   per-line emitter.
 - No known gaps; Phase 5 (matched-record complement ranges without the
   per-line walk) and Phase 4 (realloc growth) remain.
+
+### Phase 4 — realloc/mremap-friendly growth for remaining record stores (implemented)
+
+Files changed:
+- `src/output/output.idk`: added `realloc(void*, size_t) -> void*` to the
+  libc extern block and `W_MAX_CAP` (1 GiB). `w_reserve` now computes the
+  needed total in `i64`, guards negative/over-limit needs, clamps the doubled
+  capacity instead of overflowing `int`, and grows with `realloc` (no
+  allocate-copy-free generation). On failure the old buffer pointer is kept,
+  `failed` is set and the function returns false.
+- `src/search/search.idk`: added `realloc` to the extern block. Converted the
+  libc-backed stores to `realloc` once heap-backed: `ls_add_line`
+  (`LineStore.lines`), `ls_add_span` (`LineStore.spans`), and `sl_push`
+  (`SpanList.items`). First spill from inline arrays still uses `malloc` plus
+  one `memcpy` of the inline contents; `lines_heap`/`spans_heap`/`items_heap`
+  ownership flags are preserved so inline storage is never freed or passed to
+  `realloc`. Realloc/fmalloc failures leave the old buffers in place.
+  `RIntervalList`, `MList`, `ChunkList` and `GroupList` were audited and left
+  with their manual growth loops: they use the stdlib `fmalloc` allocator,
+  which is not libc `malloc` (passing such pointers to libc `realloc` aborts
+  with `mremap_chunk(): invalid pointer`; confirmed by test failure during
+  implementation).
+- `tests/unit/output_test.idk`: added a Writer growth test (3000 x 10-byte
+  writes) asserting content survives `realloc` growth and capacity covers the
+  written length.
+- `doc/performance.md`: added the doc/19 Phase 4 results section and updated
+  the remaining-gaps note.
+
+Measurements (`/usr/bin/time -v`, warm cache, this host):
+- `-j1 -v needle_token bigfile.txt`: wall 0.03 s, user 0.02 s, sys 0.00 s,
+  peak RSS 36,940 KiB, minor faults 845 (Phase 3: user 0.03 s, 36,940 KiB,
+  895 faults). `strace -c`: 568 writes, 15 mmaps, 6 munmaps.
+- `-j1 -v -c needle_token bigfile.txt`: wall 0.01 s, user 0.01 s, sys 0.00 s,
+  peak RSS 36,940 KiB, minor faults 846.
+- `-j1 --json`: 0.08 s wall / 0.05 s user / 0.02 s sys / 58,444 KiB /
+  6,211 faults (Phase 3: 0.09 s / 65,128 KiB / 13,358 faults).
+- `-j1 -r FOO`: 0.08 s / 0.06 s / 0.01 s / 58,316 KiB / 6,194 faults
+  (Phase 3: 0.11 s / 65,136 KiB / 13,340 faults).
+- `-j1 -C1 -n`: 0.04 s / 0.03 s / 0.00 s / 38,348 KiB / 1,260 faults
+  (Phase 3: 0.04 s / 38,904 KiB / 1,689 faults).
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 gates pass; `invert_big` is
+  rg 39 ms vs ours 31 ms (0.80x, rg RSS 40,448 vs ours 37,196 KiB);
+  `invert_count_big` 24 vs 24 ms (1.00x).
+
+Verification run:
+- `bash scripts/test.sh` passes (unit incl. new Writer growth check,
+  integration, parallel_diff 306/306, differential manifest core 984/984 and
+  compressed 40/40).
+- `python3 scripts/differential.py --suite all` passes 1039/1039; after
+  `bash scripts/release.sh` (reproducible build, checksum `061310b9...`)
+  `python3 scripts/differential.py --binary $PWD/dist/rg --suite all` passes
+  1039/1039 (core=984, compressed=40, perf=7, slow=8).
+- All output paths remain byte-identical per the differential suites and
+  integration checks; no known behavioral gaps.
+- Phase 5 (single-pass matched-record complement ranges without the per-line
+  walk) remains.

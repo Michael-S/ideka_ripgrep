@@ -53,6 +53,7 @@ extern
         get_nprocs() -> int,
         memcpy(void*, void*, size_t) -> void*,
         malloc(size_t) -> void*,
+        realloc(void*, size_t) -> void*,
         free(void*) -> void;
 };
 
@@ -617,34 +618,30 @@ namespace rgsearch
     def ls_add_line(LineStore* ls, byte* src, int len, int lineno, i64 buf_off, int raw_len, i64 file_off, bool had_cr) -> int
     {
         int idx;
-        int i;
         if (ls.n >= ls.cap)
         {
             int newcap = ls.cap * 2;
             LineRec* nl;
             if (newcap < 32) { newcap = 32; };
-            nl = (LineRec*)malloc((size_t)newcap * (((sizeof(LineRec) + 7) / 8)));
-            for (i = 0; i < ls.n; i++)
+            if (ls.lines_heap)
             {
-                nl[i].text = ls.lines[i].text;
-                nl[i].len = ls.lines[i].len;
-                nl[i].lineno = ls.lines[i].lineno;
-                nl[i].offset = ls.lines[i].offset;
-                nl[i].raw_len = ls.lines[i].raw_len;
-                nl[i].file_offset = ls.lines[i].file_offset;
-                nl[i].had_cr = ls.lines[i].had_cr;
-                nl[i].covered = ls.lines[i].covered;
-                nl[i].matched = ls.lines[i].matched;
-                nl[i].start_matched = ls.lines[i].start_matched;
-                nl[i].start_matches = ls.lines[i].start_matches;
-                nl[i].raw_matches = ls.lines[i].raw_matches;
-                nl[i].span_off = ls.lines[i].span_off;
-                nl[i].span_cnt = ls.lines[i].span_cnt;
+                // Heap-backed: realloc grows in place/mremap without a second
+                // generation copy (doc/19 phase 4).
+                nl = (LineRec*)realloc((void*)ls.lines, (size_t)newcap * (((sizeof(LineRec) + 7) / 8)));
+                if (nl !== (LineRec*)0) { ls.lines = nl; ls.cap = newcap; };
+            }
+            else
+            {
+                // First spill from inline storage needs an allocating copy.
+                nl = (LineRec*)malloc((size_t)newcap * (((sizeof(LineRec) + 7) / 8)));
+                if (nl !== (LineRec*)0)
+                {
+                    if (ls.n > 0) { memcpy((void*)nl, (void*)ls.lines, (size_t)ls.n * (((sizeof(LineRec) + 7) / 8))); };
+                    ls.lines = nl;
+                    ls.lines_heap = true;
+                    ls.cap = newcap;
+                };
             };
-            if (ls.lines_heap & ls.lines !== (LineRec*)0) { free((void*)ls.lines); };
-            ls.lines = nl;
-            ls.lines_heap = true;
-            ls.cap = newcap;
         };
         idx = ls.n;
         ls.lines[idx].text = src;
@@ -668,22 +665,26 @@ namespace rgsearch
     def ls_add_span(LineStore* ls, int s, int e, i64 goff) -> void
     {
         Span* ns;
-        int i;
         if (ls.nspans >= ls.scap)
         {
             int newcap = ls.scap * 2;
             if (newcap < 64) { newcap = 64; };
-            ns = (Span*)malloc((size_t)newcap * (((sizeof(Span) + 7) / 8)));
-            for (i = 0; i < ls.nspans; i++)
+            if (ls.spans_heap)
             {
-                ns[i].start = ls.spans[i].start;
-                ns[i].end = ls.spans[i].end;
-                ns[i].global_off = ls.spans[i].global_off;
+                ns = (Span*)realloc((void*)ls.spans, (size_t)newcap * (((sizeof(Span) + 7) / 8)));
+                if (ns !== (Span*)0) { ls.spans = ns; ls.scap = newcap; };
+            }
+            else
+            {
+                ns = (Span*)malloc((size_t)newcap * (((sizeof(Span) + 7) / 8)));
+                if (ns !== (Span*)0)
+                {
+                    if (ls.nspans > 0) { memcpy((void*)ns, (void*)ls.spans, (size_t)ls.nspans * (((sizeof(Span) + 7) / 8))); };
+                    ls.spans = ns;
+                    ls.spans_heap = true;
+                    ls.scap = newcap;
+                };
             };
-            if (ls.spans_heap & ls.spans !== (Span*)0) { free((void*)ls.spans); };
-            ls.spans = ns;
-            ls.spans_heap = true;
-            ls.scap = newcap;
         };
         ls.spans[ls.nspans].start = s;
         ls.spans[ls.nspans].end = e;
@@ -711,22 +712,26 @@ namespace rgsearch
     def sl_push(SpanList* l, int s, int e) -> void
     {
         Span* ni;
-        int i;
         if (l.n >= l.cap)
         {
             int newcap = l.cap * 2;
             if (newcap < 64) { newcap = 64; };
-            ni = (Span*)malloc((size_t)newcap * (((sizeof(Span) + 7) / 8)));
-            for (i = 0; i < l.n; i++)
+            if (l.items_heap)
             {
-                ni[i].start = l.items[i].start;
-                ni[i].end = l.items[i].end;
-                ni[i].global_off = l.items[i].global_off;
+                ni = (Span*)realloc((void*)l.items, (size_t)newcap * (((sizeof(Span) + 7) / 8)));
+                if (ni !== (Span*)0) { l.items = ni; l.cap = newcap; };
+            }
+            else
+            {
+                ni = (Span*)malloc((size_t)newcap * (((sizeof(Span) + 7) / 8)));
+                if (ni !== (Span*)0)
+                {
+                    if (l.n > 0) { memcpy((void*)ni, (void*)l.items, (size_t)l.n * (((sizeof(Span) + 7) / 8))); };
+                    l.items = ni;
+                    l.items_heap = true;
+                    l.cap = newcap;
+                };
             };
-            if (l.items_heap & l.items !== (Span*)0) { free((void*)l.items); };
-            l.items = ni;
-            l.items_heap = true;
-            l.cap = newcap;
         };
         l.items[l.n].start = s;
         l.items[l.n].end = e;
