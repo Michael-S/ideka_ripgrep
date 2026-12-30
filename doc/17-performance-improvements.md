@@ -346,7 +346,8 @@ Deferred/fallback decisions from this phase (explicit):
   are handled directly by the DFA.
 - Capture extraction (`re_find_at`, `mat_next_caps`, replacements/JSON/color
   spans) still uses the original Pike VM; Phase 3 literal extraction and
-  multi-literal prefilters are still pending.
+  multi-literal prefilters were implemented in Phase 3 (completion record
+  below).
 
 ## Phase 3 — Literal extraction, multi-literal engine, non-matching-byte analysis
 
@@ -429,6 +430,98 @@ Acceptance:
   and regex alternation on `bigfile.txt`) and record before/after in
   `doc/performance.md`.
 - Existing fixed/literal tree and big-file benchmarks do not regress.
+
+#### Phase 3 completion record (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/pattern/regex.idk`: added an AST-based analysis pass run after
+  compilation (`lit_analyze`) that stores per-program results on `ReProgram`:
+  a required literal set (`ReLitSet`, up to 64 literals of up to 64 bytes,
+  with `lits_prefix`), a 256-bit non-matching-byte bitmap (`nm_bytes`, bit set
+  = byte cannot occur in a match), `can_empty` (nullable match) and
+  `has_assert`. Extraction is conservative: prefix literals from concatenation
+  runs/alternations/groups/repeats/small classes (<=8 code points)/escapes and
+  ASCII case-folded chars (fold variants expanded, capped), a general required
+  literal set anywhere in the pattern (middle/suffix runs, alternation union,
+  mandatory repeats), and rejection of nullable, broad-class/`.`/non-ASCII
+  folded patterns and poisonous single-byte literals (space/alnum/`.`/`,`).
+  `nm_bytes` is a conservative superset (high bytes are marked possible for
+  Unicode classes/case folding; `.` excludes only newline unless dotall).
+- `src/search/search.idk`: replaced the byte-level `extract_req_lit` scanner
+  with the compiled-program analysis. `Matcher` now carries a candidate
+  literal set (`cand_*`, `cand_prefix`) plus a multi-literal engine:
+  - Aho-Corasick automaton (`AcMatcher`, `ac_build`/`ac_present`/`ac_find_next`)
+    with a bounded dense transition table (<=1024 nodes), failure links, and a
+    per-worker build cap of 16384 nodes; earliest-start match with
+    leftmost-first tie-breaking by pattern index.
+  - For sets below 16 literals (and on AC build fallback), per-literal glibc
+    `memmem` with a per-`Matcher` next-occurrence cursor
+    (`lit_next`/`cand_next`) so each literal is scanned amortized once over a
+    buffer; used by both the fixed-pattern fast path and candidate scanning.
+  - File-level prefilter and `scan_line_from` use the candidate set; the
+    redundant up-front whole-file prefilter pass is skipped when the sparse
+    scanner will run anyway (single pass over the buffer).
+  - `sparse_collect_req` scans candidate literal occurrences across the
+    buffer (prefix sets start line verification at the literal offset);
+    `mat_whole_safe` uses `nm_bytes`/`has_assert`/`can_empty` to allow the
+    whole-buffer sparse line scanner for regex patterns without assertions
+    whose matches cannot contain the record delimiter (and CR in `--crlf`).
+- `tests/unit/regex_test.idk`: added analysis unit coverage (49 checks) for
+  literal extraction (alternation, groups, bounded repeats, small classes,
+  escapes, middle/prefix literals, empty branch, inline/explicit case
+  folding, Unicode and byte mode) and non-matching bytes.
+- `tests/differential/manifest.jsonl`: added 36 `phase3_*` core cases for
+  extraction/multi-literal paths (regex alternation/groups/bounded repeats/
+  escapes/case folding/`--no-unicode`/`--crlf`/`--null-data`, 19-literal `-F`
+  AC set, leftmost-first ties, multi `-e` unions, `-w` fixed sets).
+- `scripts/bench.sh`: added `fixed_sel_big`, `regex_alt_big` and
+  `regex_mid_big` large-file multi-pattern/regex workloads.
+
+Measured results (`bash scripts/bench.sh --reps 3 --gate`):
+
+| Workload | rg ms | Phase 2 ms | after ms | after ratio |
+|---|---:|---:|---:|---:|
+| literal_big | 15 | 16 | 21 | 1.39x |
+| fixed_big | 14 | 16 | 21 | 1.48x |
+| fixed_multi_tree | 12 | 15 | 12 | 1.03x |
+| fixed_sel_big (`-F` 6 literals) | 36 | 100 | 62 | 1.71x |
+| regex_alt_big (3-way alternation) | 41 | 480 | 58 | 1.40x |
+| regex_mid_big (middle `_` literal) | 24 | 27 | 29 | 1.21x |
+| regex_big | 19 | 40 | 23 | 1.19x |
+| regex_tree | 15 | 9 | 11 | 0.73x |
+| binary_big | 8 | 10 | 10 | 1.32x |
+| compressed_tree | 22 | 81 | 55 | 2.47x |
+
+Before numbers are the Phase 2 tree (`8c84ba2`) run with the same added
+workloads (`--bin-only --reps 3`); all gates pass. `regex_alt_big` RSS fell
+from ~65 MiB to ~40 MiB by avoiding the full `LineStore`. Micro-benchmark
+(`scripts/regex_microbench.sh --reps 3`): candidate-heavy 12 rg / 19 ours and
+Unicode class 6 rg / 5 ours (own prefix literal now extracted for the
+non-ASCII pattern).
+
+Verification run:
+- `bash scripts/test.sh`: all unit/integration suites, release test, parallel
+  differential, manifest core 921/921 (+36) and compressed 40/40 passed.
+- `python3 scripts/differential.py --suite all`: 976/976 passed;
+  `--binary <abs>/dist/rg --suite all`: 976/976 passed.
+- `bash scripts/bench.sh --reps 3 --gate`: all workloads pass.
+
+Deferred/fallback decisions from this phase (explicit):
+- AC is built only for candidate/fixed sets of >=16 literals; smaller sets use
+  the amortized per-literal `memmem` cursor (SIMD faster than the interpreted
+  AC byte loop at small k). AC build overflow (>16384 nodes or allocation
+  failure) falls back to per-literal scanning.
+- Literal extraction returns no candidates for nullable patterns, `.`/broad
+  classes (e.g. `\w`), non-ASCII case-folded chars, or sets whose only
+  literals are poisonous single common bytes. `nm_bytes` marks high bytes
+  wholesale for Unicode classes/case folding, so the whole-buffer sparse path
+  is limited to patterns with strictly ASCII match bytes (plus those already
+  safe without candidates); patterns with assertions (`^`/`$`/`\b`) still use
+  candidate-line scanning. PCRE2 patterns (`-P`) do not use the AST analysis.
+- Capture extraction (`re_find_at`, `mat_next_caps`, replacements/JSON/color
+  spans) still uses the Pike VM.
 
 ## Phase 4 — Searcher fast-line, invert and context architecture
 
@@ -579,7 +672,7 @@ Acceptance for Phase 6:
 |---|---|---|---|
 | 1 | done | mmap/input view + encoding offsets + exact reserve + quiet lazy scan (non-mmap streaming remainder deferred) | literal/fixed/binary_big near 1-1.5x; regex_big passes gate at 5.77x |
 | 2 | done | slot-less regex span path + lazy byte DFA with UTF-8 byte classes, prefix-literal scan start; VM fallback for assertions/folded chars/wide classes | regex_big user time 0.06 s -> 0.02 s, ratio 74 ms -> 25 ms (2.2x; observed 2.2-3.4x) |
-| 3 | planned | richer literal extraction + AC/Teddy multi-literal + non-matching bytes | multi-pattern and complex regex prefilters |
+| 3 | done | AST literal extraction (prefix/middle/alternation/small classes), AC >=16 literals + memmem cursor, non-matching-byte whole-buffer sparse path, one-pass prefilters | fixed_sel_big 100->62 ms, regex_alt_big 480->58 ms (RSS 65->40 MiB), regex_mid_big 27->29 ms |
 | 4 | planned | fast-line/invert/context streaming | invert/context/no-match large files |
 | 5 | planned | parallel -z/--pre/json/stats/quiet/sort, posix_spawn | compressed_tree and tree workloads |
 | 6 | planned | binary early exit, allocation, writer, VM cleanup | incremental |

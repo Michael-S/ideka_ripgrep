@@ -268,6 +268,107 @@ def span_count(byte* pat, byte* text, int want, byte* msg) -> int
     return 0;
 };
 
+def analysis_check(byte* pat, int want_n, int want_prefix, int want_empty, int want_assert, bool ci, bool uni, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    byte[512] err;
+    int got_n;
+    int got_prefix;
+    opt_default(@o);
+    o.case_insensitive = ci;
+    o.unicode = uni;
+    if (!do_compile(@p, pat, @o, @err[0])) { return fail(msg); };
+    got_n = 0;
+    got_prefix = 0;
+    if (p.lits !== (ReLitSet*)0)
+    {
+        got_n = p.lits.n;
+        if (p.lits_prefix) { got_prefix = 1; } else { got_prefix = 2; };
+    };
+    if (got_n !== want_n | got_prefix !== want_prefix |
+        (p.can_empty ? 1 : 0) !== want_empty | (p.has_assert ? 1 : 0) !== want_assert)
+    {
+        println("analysis mismatch: ");
+        println(pat);
+        println(got_n);
+        println(want_n);
+        re_free(@p);
+        return fail(msg);
+    };
+    re_free(@p);
+    return 0;
+};
+
+def lit_has(byte* pat, byte* want, bool ci, bool uni, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    byte[512] err;
+    int i;
+    int j;
+    int wl;
+    bool found;
+    bool eq;
+    opt_default(@o);
+    o.case_insensitive = ci;
+    o.unicode = uni;
+    if (!do_compile(@p, pat, @o, @err[0])) { return fail(msg); };
+    if (p.lits == (ReLitSet*)0)
+    {
+        re_free(@p);
+        println("no literal set: ");
+        println(pat);
+        return fail(msg);
+    };
+    wl = slen(want);
+    found = false;
+    for (i = 0; i < p.lits.n; i++)
+    {
+        if (p.lits.lens[i] == wl)
+        {
+            eq = true;
+            for (j = 0; j < wl; j++)
+            {
+                if (p.lits.buf[p.lits.offs[i] + j] !== want[j]) { eq = false; break; };
+            };
+            if (eq) { found = true; break; };
+        };
+    };
+    re_free(@p);
+    if (!found)
+    {
+        println("missing literal: ");
+        println(want);
+        println(pat);
+        return fail(msg);
+    };
+    return 0;
+};
+
+def nm_check(byte* pat, int b, bool want_cannot, bool uni, byte* msg) -> int
+{
+    ReProgram p;
+    ReOptions o;
+    byte[512] err;
+    int bit;
+    bool cannot;
+    opt_default(@o);
+    o.unicode = uni;
+    if (!do_compile(@p, pat, @o, @err[0])) { return fail(msg); };
+    bit = (int)p.nm_bytes[b >> 3];
+    cannot = (bit `& (1 << (b `& 7))) !== 0;
+    re_free(@p);
+    if (cannot !== want_cannot)
+    {
+        println("nm mismatch: ");
+        println(pat);
+        println(b);
+        return fail(msg);
+    };
+    return 0;
+};
+
 def main() -> int
 {
     ReProgram p;
@@ -546,6 +647,59 @@ def main() -> int
     re_free(@p);
     // Empty pattern / empty haystack on the fast path.
     rc = span_first_is("\0", "", 0, 0, true, "dfa empty pattern"); if (rc !== 0) { return rc; };
+
+    // Phase 3 literal extraction and non-matching-byte analysis.
+    rc = analysis_check("abc\0", 1, 1, 0, 0, false, true, "analysis literal"); if (rc !== 0) { return rc; };
+    rc = lit_has("abc\0", "abc\0", false, true, "lit literal"); if (rc !== 0) { return rc; };
+    rc = analysis_check("foo|bar\0", 2, 1, 0, 0, false, true, "analysis alternation"); if (rc !== 0) { return rc; };
+    rc = lit_has("foo|bar\0", "foo\0", false, true, "lit alt foo"); if (rc !== 0) { return rc; };
+    rc = lit_has("foo|bar\0", "bar\0", false, true, "lit alt bar"); if (rc !== 0) { return rc; };
+    rc = analysis_check("(?:ab|ba)z\0", 2, 1, 0, 0, false, true, "analysis group alt concat"); if (rc !== 0) { return rc; };
+    rc = lit_has("(?:ab|ba)z\0", "abz\0", false, true, "lit group abz"); if (rc !== 0) { return rc; };
+    rc = lit_has("(?:ab|ba)z\0", "baz\0", false, true, "lit group baz"); if (rc !== 0) { return rc; };
+    rc = analysis_check("a{2,3}b\0", 1, 1, 0, 0, false, true, "analysis bounded repeat"); if (rc !== 0) { return rc; };
+    rc = lit_has("a{2,3}b\0", "aa\0", false, true, "lit bounded repeat"); if (rc !== 0) { return rc; };
+    rc = analysis_check("[bf]oo\0", 2, 1, 0, 0, false, true, "analysis small class"); if (rc !== 0) { return rc; };
+    rc = lit_has("[bf]oo\0", "boo\0", false, true, "lit small class boo"); if (rc !== 0) { return rc; };
+    rc = lit_has("[bf]oo\0", "foo\0", false, true, "lit small class foo"); if (rc !== 0) { return rc; };
+    rc = analysis_check("\\x66oo\0", 1, 1, 0, 0, false, true, "analysis escape"); if (rc !== 0) { return rc; };
+    rc = lit_has("\\x66oo\0", "foo\0", false, true, "lit escape"); if (rc !== 0) { return rc; };
+    rc = analysis_check("\\bfoo\\b\0", 1, 1, 0, 1, false, true, "analysis assertion"); if (rc !== 0) { return rc; };
+    rc = lit_has("\\bfoo\\b\0", "foo\0", false, true, "lit assertion"); if (rc !== 0) { return rc; };
+    rc = analysis_check("^foo$\0", 1, 1, 0, 1, false, true, "analysis anchors"); if (rc !== 0) { return rc; };
+    rc = analysis_check("a*\0", 0, 0, 1, 0, false, true, "analysis nullable"); if (rc !== 0) { return rc; };
+    rc = analysis_check("foo|\0", 0, 0, 1, 0, false, true, "analysis empty branch"); if (rc !== 0) { return rc; };
+    rc = analysis_check("a?\0", 0, 0, 1, 0, false, true, "analysis optional"); if (rc !== 0) { return rc; };
+    rc = analysis_check("[a-z]+_[a-z]+[0-9]+\0", 1, 2, 0, 0, false, true, "analysis middle literal"); if (rc !== 0) { return rc; };
+    rc = lit_has("[a-z]+_[a-z]+[0-9]+\0", "_\0", false, true, "lit middle literal"); if (rc !== 0) { return rc; };
+    rc = analysis_check("needle_[a-z]+[0-9]+\0", 1, 1, 0, 0, false, true, "analysis prefix literal"); if (rc !== 0) { return rc; };
+    rc = lit_has("needle_[a-z]+[0-9]+\0", "needle_\0", false, true, "lit needle prefix"); if (rc !== 0) { return rc; };
+    rc = analysis_check("foo.*bar\0", 1, 1, 0, 0, false, true, "analysis dot gap"); if (rc !== 0) { return rc; };
+    rc = lit_has("foo.*bar\0", "foo\0", false, true, "lit dot gap"); if (rc !== 0) { return rc; };
+    rc = analysis_check("\\w+\0", 0, 0, 0, 0, false, true, "analysis broad class"); if (rc !== 0) { return rc; };
+    rc = analysis_check(".\0", 0, 0, 0, 0, false, true, "analysis dot"); if (rc !== 0) { return rc; };
+    rc = analysis_check("(foo|bar)baz\0", 2, 1, 0, 0, false, true, "analysis alt concat"); if (rc !== 0) { return rc; };
+    rc = lit_has("(foo|bar)baz\0", "foobaz\0", false, true, "lit foobaz"); if (rc !== 0) { return rc; };
+    rc = lit_has("(foo|bar)baz\0", "barbaz\0", false, true, "lit barbaz"); if (rc !== 0) { return rc; };
+    rc = analysis_check("(foo|bar)+\0", 2, 1, 0, 0, false, true, "analysis repeat alt"); if (rc !== 0) { return rc; };
+    rc = lit_has("(foo|bar)+\0", "bar\0", false, true, "lit repeat alt"); if (rc !== 0) { return rc; };
+    rc = analysis_check("(?i)ab\0", 4, 1, 0, 0, false, true, "analysis inline ci"); if (rc !== 0) { return rc; };
+    rc = lit_has("(?i)ab\0", "aB\0", false, true, "lit inline ci aB"); if (rc !== 0) { return rc; };
+    rc = analysis_check("ab\0", 4, 1, 0, 0, true, true, "analysis ci option"); if (rc !== 0) { return rc; };
+    rc = lit_has("ab\0", "AB\0", true, true, "lit ci option AB"); if (rc !== 0) { return rc; };
+    rc = analysis_check("é\0", 1, 1, 0, 0, false, true, "analysis unicode literal"); if (rc !== 0) { return rc; };
+    rc = analysis_check("é\0", 1, 1, 0, 0, false, false, "analysis byte literal"); if (rc !== 0) { return rc; };
+    rc = nm_check("needle_[a-z]+[0-9]+\0", 10, true, true, "nm prefix newline"); if (rc !== 0) { return rc; };
+    rc = nm_check("needle_[a-z]+[0-9]+\0", 65, true, true, "nm prefix upper"); if (rc !== 0) { return rc; };
+    rc = nm_check("needle_[a-z]+[0-9]+\0", 110, false, true, "nm prefix n"); if (rc !== 0) { return rc; };
+    rc = nm_check(".\0", 10, true, true, "nm dot newline"); if (rc !== 0) { return rc; };
+    rc = nm_check(".\0", 97, false, true, "nm dot a"); if (rc !== 0) { return rc; };
+    rc = nm_check("(?s).\0", 10, false, true, "nm dotall newline"); if (rc !== 0) { return rc; };
+    rc = nm_check("[^a]\0", 10, false, true, "nm negated newline"); if (rc !== 0) { return rc; };
+    rc = nm_check("\\w+\0", 10, true, true, "nm word newline"); if (rc !== 0) { return rc; };
+    rc = nm_check("[a-z]+\0", 13, true, true, "nm class CR"); if (rc !== 0) { return rc; };
+    rc = nm_check("abc\0", 10, true, false, "nm bytes newline"); if (rc !== 0) { return rc; };
+    rc = nm_check("é\0", 10, true, true, "nm unicode newline"); if (rc !== 0) { return rc; };
 
     println("regex tests passed");
     return 0;

@@ -85,6 +85,11 @@ differential suite, `scripts/test.sh` and the benchmark gate against
 `dist/rg`); see the completion record in `doc/16-packaging-and-release.md`
 and the release summary in `doc/usage.md` / `README.md`.
 
+Follow-up performance work from `doc/17-performance-improvements.md`:
+phases 1 (mmap/input view), 2 (slot-less regex span path + lazy byte DFA) and
+3 (AST literal extraction, multi-literal engine, non-matching-byte analysis)
+are implemented; phases 4–6 remain planned.
+
 ## Global definition of done
 
 A step is complete only when:

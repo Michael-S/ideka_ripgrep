@@ -168,6 +168,50 @@ namespace rgsearch
         int scap;
     };
 
+    // Phase 3 Aho-Corasick automaton over the active literal set (fixed
+    // patterns or extracted required literals). Built once per Matcher;
+    // falls back to per-literal memmem when a set is too large to build.
+    #def AC_MAX_NODES 16384;
+
+    struct AcNode
+    {
+        int first_edge;
+        int fail;
+        int out_head;
+    };
+
+    struct AcEdge
+    {
+        int ch;
+        int child;
+        int next;
+    };
+
+    struct AcOut
+    {
+        int pid;
+        int next;
+    };
+
+    struct AcMatcher
+    {
+        AcNode* nodes;
+        int nnodes;
+        AcEdge* edges;
+        int nedges;
+        AcOut* outs;
+        int nouts;
+        int* pat_len;
+        int npat;
+        int max_len;
+        int* trans;
+        int use_trans;
+        int* has_out;
+        int[256] root_next;
+    };
+
+    #def AC_MAX_TRANS_NODES 1024;
+
     struct Matcher
     {
         bool is_pcre;
@@ -185,9 +229,24 @@ namespace rgsearch
         int n_lits;
         byte** lit_ptrs;
         int* lit_lens;
-        byte* req_lit;
-        int req_lit_len;
-        bool req_lit_prefix;
+        // Phase 3 required-literal candidate set extracted from the regex
+        // analysis (every match contains at least one candidate).
+        int cand_n;
+        byte** cand_ptrs;
+        int* cand_lens;
+        bool cand_prefix;
+        bool cand_valid;
+        int* cand_next;
+        byte* cand_hay;
+        int cand_hay_len;
+        int cand_last_start;
+        AcMatcher ac;
+        bool ac_ok;
+        // Per-literal next-occurrence cursor for the fixed-pattern fast path.
+        int* lit_next;
+        byte* lit_hay;
+        int lit_hay_len;
+        int lit_last_start;
         ReProgram re;
         PcreProgram pcre;
     };
@@ -687,158 +746,329 @@ namespace rgsearch
         return true;
     };
 
-    // Conservative required-literal extraction for a non-fixed regex.
-    // Returns a literal substring that every match must contain, or 0 when
-    // the pattern uses constructs we do not analyze (groups, alternation,
-    // counted/hex/unicode escapes, non-ASCII). Because required literals can
-    // only reject haystacks that contain no match, a wrong answer here would
-    // change match results; the scanner therefore only accepts constructs
-    // whose necessity is obvious.
-    def extract_req_lit(byte* pat, int n, byte* out, int cap) -> int
+    // ------------------------------------------------------------------
+    // Phase 3 multi-literal engine: Aho-Corasick over the active literal set
+    // ------------------------------------------------------------------
+
+    def ac_init(AcMatcher* a) -> void
     {
-        int i = 0;
-        int cur_len = 0;
-        int best_len = 0;
-        int k;
-        byte[256] cur;
-        byte[256] best;
-        byte c;
-        byte nx;
-        bool last_atom_lit = false;
-        bool last_was_quant = false;
-        if (cap > 256) { cap = 256; };
-        if (cap <= 0) { return 0; };
-        while (i < n)
+        int i;
+        a.nodes = (AcNode*)0;
+        a.nnodes = 0;
+        a.edges = (AcEdge*)0;
+        a.nedges = 0;
+        a.outs = (AcOut*)0;
+        a.nouts = 0;
+        a.pat_len = (int*)0;
+        a.npat = 0;
+        a.max_len = 0;
+        a.trans = (int*)0;
+        a.use_trans = 0;
+        a.has_out = (int*)0;
+        for (i = 0; i < 256; i++) { a.root_next[i] = -1; };
+    };
+
+    def ac_free(AcMatcher* a) -> void
+    {
+        if (a.nodes !== (AcNode*)0) { ffree((void*)a.nodes); };
+        if (a.edges !== (AcEdge*)0) { ffree((void*)a.edges); };
+        if (a.outs !== (AcOut*)0) { ffree((void*)a.outs); };
+        if (a.pat_len !== (int*)0) { ffree((void*)a.pat_len); };
+        if (a.trans !== (int*)0) { ffree((void*)a.trans); };
+        if (a.has_out !== (int*)0) { ffree((void*)a.has_out); };
+        ac_init(a);
+    };
+
+    def ac_find_edge(AcMatcher* a, int node, int ch) -> int
+    {
+        int e;
+        e = a.nodes[node].first_edge;
+        while (e >= 0)
         {
-            c = pat[i];
-            if (c >= (byte)128) { return 0; };
-            if (c == (byte)'(' | c == (byte)')' | c == (byte)'|' | c == (byte)'}' | c == (byte)']') { return 0; };
-            if (c == (byte)'[')
+            if (a.edges[e].ch == ch) { return e; };
+            e = a.edges[e].next;
+        };
+        return -1;
+    };
+
+    def ac_add_edge(AcMatcher* a, int node, int ch, int child) -> void
+    {
+        int e;
+        e = a.nedges;
+        a.nedges = e + 1;
+        a.edges[e].ch = ch;
+        a.edges[e].child = child;
+        a.edges[e].next = a.nodes[node].first_edge;
+        a.nodes[node].first_edge = e;
+    };
+
+    def ac_build(AcMatcher* a, byte** ptrs, int* lens, int n) -> bool
+    {
+        int i;
+        int j;
+        int total;
+        int node;
+        int child;
+        int e;
+        int e2;
+        int ch;
+        int o;
+        int head;
+        int tail;
+        int u;
+        int v;
+        int f;
+        int nxt;
+        int* q;
+        ac_init(a);
+        if (n < 2) { return false; };
+        total = 0;
+        for (i = 0; i < n; i++)
+        {
+            if (lens[i] <= 0) { return false; };
+            total = total + lens[i];
+            if (lens[i] > a.max_len) { a.max_len = lens[i]; };
+        };
+        if (total <= 0 | total + 1 > AC_MAX_NODES) { return false; };
+        a.nodes = (AcNode*)fmalloc((size_t)((sizeof(AcNode) / 8) * (total + 1)));
+        a.edges = (AcEdge*)fmalloc((size_t)((sizeof(AcEdge) / 8) * total));
+        a.outs = (AcOut*)fmalloc((size_t)((sizeof(AcOut) / 8) * n));
+        a.pat_len = (int*)fmalloc((size_t)((sizeof(int) / 8) * n));
+        if (a.nodes == (AcNode*)0 | a.edges == (AcEdge*)0 | a.outs == (AcOut*)0 | a.pat_len == (int*)0)
+        {
+            ac_free(a);
+            return false;
+        };
+        a.npat = n;
+        for (i = 0; i < n; i++) { a.pat_len[i] = lens[i]; };
+        a.nnodes = 1;
+        a.nodes[0].first_edge = -1;
+        a.nodes[0].fail = 0;
+        a.nodes[0].out_head = -1;
+        for (i = 0; i < n; i++)
+        {
+            node = 0;
+            for (j = 0; j < lens[i]; j++)
             {
-                int j = i + 1;
-                bool closed = false;
-                if (cur_len > best_len)
+                ch = (int)ptrs[i][j];
+                e = ac_find_edge(a, node, ch);
+                if (e < 0)
                 {
-                    for (k = 0; k < cur_len; k++) { best[k] = cur[k]; };
-                    best_len = cur_len;
-                };
-                cur_len = 0;
-                if (j < n & pat[j] == (byte)'^') { j++; };
-                if (j < n & pat[j] == (byte)']') { j++; };
-                while (j < n)
+                    child = a.nnodes;
+                    a.nnodes = child + 1;
+                    a.nodes[child].first_edge = -1;
+                    a.nodes[child].fail = 0;
+                    a.nodes[child].out_head = -1;
+                    ac_add_edge(a, node, ch, child);
+                    if (node == 0) { a.root_next[ch] = child; };
+                    node = child;
+                }
+                else
                 {
-                    if (pat[j] == (byte)'\\') { j = j + 2; continue; };
-                    if (pat[j] == (byte)']') { closed = true; j++; break; };
-                    j++;
+                    node = a.edges[e].child;
                 };
-                if (!closed | j > n) { return 0; };
-                last_atom_lit = false;
-                last_was_quant = false;
-                i = j;
-                continue;
             };
-            if (c == (byte)'{')
+            o = a.nouts;
+            a.nouts = o + 1;
+            a.outs[o].pid = i;
+            a.outs[o].next = a.nodes[node].out_head;
+            a.nodes[node].out_head = o;
+        };
+        q = (int*)fmalloc((size_t)((sizeof(int) / 8) * a.nnodes));
+        if (q == (int*)0) { ac_free(a); return false; };
+        head = 0;
+        tail = 0;
+        e = a.nodes[0].first_edge;
+        while (e >= 0)
+        {
+            child = a.edges[e].child;
+            a.nodes[child].fail = 0;
+            q[tail] = child;
+            tail++;
+            e = a.edges[e].next;
+        };
+        while (head < tail)
+        {
+            u = q[head];
+            head++;
+            e = a.nodes[u].first_edge;
+            while (e >= 0)
             {
-                int j = i + 1;
-                int minv = 0;
-                bool any_digit = false;
-                bool comma = false;
-                bool valid = true;
-                while (j < n & pat[j] !== (byte)'}')
+                ch = a.edges[e].ch;
+                v = a.edges[e].child;
+                f = a.nodes[u].fail;
+                nxt = 0;
+                while (true)
                 {
-                    byte q = pat[j];
-                    if (q >= (byte)'0' & q <= (byte)'9')
+                    if (f == 0)
                     {
-                        if (!comma & minv < 100000) { minv = minv * 10 + (int)(q - (byte)'0'); };
-                        any_digit = true;
-                    }
-                    elif (q == (byte)',')
-                    {
-                        comma = true;
-                    }
-                    else
-                    {
-                        valid = false;
+                        nxt = a.root_next[ch];
+                        if (nxt < 0) { nxt = 0; };
+                        break;
                     };
-                    j++;
-                };
-                if (j >= n | !valid | !any_digit) { return 0; };
-                j++;
-                if (last_atom_lit & !last_was_quant)
-                {
-                    if (minv == 0 & cur_len > 0) { cur_len--; };
-                };
-                last_was_quant = true;
-                i = j;
-                continue;
-            };
-            if (c == (byte)'\\')
-            {
-                if (i + 1 >= n) { return 0; };
-                nx = pat[i + 1];
-                if ((nx >= (byte)'a' & nx <= (byte)'z') | (nx >= (byte)'A' & nx <= (byte)'Z') | (nx >= (byte)'0' & nx <= (byte)'9'))
-                {
-                    if (nx == (byte)'x' | nx == (byte)'u' | nx == (byte)'U' | nx == (byte)'p' | nx == (byte)'P' | nx == (byte)'Q' | nx == (byte)'E') { return 0; };
-                    if (cur_len > best_len)
+                    e2 = ac_find_edge(a, f, ch);
+                    if (e2 >= 0)
                     {
-                        for (k = 0; k < cur_len; k++) { best[k] = cur[k]; };
-                        best_len = cur_len;
+                        nxt = a.edges[e2].child;
+                        break;
                     };
-                    cur_len = 0;
-                    last_atom_lit = false;
-                    last_was_quant = false;
-                    i = i + 2;
-                    continue;
+                    f = a.nodes[f].fail;
                 };
-                if (nx >= (byte)128) { return 0; };
-                if (cur_len >= 256) { return 0; };
-                cur[cur_len] = nx;
-                cur_len++;
-                last_atom_lit = true;
-                last_was_quant = false;
-                i = i + 2;
-                continue;
+                a.nodes[v].fail = nxt;
+                q[tail] = v;
+                tail++;
+                e = a.edges[e].next;
             };
-            if (c == (byte)'*' | c == (byte)'?' | c == (byte)'+')
+        };
+        a.has_out = (int*)fmalloc((size_t)((sizeof(int) / 8) * a.nnodes));
+        if (a.has_out == (int*)0) { ffree((void*)q); ac_free(a); return false; };
+        if (a.nodes[0].out_head >= 0) { a.has_out[0] = 1; } else { a.has_out[0] = 0; };
+        for (i = 0; i < tail; i++)
+        {
+            u = q[i];
+            v = a.has_out[a.nodes[u].fail];
+            if (a.nodes[u].out_head >= 0) { v = 1; };
+            a.has_out[u] = v;
+        };
+        if (a.nnodes <= AC_MAX_TRANS_NODES)
+        {
+            a.trans = (int*)fmalloc((size_t)((sizeof(int) / 8) * (a.nnodes * 256)));
+            if (a.trans == (int*)0) { ffree((void*)q); ac_free(a); return false; };
+            for (ch = 0; ch < 256; ch++)
             {
-                if (last_atom_lit & !last_was_quant)
-                {
-                    if ((c == (byte)'*' | c == (byte)'?') & cur_len > 0) { cur_len--; };
-                };
-                last_was_quant = true;
-                i++;
-                continue;
+                if (a.root_next[ch] >= 0) { a.trans[ch] = a.root_next[ch]; } else { a.trans[ch] = 0; };
             };
-            if (c == (byte)'.' | c == (byte)'^' | c == (byte)'$')
+            for (i = 0; i < tail; i++)
             {
-                if (cur_len > best_len)
+                u = q[i];
+                f = a.nodes[u].fail;
+                for (ch = 0; ch < 256; ch++)
                 {
-                    for (k = 0; k < cur_len; k++) { best[k] = cur[k]; };
-                    best_len = cur_len;
+                    e2 = ac_find_edge(a, u, ch);
+                    if (e2 >= 0) { a.trans[u * 256 + ch] = a.edges[e2].child; }
+                    else { a.trans[u * 256 + ch] = a.trans[f * 256 + ch]; };
                 };
-                cur_len = 0;
-                last_atom_lit = false;
-                last_was_quant = false;
-                i++;
-                continue;
             };
-            if (cur_len >= 256) { return 0; };
-            cur[cur_len] = c;
-            cur_len++;
-            last_atom_lit = true;
-            last_was_quant = false;
+            a.use_trans = 1;
+        };
+        ffree((void*)q);
+        return true;
+    };
+
+    def ac_step(AcMatcher* a, int state, int ch) -> int
+    {
+        int e;
+        int f;
+        if (a.use_trans) { return a.trans[state * 256 + ch]; };
+        while (true)
+        {
+            if (state == 0)
+            {
+                if (a.root_next[ch] >= 0) { return a.root_next[ch]; };
+                return 0;
+            };
+            e = ac_find_edge(a, state, ch);
+            if (e >= 0) { return a.edges[e].child; };
+            f = a.nodes[state].fail;
+            state = f;
+        };
+        return 0;
+    };
+
+    def ac_present(AcMatcher* a, byte* hay, int len) -> bool
+    {
+        int state = 0;
+        int i = 0;
+        int ch;
+        int t;
+        if (a.use_trans)
+        {
+            while (i < len)
+            {
+                ch = (int)hay[i];
+                state = a.trans[state * 256 + ch];
+                if (state !== 0 & a.has_out[state] !== 0) { return true; };
+                i++;
+            };
+            return false;
+        };
+        while (i < len)
+        {
+            ch = (int)hay[i];
+            state = ac_step(a, state, ch);
+            t = state;
+            while (t !== 0)
+            {
+                if (a.nodes[t].out_head >= 0) { return true; };
+                t = a.nodes[t].fail;
+            };
             i++;
         };
-        if (cur_len > best_len)
+        return false;
+    };
+
+    // Earliest-start occurrence at or after start; ties broken by the lower
+    // pattern index (leftmost-first alternation order).
+    def ac_find_next(AcMatcher* a, byte* hay, int len, int start, int* out_pos, int* out_len, int* out_pid) -> bool
+    {
+        int state = 0;
+        int i;
+        int ch;
+        int t;
+        int o;
+        int pid;
+        int pl;
+        int s;
+        int best_s = -1;
+        int best_len = 0;
+        int best_pid = 0;
+        if (start < 0) { start = 0; };
+        if (start > len) { return false; };
+        i = start;
+        while (i < len)
         {
-            for (k = 0; k < cur_len; k++) { best[k] = cur[k]; };
-            best_len = cur_len;
+            ch = (int)hay[i];
+            if (a.use_trans)
+            {
+                state = a.trans[state * 256 + ch];
+            }
+            else
+            {
+                state = ac_step(a, state, ch);
+            };
+            if (state !== 0 & a.has_out[state] !== 0)
+            {
+                t = state;
+                while (t !== 0)
+                {
+                    o = a.nodes[t].out_head;
+                    while (o >= 0)
+                    {
+                        pid = a.outs[o].pid;
+                        pl = a.pat_len[pid];
+                        s = i - pl + 1;
+                        if (s >= start)
+                        {
+                            if (best_s < 0 | s < best_s | (s == best_s & pid < best_pid))
+                            {
+                                best_s = s;
+                                best_len = pl;
+                                best_pid = pid;
+                            };
+                        };
+                        o = a.outs[o].next;
+                    };
+                    t = a.nodes[t].fail;
+                };
+            };
+            if (best_s >= 0 & i - a.max_len + 1 > best_s) { break; };
+            i++;
         };
-        if (best_len <= 0) { return 0; };
-        if (best_len > cap) { best_len = cap; };
-        for (k = 0; k < best_len; k++) { out[k] = best[k]; };
-        out[best_len] = (byte)0;
-        return best_len;
+        if (best_s < 0) { return false; };
+        *out_pos = best_s;
+        *out_len = best_len;
+        *out_pid = best_pid;
+        return true;
     };
 
     def mat_store_lits(Matcher* m, Options* o) -> bool
@@ -866,31 +1096,160 @@ namespace rgsearch
         };
         m.n_lits = n;
         m.lit_fast = true;
+        m.lit_next = (int*)fmalloc((size_t)n * (size_t)4);
+        m.lit_hay = (byte*)0;
+        m.lit_hay_len = -1;
+        m.lit_last_start = -1;
+        if (n >= 16)
+        {
+            m.ac_ok = ac_build(@m.ac, m.lit_ptrs, m.lit_lens, n);
+        };
         return true;
     };
 
-    def mat_store_req(Matcher* m, byte* src, int len, bool is_prefix) -> void
-    {
-        int j;
-        byte* copy;
-        if (len <= 0) { return; };
-        copy = (byte*)fmalloc((size_t)(len + 1));
-        if (copy == (byte*)0) { return; };
-        for (j = 0; j < len; j++) { copy[j] = src[j]; };
-        copy[len] = (byte)0;
-        m.req_lit = copy;
-        m.req_lit_len = len;
-        m.req_lit_prefix = is_prefix;
-    };
-
-    def mat_lit_is_prefix(byte* pat, int plen, byte* lit, int ll) -> bool
+    def mat_cand_free(Matcher* m) -> void
     {
         int i;
-        if (ll <= 0 | ll > plen) { return false; };
-        for (i = 0; i < ll; i++)
+        if (m.cand_ptrs !== (byte**)0)
         {
-            if (pat[i] !== lit[i]) { return false; };
+            for (i = 0; i < m.cand_n; i++)
+            {
+                if (m.cand_ptrs[i] !== (byte*)0) { ffree((void*)m.cand_ptrs[i]); };
+            };
+            ffree((void*)m.cand_ptrs);
         };
+        if (m.cand_lens !== (int*)0) { ffree((void*)m.cand_lens); };
+        if (m.cand_next !== (int*)0) { ffree((void*)m.cand_next); };
+        m.cand_ptrs = (byte**)0;
+        m.cand_lens = (int*)0;
+        m.cand_next = (int*)0;
+        m.cand_hay = (byte*)0;
+        m.cand_hay_len = -1;
+        m.cand_last_start = -1;
+        m.cand_n = 0;
+        m.cand_prefix = false;
+        m.cand_valid = false;
+    };
+
+    // Copies the compiled regex analysis literal set into the Matcher and
+    // builds the multi-literal automaton for sets of two or more literals.
+    def mat_setup_cand(Matcher* m, Options* o) -> void
+    {
+        ReLitSet* ls;
+        int i;
+        int j;
+        int len;
+        byte* copy;
+        ls = m.re.lits;
+        if (ls == (ReLitSet*)0) { return; };
+        if (ls.n <= 0) { return; };
+        m.cand_ptrs = (byte**)fmalloc((size_t)ls.n * (size_t)8);
+        m.cand_lens = (int*)fmalloc((size_t)ls.n * (size_t)4);
+        if (m.cand_ptrs == (byte**)0 | m.cand_lens == (int*)0) { mat_cand_free(m); return; };
+        m.cand_n = 0;
+        for (i = 0; i < ls.n; i++)
+        {
+            len = ls.lens[i];
+            copy = (byte*)fmalloc((size_t)(len + 1));
+            if (copy == (byte*)0) { mat_cand_free(m); return; };
+            for (j = 0; j < len; j++) { copy[j] = ls.buf[ls.offs[i] + j]; };
+            copy[len] = (byte)0;
+            m.cand_ptrs[i] = copy;
+            m.cand_lens[i] = len;
+            m.cand_n = i + 1;
+        };
+        m.cand_prefix = m.re.lits_prefix;
+        m.cand_valid = true;
+        m.cand_next = (int*)fmalloc((size_t)ls.n * (size_t)4);
+        m.cand_hay = (byte*)0;
+        m.cand_hay_len = -1;
+        m.cand_last_start = -1;
+        if (ls.n >= 16)
+        {
+            m.ac_ok = ac_build(@m.ac, m.cand_ptrs, m.cand_lens, ls.n);
+        };
+    };
+
+    def mat_cand_present(Matcher* m, byte* hay, int len) -> bool
+    {
+        int i;
+        if (!m.cand_valid | m.cand_n <= 0) { return false; };
+        if (m.cand_n >= 2 & m.ac_ok) { return ac_present(@m.ac, hay, len); };
+        for (i = 0; i < m.cand_n; i++)
+        {
+            if (rgbuf::mem_find_literal(hay, len, m.cand_ptrs[i], m.cand_lens[i]) >= 0) { return true; };
+        };
+        return false;
+    };
+
+    def mat_cand_find(Matcher* m, byte* hay, int len, int start, int* pos, int* plen) -> bool
+    {
+        int i;
+        int rel;
+        int abs_pos;
+        int best_abs = -1;
+        int best_len = 0;
+        int apos;
+        int alen;
+        int apid;
+        if (!m.cand_valid | m.cand_n <= 0) { return false; };
+        if (start < 0) { start = 0; };
+        if (start > len) { return false; };
+        if (m.cand_n >= 16 & m.ac_ok)
+        {
+            if (!ac_find_next(@m.ac, hay, len, start, @apos, @alen, @apid)) { return false; };
+            *pos = apos;
+            *plen = alen;
+            return true;
+        };
+        if (m.cand_next == (int*)0)
+        {
+            for (i = 0; i < m.cand_n; i++)
+            {
+                rel = rgbuf::mem_find_literal(hay + start, len - start, m.cand_ptrs[i], m.cand_lens[i]);
+                if (rel >= 0)
+                {
+                    abs_pos = start + rel;
+                    if (best_abs < 0 | abs_pos < best_abs)
+                    {
+                        best_abs = abs_pos;
+                        best_len = m.cand_lens[i];
+                    };
+                };
+            };
+            if (best_abs < 0) { return false; };
+            *pos = best_abs;
+            *plen = best_len;
+            return true;
+        };
+        if (m.cand_hay !== hay | m.cand_hay_len !== len | start <= 0 | start < m.cand_last_start)
+        {
+            for (i = 0; i < m.cand_n; i++) { m.cand_next[i] = -1; };
+            m.cand_hay = hay;
+            m.cand_hay_len = len;
+        };
+        m.cand_last_start = start;
+        for (i = 0; i < m.cand_n; i++)
+        {
+            rel = m.cand_next[i];
+            if (rel < start)
+            {
+                rel = rgbuf::mem_find_literal(hay + start, len - start, m.cand_ptrs[i], m.cand_lens[i]);
+                if (rel >= 0) { rel = start + rel; } else { rel = len + 1; };
+                m.cand_next[i] = rel;
+            };
+            if (rel <= len)
+            {
+                if (best_abs < 0 | rel < best_abs)
+                {
+                    best_abs = rel;
+                    best_len = m.cand_lens[i];
+                };
+            };
+        };
+        if (best_abs < 0) { return false; };
+        *pos = best_abs;
+        *plen = best_len;
         return true;
     };
 
@@ -904,8 +1263,6 @@ namespace rgsearch
         bool wordx;
         byte* pat;
         int plen;
-        byte[256] tmp;
-        int rl;
         if (m.is_pcre) { return; };
         if (o.case_mode == 2) { return; }; // explicit -i
         for (i = 0; i < n; i++)
@@ -914,9 +1271,13 @@ namespace rgsearch
             if (o.patterns[i][0] == (byte)0) { all_nonempty = false; };
             if (mat_has_upper(o.patterns[i])) { any_upper = true; };
         };
-        if (!all_ascii) { return; };
         if (o.case_mode == 3 & !any_upper) { return; }; // smart-case => insensitive
         wordx = o.word_regexp | o.line_regexp;
+        if (!all_ascii)
+        {
+            mat_setup_cand(m, o);
+            return;
+        };
         if (o.fixed_strings)
         {
             if (all_nonempty & !wordx)
@@ -924,29 +1285,26 @@ namespace rgsearch
                 mat_store_lits(m, o);
                 return;
             };
-            if (n == 1 & all_nonempty)
-            {
-                plen = s_len(o.patterns[0]);
-                mat_store_req(m, o.patterns[0], plen, true);
-            };
+            mat_setup_cand(m, o);
             return;
         };
-        if (n !== 1) { return; }; // alternation: no single required literal
-        pat = o.patterns[0];
-        plen = s_len(pat);
-        if (plen <= 0) { return; };
-        if (mat_is_plain_literal(pat))
+        if (n == 1)
         {
-            if (!wordx)
+            pat = o.patterns[0];
+            plen = s_len(pat);
+            if (plen <= 0) { return; };
+            if (mat_is_plain_literal(pat))
             {
-                mat_store_lits(m, o);
+                if (!wordx)
+                {
+                    mat_store_lits(m, o);
+                    return;
+                };
+                mat_setup_cand(m, o);
                 return;
             };
-            mat_store_req(m, pat, plen, true);
-            return;
         };
-        rl = extract_req_lit(pat, plen, @tmp[0], 256);
-        if (rl > 0) { mat_store_req(m, @tmp[0], rl, mat_lit_is_prefix(pat, plen, @tmp[0], rl)); };
+        mat_setup_cand(m, o);
     };
 
     def mat_lit_find(Matcher* m, byte* hay, int len, int start, Span* out) -> bool
@@ -956,17 +1314,59 @@ namespace rgsearch
         int abs_pos;
         int best_abs = -1;
         int best_len = 0;
+        int apos;
+        int alen;
+        int apid;
         if (start < 0) { start = 0; };
         if (start > len) { return false; };
+        if (m.n_lits >= 16 & m.ac_ok)
+        {
+            if (!ac_find_next(@m.ac, hay, len, start, @apos, @alen, @apid)) { return false; };
+            out.start = apos;
+            out.end = apos + alen;
+            return true;
+        };
+        if (m.lit_next == (int*)0)
+        {
+            for (i = 0; i < m.n_lits; i++)
+            {
+                rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]);
+                if (rel >= 0)
+                {
+                    abs_pos = start + rel;
+                    if (best_abs < 0 | abs_pos < best_abs)
+                    {
+                        best_abs = abs_pos;
+                        best_len = m.lit_lens[i];
+                    };
+                };
+            };
+            if (best_abs < 0) { return false; };
+            out.start = best_abs;
+            out.end = best_abs + best_len;
+            return true;
+        };
+        if (m.lit_hay !== hay | m.lit_hay_len !== len | start <= 0 | start < m.lit_last_start)
+        {
+            for (i = 0; i < m.n_lits; i++) { m.lit_next[i] = -1; };
+            m.lit_hay = hay;
+            m.lit_hay_len = len;
+        };
+        m.lit_last_start = start;
         for (i = 0; i < m.n_lits; i++)
         {
-            rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]);
-            if (rel >= 0)
+            rel = m.lit_next[i];
+            if (rel < start)
             {
-                abs_pos = start + rel;
-                if (best_abs < 0 | abs_pos < best_abs)
+                rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]);
+                if (rel >= 0) { rel = start + rel; } else { rel = len + 1; };
+                m.lit_next[i] = rel;
+            };
+            if (rel <= len)
+            {
+                if (best_abs < 0 | rel < best_abs)
                 {
-                    best_abs = abs_pos;
+                    best_abs = rel;
                     best_len = m.lit_lens[i];
                 };
             };
@@ -989,9 +1389,21 @@ namespace rgsearch
         m.n_lits = 0;
         m.lit_ptrs = (byte**)0;
         m.lit_lens = (int*)0;
-        m.req_lit = (byte*)0;
-        m.req_lit_len = 0;
-        m.req_lit_prefix = false;
+        m.cand_n = 0;
+        m.cand_ptrs = (byte**)0;
+        m.cand_lens = (int*)0;
+        m.cand_prefix = false;
+        m.cand_valid = false;
+        m.cand_next = (int*)0;
+        m.cand_hay = (byte*)0;
+        m.cand_hay_len = -1;
+        m.cand_last_start = -1;
+        m.lit_next = (int*)0;
+        m.lit_hay = (byte*)0;
+        m.lit_hay_len = -1;
+        m.lit_last_start = -1;
+        ac_init(@m.ac);
+        m.ac_ok = false;
         m.is_pcre = o.pcre2;
         m.invert = o.invert_match;
         m.multiline = o.multiline & !o.stop_on_nonmatch;
@@ -1112,13 +1524,18 @@ namespace rgsearch
             ffree((void*)m.lit_ptrs);
         };
         if (m.lit_lens !== (int*)0) { ffree((void*)m.lit_lens); };
-        if (m.req_lit !== (byte*)0) { ffree((void*)m.req_lit); };
+        mat_cand_free(m);
+        if (m.lit_next !== (int*)0) { ffree((void*)m.lit_next); };
+        m.lit_next = (int*)0;
+        m.lit_hay = (byte*)0;
+        m.lit_hay_len = -1;
+        m.lit_last_start = -1;
+        if (m.ac_ok | m.ac.nodes !== (AcNode*)0) { ac_free(@m.ac); };
+        m.ac_ok = false;
         m.lit_ptrs = (byte**)0;
         m.lit_lens = (int*)0;
-        m.req_lit = (byte*)0;
         m.n_lits = 0;
         m.lit_fast = false;
-        m.req_lit_len = 0;
         if (m.is_pcre) { pcre_free(@m.pcre); }
         else { re_free(@m.re); };
     };
@@ -1903,9 +2320,9 @@ namespace rgsearch
         byte* text = ls.lines[idx].text;
         int len = ls.lines[idx].len;
         soff = ls.nspans;
-        if (m.req_lit_len > 0 & !m.lit_fast)
+        if (m.cand_valid & !m.lit_fast)
         {
-            if (rgbuf::mem_find_literal(text, len, m.req_lit, m.req_lit_len) < 0)
+            if (!mat_cand_present(m, text, len))
             {
                 prefilter_miss = true;
             };
@@ -3881,8 +4298,35 @@ namespace rgsearch
         if (o.replace !== (byte*)0) { return false; };
         if (o.stop_on_nonmatch | st.m.stop_on_nonmatch) { return false; };
         if (st.m.lit_fast) { return true; };
-        if (st.m.req_lit_len > 0 & st.m.req_lit !== (byte*)0) { return true; };
+        if (st.m.cand_valid) { return true; };
         return false;
+    };
+
+    // True when whole-buffer match iteration is equivalent to per-line
+    // matching: literal patterns, or a regex with no assertions, no empty
+    // matches, and a match byte set that cannot contain the record delimiter
+    // (and CR in --crlf mode).
+    def mat_whole_safe(SearchState* st, Options* o) -> bool
+    {
+        byte delim;
+        int b;
+        int bit;
+        if (st.m.lit_fast) { return true; };
+        if (st.m.is_pcre) { return false; };
+        if (st.m.multiline) { return false; };
+        if (st.m.re.has_assert) { return false; };
+        if (st.m.re.can_empty) { return false; };
+        if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
+        b = (int)delim;
+        bit = (int)st.m.re.nm_bytes[b >> 3];
+        if ((bit `& (1 << (b `& 7))) == 0) { return false; };
+        if (o.crlf & !o.null_data)
+        {
+            b = (int)'\r';
+            bit = (int)st.m.re.nm_bytes[b >> 3];
+            if ((bit `& (1 << (b `& 7))) == 0) { return false; };
+        };
+        return true;
     };
 
     def sparse_advance_lineno(byte* src, byte delim, int target, int* counted, int* lineno) -> void
@@ -3989,8 +4433,8 @@ namespace rgsearch
         int matched_lines = 0;
         int i;
         int cm_total = 0;
-        int rel;
         int p;
+        int plen_hit;
         int r;
         int lstart;
         int d;
@@ -4007,9 +4451,7 @@ namespace rgsearch
         while (search_pos < len)
         {
             if (st.m.max_count >= 0 & matched_lines >= st.m.max_count) { break; };
-            rel = rgbuf::mem_find_literal(src + search_pos, len - search_pos, st.m.req_lit, st.m.req_lit_len);
-            if (rel < 0) { break; };
-            p = search_pos + rel;
+            if (!mat_cand_find(@st.m, src, len, search_pos, @p, @plen_hit)) { break; };
             r = rgbuf::mem_rfind_byte(src, p, delim);
             if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
             d = rgbuf::mem_find_byte(src + p, len - p, delim);
@@ -4030,7 +4472,7 @@ namespace rgsearch
             };
             old_spans = ls.nspans;
             idx = ls_add_line(ls, src + lstart, content_len, line_no, (i64)lstart, raw_len, (i64)lstart, had_cr);
-            if (st.m.req_lit_prefix & p >= lstart & p - lstart <= content_len)
+            if (st.m.cand_prefix & p >= lstart & p - lstart <= content_len)
             {
                 scan_line_from(@st.m, ls, idx, p - lstart);
             }
@@ -4225,7 +4667,9 @@ namespace rgsearch
         // stop at the first match, so an up-front whole-file literal scan would
         // defeat the early exit for large mapped files.
         bool prefilter_skip = false;
-        if (!st.m.invert & !o.passthru & !(st.quiet & !o.stats & !o.json))
+        bool will_sparse = false;
+        will_sparse = sparse_eligible(st, o);
+        if (!will_sparse & !st.m.invert & !o.passthru & !(st.quiet & !o.stats & !o.json))
         {
             if (st.m.lit_fast)
             {
@@ -4241,9 +4685,9 @@ namespace rgsearch
                 };
                 if (!any_lit) { prefilter_skip = true; };
             }
-            else if (st.m.req_lit_len > 0)
+            else if (st.m.cand_valid)
             {
-                if (rgbuf::mem_find_literal(buf.buf, buf.len, st.m.req_lit, st.m.req_lit_len) < 0)
+                if (!mat_cand_present(@st.m, buf.buf, buf.len))
                 {
                     prefilter_skip = true;
                 };
@@ -4251,9 +4695,9 @@ namespace rgsearch
         };
         if (!prefilter_skip)
         {
-        if (sparse_eligible(st, o))
+        if (will_sparse)
         {
-            if (st.m.lit_fast)
+            if (st.m.lit_fast | (!st.m.cand_valid & mat_whole_safe(st, o)))
             {
                 sparse_collect_lit(st, @ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
             }

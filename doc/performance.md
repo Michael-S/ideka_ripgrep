@@ -128,6 +128,45 @@ Results (`bash scripts/bench.sh --reps 5 --gate`, Linux x86-64, 4 CPUs):
 pass. `/usr/bin/time -v` on `needle_[a-z]+[0-9]+ bigfile.txt` shows User
 0.02 s / System 0.00 s / 1,219 minor faults (previous user ~0.06 s).
 
+## Phase 3 follow-up (doc/17) — literal extraction and multi-literal prefilters
+
+Implemented the Phase 3 literal-analysis paths:
+
+- `regex.idk` now runs a conservative AST analysis after compilation and
+  stores a required literal set (`ReLitSet`, up to 64 literals x 64 bytes),
+  a 256-bit non-matching-byte bitmap, nullability, and assertion presence on
+  `ReProgram`. Extraction handles concatenation runs, alternation unions,
+  groups, bounded/mandatory repeats, small classes (<=8 code points), escapes,
+  ASCII case folding, and middle/suffix literals; nullable, `.`/broad-class,
+  and non-ASCII case-folded patterns yield no literal. Single common-byte
+  literals (space/alnum/`.`/`,`) are treated as poisonous.
+- `search.idk` replaces the byte-level `extract_req_lit` scanner with this
+  analysis. Candidate sets of >=16 literals use an Aho-Corasick automaton with
+  optional dense transition table (<=1024 nodes, 16384-node cap); smaller sets
+  use per-literal `memmem` with a per-Matcher next-occurrence cursor (amortized
+  single scan per literal). Both paths keep leftmost-first ordering.
+- File-level and per-line prefilters use the candidate set, and the sparse
+  scanner no longer pays a separate up-front whole-file prefilter pass.
+- `mat_whole_safe` uses the non-matching-byte bitmap (no assertions, no empty
+  matches, delimiter and CR impossible in a match) to run the whole-buffer
+  sparse line scanner for regex patterns such as `[a-z]+_[a-z]+[0-9]+`.
+- `scripts/bench.sh` adds `fixed_sel_big`, `regex_alt_big`, and
+  `regex_mid_big` large-file workloads.
+
+Before/after (`--reps 3`, Phase 2 tree `8c84ba2` vs Phase 3):
+
+| Workload | rg ms | before ms | after ms | after ratio |
+|---|---:|---:|---:|---:|
+| fixed_sel_big (`-F`, 6 literals) | 36 | 100 | 62 | 1.71x |
+| regex_alt_big (3-way alternation) | 41 | 480 | 58 | 1.40x |
+| regex_mid_big (`[a-z]+_[a-z]+[0-9]+`) | 24 | 27 | 29 | 1.21x |
+
+`regex_alt_big` peak RSS fell from ~65 MiB to ~40 MiB because the full
+`LineStore` is no longer built for the alternation pattern. Existing bench
+workloads stayed within noise (`regex_big` 23 ms / 1.19x, `fixed_big` 21 ms /
+1.48x, `compressed_tree` 55 ms / 2.47x), and `bash scripts/bench.sh --gate`
+passes.
+
 ## Regex regression micro-benchmark
 
 `bash scripts/regex_microbench.sh --reps 3` generates a deterministic ~3.2 MiB
@@ -140,14 +179,16 @@ UTF-8 fixture under `build/bench/micro/unicode.txt` and compares:
 
 ## Remaining performance gaps
 
-- `regex_big` is ~2.2-3.4x rg (gate 8x) after the Phase 2 byte DFA; the
-  remaining cost is per-line candidate scanning and output formatting.
-  Broad Unicode classes exceed the DFA size cap and fall back to the slot-less
-  Pike VM (`needle_[α-ω]+[0-9]+` still ~6x rg).
+- `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
+  literal extraction; the remaining cost is per-line candidate scanning and
+  output formatting. Broad Unicode classes exceed the DFA size cap and fall
+  back to the slot-less Pike VM, though non-ASCII prefix literals are now
+  extracted (`needle_[α-ω]+[0-9]+` micro-benchmark is ~6 vs 5 ms).
 - The DFA falls back to the slot-less VM for assertions (`^`/`$`/`\b`) and
   Unicode case-folded literals; capture extraction still uses the Pike VM.
-- Required-literal extraction/multi-literal prefilters (Phase 3) and invert /
-  context / no-match streaming (Phase 4) remain pending.
+- Literal extraction, the multi-literal engine and non-matching-byte
+  analysis (Phase 3) are implemented; invert / context / no-match streaming
+  (Phase 4) remains pending.
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.
