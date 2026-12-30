@@ -234,7 +234,7 @@ Only pursue after Phases A-C and re-measuring with `scripts/bench.sh`.
 | Phase | Status | Main change | Expected benchmark impact |
 |---|---|---|---|
 | A | done | Single-pass sparse context construction via neighbor expansion | removes second full-file pass; context_big 42-48 ms -> 26 ms, ratio 1.30x (was 2.4-2.8x) |
-| B | todo | Emit context windows directly without regrouping | removes second record scan / GroupList rebuild |
+| B | done | Emit context windows directly without regrouping | removes second record scan / GroupList rebuild; context_big 31 ms / 1.23x (Phase A 26 ms / 1.30x) |
 | C | todo | Plain context fast renderer (single reserve + memcpy per line) | context_big target ~15 ms, ratio < 1.0 vs rg |
 | D | todo | Micro cleanups: single line-number pass, optional NUL scan revisit | incremental; keep all gates passing |
 
@@ -286,4 +286,47 @@ Deferred/fallback decisions:
 - `emit_store_output` still rebuilds a `GroupList` for the sparse context
   record list (Phase B).
 - Plain context output still goes through the generic `emit_record` path
-  (Phase C). Phases B-D remain open.
+  (Phase C). Phases C-D remain open.
+
+### Phase B — direct context-window emission (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/search/search.idk`: added `LineRec.group_start` (initialized false in
+  `ls_add_line`); `sparse_context_collect` sets it on the first record of each
+  merged context window. `emit_store_output`'s `ls.sparse_ctx` branch iterates
+  records directly between `group_start` boundaries instead of rebuilding a
+  `GroupList` from line numbers and rescanning the record array per group. The
+  non-sparse branch still uses the existing line-index grouping with
+  `gl_init`; no other producer sets `ls.sparse_ctx`, so the old sparse
+  regrouping fallback was removed outright. Record materialization for context
+  lines was left unchanged (Phase B optional step 3 deferred).
+
+Measured results (`bash scripts/bench.sh --reps 5 --gate`, current tree):
+
+| Workload | rg ms | ours ms | ratio | rg RSS KiB | our RSS KiB |
+|---|---:|---:|---:|---:|---:|
+| context_big (`-C1 -n`) | 25 | 31 | 1.23 | 40256 | 38480 |
+
+This run is within shared-host noise of Phase A (26 ms / 1.30x); the measured
+shape is unchanged (`/usr/bin/time -v -C1 -n`: wall 0.03 s, user 0.02 s,
+sys 0.00 s, peak RSS 38,224 KiB, 1,229 minor faults vs Phase A 1,263), with
+the per-group `GroupList` allocation and second record/number scan removed.
+`cmp` of `-j1 -C1 -n` output against `rg -j1` is byte-identical. All 16
+workloads pass `--gate`.
+
+Verification run:
+- `bash scripts/build.sh` succeeded.
+- `bash scripts/test.sh`: all unit/integration suites passed, including
+  `search_diff.py` 367/367, `output_diff.py` 232/232, `parallel_diff.py`
+  306/306, `test_release.py`, manifest core 1006/1006 and compressed 40/40.
+- `python3 scripts/differential.py --suite all`: 1061/1061 passed
+  (core 1006, compressed 40, slow 8, perf 7); same after
+  `bash scripts/release.sh` with `--binary "$PWD/dist/rg"` 1061/1061
+  (reproducible checksum `64e65f7c...`).
+- `bash scripts/bench.sh --reps 5 --gate`: all 16 workloads pass.
+
+Remaining: Phase C (plain context fast renderer) and Phase D (micro cleanups)
+remain open; the optional direct context-line materialization in Phase B was
+not required for the window-emission change.

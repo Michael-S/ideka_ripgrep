@@ -183,6 +183,8 @@ namespace rgsearch
         int raw_matches;
         int span_off;
         int span_cnt;
+        // Phase B (doc/20): first record of a sparse context window.
+        bool group_start;
     };
 
     struct LineStore
@@ -658,6 +660,7 @@ namespace rgsearch
         ls.lines[idx].raw_matches = 0;
         ls.lines[idx].span_off = ls.nspans;
         ls.lines[idx].span_cnt = 0;
+        ls.lines[idx].group_start = false;
         ls.n = ls.n + 1;
         return idx;
     };
@@ -3403,35 +3406,25 @@ namespace rgsearch
         {
             GroupList gl;
             int cur;
-            gl_init(@gl);
             if (ls.sparse_ctx)
             {
-                // Phase 4 sparse context store: records carry absolute line
-                // numbers and gaps between groups, so group windows in line
-                // number space.
-                for (i = 0; i < ls.n; i++)
-                {
-                    if (!ls.lines[i].matched) { continue; };
-                    int gs = ls.lines[i].lineno - st.before;
-                    int ge = ls.lines[i].lineno + st.after;
-                    if (gs < 1) { gs = 1; };
-                    gl_add(@gl, gs, ge);
-                };
+                // Phase B sparse context store: sparse_context_collect marks
+                // the first record of each merged window with group_start, so
+                // emit windows directly without rebuilding a GroupList or
+                // re-deriving boundaries from line numbers.
                 int rptr = 0;
-                for (cur = 0; cur < gl.n; cur++)
+                while (rptr < ls.n)
                 {
                     bool any = false;
                     int j;
-                    int gstart;
-                    int gend;
-                    while (rptr < ls.n & ls.lines[rptr].lineno < gl.items[cur].start) { rptr++; };
-                    gstart = rptr;
-                    while (rptr < ls.n & ls.lines[rptr].lineno <= gl.items[cur].end) { rptr++; };
-                    gend = rptr;
+                    int gstart = rptr;
+                    int gend = rptr + 1;
+                    while (gend < ls.n & !ls.lines[gend].group_start) { gend++; };
                     for (j = gstart; j < gend; j++)
                     {
                         if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched)) { any = true; break; };
                     };
+                    rptr = gend;
                     if (!any) { continue; };
                     if (st.any_group_printed & st.separators_active) { emit_separator(st); };
                     st.any_group_printed = true;
@@ -3443,9 +3436,9 @@ namespace rgsearch
                         };
                     };
                 };
-                gl_free(@gl);
                 return;
             };
+            gl_init(@gl);
             for (i = 0; i < ls.n; i++)
             {
                 if (!ls.lines[i].matched) { continue; };
@@ -5073,6 +5066,8 @@ namespace rgsearch
                 k--;
             };
             cur_lineno = gs;
+            {
+            int gfirst = ls.n;
             while (cur_lineno <= ge & cur_off < len)
             {
                 line_bounds(src, len, cur_off, o, @raw_len, @content_len, @had_cr);
@@ -5102,6 +5097,8 @@ namespace rgsearch
                 if (ls.lines[idx].matched) { lc++; mc = mc + ls.lines[idx].raw_matches; };
                 cur_off = cur_off + raw_len;
                 cur_lineno++;
+            };
+            if (ls.n > gfirst) { ls.lines[gfirst].group_start = true; };
             };
         };
         gl_free(@rgl);

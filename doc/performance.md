@@ -630,6 +630,19 @@ warm cache):
   in the file; adds 5 `phaseA_*` differential cases. Full suite:
   `scripts/differential.py --suite all` 1061/1061, bench gate passes.
 
+## doc/20 Phase B — direct context-window emission
+
+- `src/search/search.idk`: `LineRec.group_start` marks the first record of
+  each sparse context window (set by `sparse_context_collect`), and
+  `emit_store_output` iterates the `ls.sparse_ctx` records between group
+  boundaries without rebuilding a `GroupList` or rescanning by line number.
+  The non-sparse line-index grouping is unchanged.
+- `context_big` (`-C1 -n`, 34 MiB fixture): rg 25 ms vs ours 31 ms (ratio
+  1.23x, RSS 40,256 vs 38,480 KiB); Phase A was rg 20 vs 26 ms (1.30x).
+  `/usr/bin/time -v`: wall 0.03 s, user 0.02 s, sys 0.00 s, 38,224 KiB peak
+  RSS, 1,229 minor faults (Phase A: 1,263); `-j1` output `cmp` matches
+  `rg -j1`. Full differential suite 1061/1061 and bench gate pass.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2
