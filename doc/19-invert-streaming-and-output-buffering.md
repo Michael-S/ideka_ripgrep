@@ -374,7 +374,7 @@ Acceptance:
 - All output paths unchanged; `bash scripts/test.sh`, differential all suites,
   bench gate pass.
 
-## Phase 5 — Single-pass complement derivation from matched records
+## Phase 5 — Single-pass complement derivation from matched records (implemented)
 
 ### Design
 
@@ -704,3 +704,64 @@ Verification run:
   integration checks; no known behavioral gaps.
 - Phase 5 (single-pass matched-record complement ranges without the per-line
   walk) remains.
+
+### Phase 5 — Single-pass complement derivation from matched records (implemented)
+
+Files changed:
+- `src/search/search.idk`: renamed the existing full-buffer walk to
+  `sparse_invert_collect_walk` as a fallback and added
+  `sparse_invert_ranges_valid` (checks matched records are sorted,
+  non-overlapping, line-aligned and exact single-line records),
+  `sparse_count_delims`, `sparse_range_line_count`, `sparse_range_cut` and
+  `sparse_range_last_line_start`. The new `sparse_invert_collect` derives
+  complement ranges `[0, first.offset)`, gaps
+  `[rec_end, next.offset)` and `[last_end, len)` directly from
+  `tmp.lines[i].file_offset`/`raw_len`, skips matched lines instead of walking
+  them, and maintains exact line numbers from range line counts. Per range:
+  bulk-eligible output emits one `w_bytes` (with `-m` truncation at a line
+  boundary and an unterminated final line sent through the Phase 1 per-line
+  emitter); non-bulk direct and build-lines (`-o`) paths iterate only the
+  non-matching lines; count/files/quiet modes count ranged lines with `memchr`
+  without formatting. Falls back to the old walk if the record invariant
+  fails.
+- `tests/differential/manifest.jsonl`: 17 new core cases `phase5_ranges_*`
+  covering the regex candidate path, zero-match, all-match, no trailing
+  newline (matched and unmatched final lines), empty file, `-m` stopping
+  inside a range and exactly at the limit, `--null-data`, `--crlf`, `-c`,
+  `-l`, `-o`, `-n`, quiet, and heading/multi-file regex output.
+- `doc/performance.md`: added the doc/19 Phase 5 results section and updated
+  the remaining-gaps note.
+
+Measurements (`/usr/bin/time -v`, warm cache, this host):
+- `-j1 -v needle_token bigfile.txt`: wall 0.03 s, user 0.02 s, sys 0.00 s,
+  peak RSS 36,944 KiB, minor faults 846 (Phase 4: user 0.02 s, 36,940 KiB,
+  845 faults). `strace -c`: 568 writes, 15 mmaps, 6 munmaps. `cmp` against
+  `rg -j1` is byte-identical.
+- `-j1 -v -c needle_token bigfile.txt`: wall 0.01-0.03 s, peak RSS
+  36,944 KiB, 848 faults (unchanged).
+- `-j1 --json`: 0.07 s / 58,448 KiB / 6,210 faults; `-j1 -r FOO`: 0.06 s /
+  58,320 KiB / 6,192 faults; `-j1 -C1 -n`: 0.02-0.04 s / 38,352 KiB / 1,261
+  faults (generic record paths unchanged from Phase 4).
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 gates pass; `invert_big` is
+  rg 37 ms vs ours 39 ms (1.06x, rg RSS 40,472 vs ours 37,200 KiB);
+  `invert_count_big` 23 vs 19 ms (0.84x). Shared-host variance moved both
+  numbers around the Phase 4 readings (39 vs 31 ms and 24 vs 24 ms); the
+  range path's gain is skipping matched lines and per-line emitter work, which
+  is small on this fixture's 7,421 matched lines.
+
+Verification run:
+- `bash scripts/test.sh` passes (unit, integration, parallel_diff 306/306,
+  differential manifest core 1001/1001 and compressed 40/40).
+- `python3 scripts/differential.py --suite all` passes 1056/1056; after
+  `bash scripts/release.sh` (reproducible build, checksum `2432343f...`)
+  `python3 scripts/differential.py --binary $PWD/dist/rg --suite all` passes
+  1056/1056 (core=1001, compressed=40, perf=7, slow=8).
+- Confirmed with a relinked symbol binary and gdb breakpoints that the
+  matched-record range path handles literal, regex, count, `-o`, `-m`,
+  `--null-data`, `--crlf` and binary-text cases without calling the full-walk
+  fallback.
+- Manual parity matrix against `rg -j1` across edge fixtures shows no new
+  differences beyond the documented pre-existing `--crlf` terminator behavior
+  and existing `--max-columns`/binary/context-binary differences (verified
+  identical to the Phase 4 baseline binary).
+- No known gaps; all doc/19 phases are implemented.

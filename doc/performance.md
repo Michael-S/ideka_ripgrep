@@ -550,6 +550,52 @@ Summary of measured effects across Phases 1-4 (doc/18):
   rg 39 ms vs ours 31 ms (0.80x, rg RSS 40,448 vs ours 37,196 KiB) and
   `invert_count_big` 24 vs 24 ms (1.00x).
 
+## Phase 5 follow-up (doc/19) — single-pass complement ranges
+
+- `src/search/search.idk`: renamed the full-buffer complement walk to
+  `sparse_invert_collect_walk` and added `sparse_invert_ranges_valid`
+  (`tmp` matched-line records must be sorted, non-overlapping, line-aligned
+  and exact single-line records) plus `sparse_range_line_count`,
+  `sparse_range_cut`, `sparse_range_last_line_start` and
+  `sparse_count_delims`. The new `sparse_invert_collect` derives complement
+  ranges directly from `tmp.lines[i].file_offset`/`raw_len`
+  (`[0, first.offset)`, gaps between matched records, `[last_end, len)`),
+  skips matched lines entirely instead of walking them, and falls back to the
+  old walk when the record invariant fails.
+- Within each range, bulk-eligible output writes the whole range in one
+  `w_bytes` (truncating at a line boundary for `-m` and routing an
+  unterminated final line through the Phase 1 per-line emitter); non-bulk
+  direct output and the build-lines (`-o`) path iterate only the non-matching
+  lines; count/files/quiet modes count range lines with `memchr` without
+  formatting. Line numbers for prefixed/record output are maintained from the
+  range line counts instead of walking matched lines.
+- `tests/differential/manifest.jsonl`: 17 new core cases
+  (`phase5_ranges_*`) covering the regex candidate path, zero/all matches,
+  no-trailing-newline (matched and unmatched final lines), empty file, `-m`
+  inside a range and exact limit, `--null-data`, `--crlf`, `-c`, `-l`,
+  `-o`, `-n`, quiet, and heading/multi-file regex output.
+- `-j1 -v needle_token bigfile.txt` (`/usr/bin/time -v`, warm cache, this
+  host): wall 0.03 s, user 0.02 s, sys 0.00 s, peak RSS 36,944 KiB, 846 minor
+  faults (Phase 4: user 0.02 s, 36,940 KiB, 845 faults). `strace -c`: 568
+  writes, 15 mmaps, 6 munmaps; `cmp` against `rg -j1` is byte-identical.
+- `-j1 -v -c needle_token bigfile.txt`: wall 0.01-0.03 s, peak RSS
+  36,944 KiB, 848 faults (unchanged). `--json`: 0.07 s / 58,448 KiB / 6,210
+  faults; `-r FOO`: 0.06 s / 58,320 KiB / 6,192 faults; `-C1 -n`: 0.02-0.04 s
+  / 38,352 KiB / 1,261 faults (generic record paths unchanged from Phase 4).
+- `scripts/bench.sh --reps 3 --gate` passes all 16 workloads; `invert_big` is
+  rg 37 ms vs ours 39 ms (1.06x, rg RSS 40,472 vs ours 37,200 KiB) and
+  `invert_count_big` 23 vs 19 ms (0.84x) (shared-host variance; Phase 4 was
+  39 vs 31 ms and 24 vs 24 ms).
+- Verified `bash scripts/test.sh` (unit, integration, parallel_diff 306/306,
+  differential core 1001/1001, compressed 40/40),
+  `python3 scripts/differential.py --suite all` 1056/1056, and after
+  `bash scripts/release.sh` (checksum `2432343f...`)
+  `python3 scripts/differential.py --binary $PWD/dist/rg --suite all`
+  1056/1056 (core=1001, compressed=40, perf=7, slow=8). The matched-record
+  range path was confirmed to handle literal, regex, count, `-o`, `-m`,
+  `--null-data`, `--crlf` and binary-text cases without falling back to the
+  full walk. No known gaps; all doc/19 phases are complete.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
@@ -566,8 +612,9 @@ Summary of measured effects across Phases 1-4 (doc/18):
   output writers are bounded (doc/19 Phase 2), contiguous non-matching
   runs are written in bulk (doc/19 Phase 3), and libc-backed record stores
   grow via `realloc` without a second-generation copy (doc/19 Phase 4); JSON
-  and replacement paths still build whole-file line stores and matched-record
-  complement range derivation (doc/19 Phase 5) remains.
+  and replacement paths still build whole-file line stores. Invert output now
+  derives complement ranges directly from the matched-line records and skips
+  matched lines instead of walking every line (doc/19 Phase 5).
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.
