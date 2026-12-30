@@ -661,6 +661,19 @@ warm cache):
   38,224 KiB peak RSS, 1,227 minor faults. `-j1` output `cmp` matches
   `rg -j1`; full differential suite 1067/1067 and bench gate pass.
 
+## doc/20 Phase D — micro cleanups
+
+- Verified the sparse line-number cursor (`sparse_advance_lineno`) is a single
+  monotonic pass and context line numbers stay arithmetic (no second walk).
+- Measured the up-front `has_nul_byte` scan at ~1-2 ms on the 34 MiB fixture
+  (`-n`/`-a -n` and `-c`/`-a -c` comparisons); left unchanged to avoid risking
+  binary-offset/message parity across modes.
+- Verified bounded writer streaming on `-C1 -n`: 29 writes for 1,836,312
+  output bytes (~64 KiB chunks, no per-line flush).
+- Added a `w_plain_line` unit test in `tests/unit/output_test.idk` (lineno,
+  separators, no-lineno, empty content, byte counting). Full suites pass
+  1067/1067 and bench gate passes; all doc/20 phases complete.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2

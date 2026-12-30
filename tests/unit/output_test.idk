@@ -123,6 +123,26 @@ def main() -> int
     if (w.counted !== (i64)6 | w.len !== 7) { println("FAIL: writer uncounted"); return 1; };
     w_free(@w);
 
+    // Phase C (doc/20): plain line writer formats optional line number,
+    // separator byte, content and newline with accurate byte counting.
+    {
+        w_init(@w);
+        w.count_bytes = true;
+        w_plain_line(@w, 12, true, (byte)':', "abc", 3);
+        w_plain_line(@w, 0, false, (byte)'-', "xy", 2);
+        w_plain_line(@w, 5, true, (byte)'-', "", 0);
+        if (w.len !== 13 | w.counted !== (i64)13) { println("FAIL: plain line len/count"); return 1; };
+        if (w.buf[0] !== (byte)'1' | w.buf[1] !== (byte)'2' | w.buf[2] !== (byte)':'
+            | w.buf[3] !== (byte)'a' | w.buf[6] !== (byte)'\n'
+            | w.buf[7] !== (byte)'x' | w.buf[8] !== (byte)'y' | w.buf[9] !== (byte)'\n'
+            | w.buf[10] !== (byte)'5' | w.buf[11] !== (byte)'-' | w.buf[12] !== (byte)'\n')
+        {
+            println("FAIL: plain line bytes");
+            return 1;
+        };
+        w_free(@w);
+    };
+
     // Growth via realloc (doc/19 phase 4): content survives repeated growth
     // and capacity covers the written bytes.
     {

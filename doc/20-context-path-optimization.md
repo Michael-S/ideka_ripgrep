@@ -236,7 +236,7 @@ Only pursue after Phases A-C and re-measuring with `scripts/bench.sh`.
 | A | done | Single-pass sparse context construction via neighbor expansion | removes second full-file pass; context_big 42-48 ms -> 26 ms, ratio 1.30x (was 2.4-2.8x) |
 | B | done | Emit context windows directly without regrouping | removes second record scan / GroupList rebuild; context_big 31 ms / 1.23x (Phase A 26 ms / 1.30x) |
 | C | done | Plain context fast renderer (single reserve + memcpy per line) | context_big 24 ms / 1.54x (Phase B 31 ms / 1.23x; rg varied 15-25 ms) |
-| D | todo | Micro cleanups: single line-number pass, optional NUL scan revisit | incremental; keep all gates passing |
+| D | done | Micro cleanups: single line-number pass, optional NUL scan revisit | verified single monotonic line-number pass and bounded writer writes; NUL scan measured 1-2 ms and left unchanged |
 
 ## Completion records
 
@@ -383,3 +383,38 @@ Remaining: the measured gap on `context_big` is now primarily the base
 pre-existing) rather than per-line emission; ratio did not reach <1.0 because
 the oracle also ran faster on this measurement. Phase D (micro cleanups,
 including the optional NUL-scan revisit) remains open.
+
+### Phase D — low-risk micro cleanups (done)
+
+Status: verified, with a unit-test addition; no risky search-scan changes.
+
+What changed / verified:
+- Single monotonic line-number pass: confirmed `sparse_collect_lit` and
+  `sparse_collect_req` advance line numbers only through
+  `sparse_advance_lineno` with one monotonic `counted` cursor, and
+  `sparse_context_collect` derives context line numbers arithmetically from
+  the group cursor. No extra line-number pass remains after Phase A.
+- NUL scan revisit: measured the up-front `has_nul_byte` cost on the 34 MiB
+  fixture by comparing normal and `-a` runs (`-n` ~18 ms vs `-a -n`
+  ~17 ms; `-c` ~12-18 ms vs `-a -c` ~10-16 ms), i.e. roughly 1-2 ms under
+  this host's noise. Folding NUL detection into the first search pass would
+  add complexity and risk exact binary byte-offset/message behavior across
+  all modes for a small gain, so it was left unchanged and documented as a
+  deliberate non-goal.
+- Writer buffering: `strace -c -e trace=write` on `-C1 -n` shows 29 writes
+  for 1,836,312 output bytes (~64 KiB bounded chunks via the doc/19 phase 2
+  streaming threshold), with no per-line flush.
+- `tests/unit/output_test.idk`: added a `w_plain_line` case covering line
+  numbers, separator bytes, no-line-number mode, empty content and byte
+  counting.
+
+Verification run:
+- `bash scripts/test.sh`: all unit/integration suites pass (including
+  `output_test`, `test_release`, manifest core 1012/1012 and compressed
+  40/40 on this run's built binary).
+- `python3 scripts/differential.py --suite all`: 1067/1067 passed.
+- `bash scripts/bench.sh --reps 5 --gate`: all 16 workloads pass.
+
+All doc/20 phases (A-D) are now complete. Remaining `context_big` gap is the
+pre-existing base scan/`-n` path rather than sparse context construction or
+emission.
