@@ -116,6 +116,8 @@ install -Dm644 dist/completions/rg.bash /usr/share/bash-completion/completions/r
   scan optimization (phases A–C implemented)
 - `doc/22-candidate-regex-path-optimization.md` — candidate-regex line
   verification optimization (phases A–C implemented)
+- `doc/23-context-direct-emission-optimization.md` — direct context window
+  emission optimization (planned)
 
 ## Repository layout
 

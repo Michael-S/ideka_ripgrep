@@ -125,6 +125,12 @@ targets the candidate-regex line-verification gap (`regex_mid_big`,
 line/count/files emission, flat half-match DFA verifier, ripgrep-style lazy
 mmap binary detection); Phase D not needed for the benchmark target.
 
+A further follow-up plan, `doc/23-context-direct-emission-optimization.md`,
+targets the `context_big` gap (`-C1 -n` and `-C1`). Status: planned
+(Phases A-D pending): direct single-pass plain context emission, bulk
+window/batched writer output, SIMD newline counting, and generic sparse
+context cleanup.
+
 ## Global definition of done
 
 A step is complete only when:
