@@ -2,28 +2,28 @@
 
 ## Current comparison
 
-Latest `bash scripts/bench.sh --reps 3 --gate` run on commit `5b8ac77`
+Latest `bash scripts/bench.sh --reps 3 --gate` run on commit `0840354`
 (Linux x86-64, 4 logical CPUs, warm page cache; median wall time and peak
 RSS, all 16 workloads, all gates pass):
 
 | Workload | rg ms | our ms | ratio | rg RSS KiB | our RSS KiB |
 |---|---:|---:|---:|---:|---:|
-| literal_big | 12 | 22 | 1.81x | 40472 | 37200 |
-| literal_tree | 13 | 15 | 1.18x | 6780 | 3408 |
-| fixed_big | 14 | 20 | 1.41x | 40400 | 37200 |
-| fixed_multi_tree | 13 | 11 | 0.82x | 6800 | 3280 |
-| fixed_sel_big | 23 | 53 | 2.30x | 40612 | 38224 |
-| regex_alt_big | 29 | 40 | 1.39x | 40312 | 38352 |
-| regex_mid_big | 19 | 22 | 1.18x | 40336 | 37328 |
-| regex_big | 17 | 20 | 1.15x | 40388 | 37328 |
-| regex_tree | 13 | 15 | 1.18x | 6952 | 3280 |
-| invert_big | 44 | 28 | 0.64x | 40484 | 37200 |
-| invert_count_big | 36 | 27 | 0.75x | 40260 | 37200 |
-| context_big | 15 | 25 | 1.60x | 40360 | 38480 |
-| nomatch_big | 15 | 12 | 0.81x | 40188 | 36556 |
-| ignore_tree | 11 | 8 | 0.77x | 6840 | 3280 |
-| binary_big | 11 | 10 | 0.95x | 23296 | 19792 |
-| compressed_tree | 23 | 21 | 0.92x | 7244 | 4048 |
+| literal_big | 11 | 20 | 1.77x | 40472 | 36696 |
+| literal_tree | 13 | 13 | 0.97x | 6992 | 3288 |
+| fixed_big | 16 | 11 | 0.70x | 40260 | 36696 |
+| fixed_multi_tree | 14 | 11 | 0.84x | 6948 | 3416 |
+| fixed_sel_big | 28 | 28 | 1.01x | 40456 | 36696 |
+| regex_alt_big | 47 | 56 | 1.20x | 40452 | 38360 |
+| regex_mid_big | 20 | 39 | 1.99x | 40468 | 37208 |
+| regex_big | 18 | 23 | 1.32x | 40408 | 37336 |
+| regex_tree | 12 | 11 | 0.90x | 6720 | 3416 |
+| invert_big | 52 | 30 | 0.58x | 40496 | 37208 |
+| invert_count_big | 33 | 17 | 0.51x | 40340 | 37080 |
+| context_big | 25 | 36 | 1.44x | 40472 | 38360 |
+| nomatch_big | 11 | 18 | 1.54x | 40492 | 36568 |
+| ignore_tree | 14 | 7 | 0.51x | 6856 | 3288 |
+| binary_big | 9 | 7 | 0.79x | 23296 | 19544 |
+| compressed_tree | 21 | 18 | 0.85x | 6912 | 4056 |
 
 ## Benchmark harness
 
