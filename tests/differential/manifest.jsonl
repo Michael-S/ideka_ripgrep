@@ -430,8 +430,8 @@
 {"name": "regex_flags_31", "suite": "core", "category": "regex", "args": ["--sort", "path", "--crlf", "-n", "foo", "tests/corpus/search"]}
 {"name": "regex_flags_32", "suite": "core", "category": "regex", "args": ["--sort", "path", "-U", "-n", "foo", "tests/corpus/search"]}
 {"name": "regex_flags_33", "suite": "core", "category": "regex", "args": ["--sort", "path", "-U", "--multiline-dotall", "-n", "foo", "tests/corpus/search"]}
-{"name": "regex_flags_34", "suite": "core", "category": "regex", "args": ["--sort", "path", "-S", "Café", "foo", "tests/corpus/search"]}
-{"name": "regex_flags_35", "suite": "core", "category": "regex", "args": ["--sort", "path", "-i", "ça", "foo", "tests/corpus/search"]}
+{"name": "regex_flags_34", "suite": "core", "category": "regex", "args": ["--sort", "path", "-S", "Caf\u00e9", "foo", "tests/corpus/search"]}
+{"name": "regex_flags_35", "suite": "core", "category": "regex", "args": ["--sort", "path", "-i", "\u00e7a", "foo", "tests/corpus/search"]}
 {"name": "pattern_cases_0", "suite": "core", "category": "regex", "args": ["-w", "-e", "foo_bar", "tests/corpus/search/patterns/target.txt"]}
 {"name": "pattern_cases_1", "suite": "core", "category": "regex", "args": ["-x", "-n", "abc", "tests/corpus/search/patterns/target.txt"]}
 {"name": "pattern_cases_2", "suite": "core", "category": "regex", "args": ["-x", "-n", "a.*", "tests/corpus/search/patterns/target.txt"]}
@@ -456,9 +456,9 @@
 {"name": "pattern_cases_23", "suite": "core", "category": "regex", "args": ["-P", "\\n", "tests/corpus/search/multiline/ml.txt"]}
 {"name": "pattern_cases_24", "suite": "core", "category": "regex", "args": ["--stop-on-nonmatch", "-n", "foo", "tests/corpus/search/multiline/ml.txt"]}
 {"name": "pattern_cases_25", "suite": "core", "category": "regex", "args": ["-U", "--stop-on-nonmatch", "-n", "foo", "tests/corpus/search/multiline/ml.txt"]}
-{"name": "pattern_cases_26", "suite": "core", "category": "regex", "args": ["-o", "-n", "é", "tests/corpus/search/unicode/wide.txt"]}
-{"name": "pattern_cases_27", "suite": "core", "category": "regex", "args": ["-M", "4", "-n", "é", "tests/corpus/search/unicode/wide.txt"]}
-{"name": "pattern_cases_28", "suite": "core", "category": "regex", "args": ["-M", "5", "--max-columns-preview", "-n", "é", "tests/corpus/search/unicode/wide.txt"]}
+{"name": "pattern_cases_26", "suite": "core", "category": "regex", "args": ["-o", "-n", "\u00e9", "tests/corpus/search/unicode/wide.txt"]}
+{"name": "pattern_cases_27", "suite": "core", "category": "regex", "args": ["-M", "4", "-n", "\u00e9", "tests/corpus/search/unicode/wide.txt"]}
+{"name": "pattern_cases_28", "suite": "core", "category": "regex", "args": ["-M", "5", "--max-columns-preview", "-n", "\u00e9", "tests/corpus/search/unicode/wide.txt"]}
 {"name": "walk_0", "suite": "core", "category": "walk", "args": ["--sort", "path", "foo", "tests/corpus/walk"]}
 {"name": "walk_1", "suite": "core", "category": "walk", "args": ["--sort", "path", "-.", "foo", "tests/corpus/walk"]}
 {"name": "walk_2", "suite": "core", "category": "walk", "args": ["--sort", "path", "-L", "foo", "tests/corpus/walk"]}
@@ -739,75 +739,75 @@
 {"name": "json_34", "suite": "core", "category": "json", "args": ["--json", "--sort", "path", "foo", "tests/corpus/search/basic"], "normalize": ["json_elapsed"]}
 {"name": "json_35", "suite": "core", "category": "json", "args": ["--json", "foo", "-"], "normalize": ["json_elapsed"], "stdin": "foo\n"}
 {"name": "encoding_utf-8_utf8_no_bom.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "hello", "tests/corpus/encoding/utf8_no_bom.txt"]}
-{"name": "encoding_utf-8_utf8_no_bom.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "café", "tests/corpus/encoding/utf8_no_bom.txt"]}
+{"name": "encoding_utf-8_utf8_no_bom.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "caf\u00e9", "tests/corpus/encoding/utf8_no_bom.txt"]}
 {"name": "encoding_utf-8_utf8_no_bom.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "second", "tests/corpus/encoding/utf8_no_bom.txt"]}
 {"name": "encoding_utf-8_utf8_no_bom.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "world", "tests/corpus/encoding/utf8_no_bom.txt"]}
 {"name": "encoding_utf-8_utf8_bom.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "hello", "tests/corpus/encoding/utf8_bom.txt"]}
-{"name": "encoding_utf-8_utf8_bom.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "café", "tests/corpus/encoding/utf8_bom.txt"]}
+{"name": "encoding_utf-8_utf8_bom.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "caf\u00e9", "tests/corpus/encoding/utf8_bom.txt"]}
 {"name": "encoding_utf-8_utf8_bom.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "second", "tests/corpus/encoding/utf8_bom.txt"]}
 {"name": "encoding_utf-8_utf8_bom.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "world", "tests/corpus/encoding/utf8_bom.txt"]}
 {"name": "encoding_utf-8_bad_utf8.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "hello", "tests/corpus/encoding/bad_utf8.txt"]}
-{"name": "encoding_utf-8_bad_utf8.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "café", "tests/corpus/encoding/bad_utf8.txt"]}
+{"name": "encoding_utf-8_bad_utf8.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "caf\u00e9", "tests/corpus/encoding/bad_utf8.txt"]}
 {"name": "encoding_utf-8_bad_utf8.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "second", "tests/corpus/encoding/bad_utf8.txt"]}
 {"name": "encoding_utf-8_bad_utf8.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "utf-8", "world", "tests/corpus/encoding/bad_utf8.txt"]}
 {"name": "encoding_latin1_latin1.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "hello", "tests/corpus/encoding/latin1.txt"]}
-{"name": "encoding_latin1_latin1.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "café", "tests/corpus/encoding/latin1.txt"]}
+{"name": "encoding_latin1_latin1.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "caf\u00e9", "tests/corpus/encoding/latin1.txt"]}
 {"name": "encoding_latin1_latin1.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "second", "tests/corpus/encoding/latin1.txt"]}
 {"name": "encoding_latin1_latin1.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "world", "tests/corpus/encoding/latin1.txt"]}
 {"name": "encoding_latin1_utf8_bom.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "hello", "tests/corpus/encoding/utf8_bom.txt"]}
-{"name": "encoding_latin1_utf8_bom.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "café", "tests/corpus/encoding/utf8_bom.txt"]}
+{"name": "encoding_latin1_utf8_bom.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "caf\u00e9", "tests/corpus/encoding/utf8_bom.txt"]}
 {"name": "encoding_latin1_utf8_bom.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "second", "tests/corpus/encoding/utf8_bom.txt"]}
 {"name": "encoding_latin1_utf8_bom.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "latin1", "world", "tests/corpus/encoding/utf8_bom.txt"]}
 {"name": "encoding_iso-8859-1_latin1.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "iso-8859-1", "hello", "tests/corpus/encoding/latin1.txt"]}
-{"name": "encoding_iso-8859-1_latin1.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "iso-8859-1", "café", "tests/corpus/encoding/latin1.txt"]}
+{"name": "encoding_iso-8859-1_latin1.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "iso-8859-1", "caf\u00e9", "tests/corpus/encoding/latin1.txt"]}
 {"name": "encoding_iso-8859-1_latin1.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "iso-8859-1", "second", "tests/corpus/encoding/latin1.txt"]}
 {"name": "encoding_iso-8859-1_latin1.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "iso-8859-1", "world", "tests/corpus/encoding/latin1.txt"]}
 {"name": "encoding_cp1252_win1252.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "cp1252", "hello", "tests/corpus/encoding/win1252.txt"]}
-{"name": "encoding_cp1252_win1252.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "cp1252", "café", "tests/corpus/encoding/win1252.txt"]}
+{"name": "encoding_cp1252_win1252.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "cp1252", "caf\u00e9", "tests/corpus/encoding/win1252.txt"]}
 {"name": "encoding_cp1252_win1252.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "cp1252", "second", "tests/corpus/encoding/win1252.txt"]}
 {"name": "encoding_cp1252_win1252.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "cp1252", "world", "tests/corpus/encoding/win1252.txt"]}
 {"name": "encoding_windows-1252_win1252.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "windows-1252", "hello", "tests/corpus/encoding/win1252.txt"]}
-{"name": "encoding_windows-1252_win1252.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "windows-1252", "café", "tests/corpus/encoding/win1252.txt"]}
+{"name": "encoding_windows-1252_win1252.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "windows-1252", "caf\u00e9", "tests/corpus/encoding/win1252.txt"]}
 {"name": "encoding_windows-1252_win1252.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "windows-1252", "second", "tests/corpus/encoding/win1252.txt"]}
 {"name": "encoding_windows-1252_win1252.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "windows-1252", "world", "tests/corpus/encoding/win1252.txt"]}
 {"name": "encoding_shift_jis_shift_jis.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "shift_jis", "hello", "tests/corpus/encoding/shift_jis.txt"]}
-{"name": "encoding_shift_jis_shift_jis.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "shift_jis", "café", "tests/corpus/encoding/shift_jis.txt"]}
+{"name": "encoding_shift_jis_shift_jis.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "shift_jis", "caf\u00e9", "tests/corpus/encoding/shift_jis.txt"]}
 {"name": "encoding_shift_jis_shift_jis.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "shift_jis", "second", "tests/corpus/encoding/shift_jis.txt"]}
 {"name": "encoding_shift_jis_shift_jis.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "shift_jis", "world", "tests/corpus/encoding/shift_jis.txt"]}
 {"name": "encoding_sjis_shift_jis.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "sjis", "hello", "tests/corpus/encoding/shift_jis.txt"]}
-{"name": "encoding_sjis_shift_jis.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "sjis", "café", "tests/corpus/encoding/shift_jis.txt"]}
+{"name": "encoding_sjis_shift_jis.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "sjis", "caf\u00e9", "tests/corpus/encoding/shift_jis.txt"]}
 {"name": "encoding_sjis_shift_jis.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "sjis", "second", "tests/corpus/encoding/shift_jis.txt"]}
 {"name": "encoding_sjis_shift_jis.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "sjis", "world", "tests/corpus/encoding/shift_jis.txt"]}
 {"name": "encoding_euc-jp_euc_jp.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "euc-jp", "hello", "tests/corpus/encoding/euc_jp.txt"]}
-{"name": "encoding_euc-jp_euc_jp.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "euc-jp", "café", "tests/corpus/encoding/euc_jp.txt"]}
+{"name": "encoding_euc-jp_euc_jp.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "euc-jp", "caf\u00e9", "tests/corpus/encoding/euc_jp.txt"]}
 {"name": "encoding_euc-jp_euc_jp.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "euc-jp", "second", "tests/corpus/encoding/euc_jp.txt"]}
 {"name": "encoding_euc-jp_euc_jp.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "euc-jp", "world", "tests/corpus/encoding/euc_jp.txt"]}
 {"name": "encoding_gbk_gbk.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "gbk", "hello", "tests/corpus/encoding/gbk.txt"]}
-{"name": "encoding_gbk_gbk.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "gbk", "café", "tests/corpus/encoding/gbk.txt"]}
+{"name": "encoding_gbk_gbk.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "gbk", "caf\u00e9", "tests/corpus/encoding/gbk.txt"]}
 {"name": "encoding_gbk_gbk.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "gbk", "second", "tests/corpus/encoding/gbk.txt"]}
 {"name": "encoding_gbk_gbk.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "gbk", "world", "tests/corpus/encoding/gbk.txt"]}
 {"name": "encoding_big5_big5.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "big5", "hello", "tests/corpus/encoding/big5.txt"]}
-{"name": "encoding_big5_big5.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "big5", "café", "tests/corpus/encoding/big5.txt"]}
+{"name": "encoding_big5_big5.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "big5", "caf\u00e9", "tests/corpus/encoding/big5.txt"]}
 {"name": "encoding_big5_big5.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "big5", "second", "tests/corpus/encoding/big5.txt"]}
 {"name": "encoding_big5_big5.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "big5", "world", "tests/corpus/encoding/big5.txt"]}
 {"name": "encoding_koi8-r_koi8r.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "koi8-r", "hello", "tests/corpus/encoding/koi8r.txt"]}
-{"name": "encoding_koi8-r_koi8r.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "koi8-r", "café", "tests/corpus/encoding/koi8r.txt"]}
+{"name": "encoding_koi8-r_koi8r.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "koi8-r", "caf\u00e9", "tests/corpus/encoding/koi8r.txt"]}
 {"name": "encoding_koi8-r_koi8r.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "koi8-r", "second", "tests/corpus/encoding/koi8r.txt"]}
 {"name": "encoding_koi8-r_koi8r.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "koi8-r", "world", "tests/corpus/encoding/koi8r.txt"]}
 {"name": "encoding_windows-1251_win1251.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "windows-1251", "hello", "tests/corpus/encoding/win1251.txt"]}
-{"name": "encoding_windows-1251_win1251.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "windows-1251", "café", "tests/corpus/encoding/win1251.txt"]}
+{"name": "encoding_windows-1251_win1251.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "windows-1251", "caf\u00e9", "tests/corpus/encoding/win1251.txt"]}
 {"name": "encoding_windows-1251_win1251.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "windows-1251", "second", "tests/corpus/encoding/win1251.txt"]}
 {"name": "encoding_windows-1251_win1251.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "windows-1251", "world", "tests/corpus/encoding/win1251.txt"]}
 {"name": "encoding_utf-16le_utf16le_bom.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "utf-16le", "hello", "tests/corpus/encoding/utf16le_bom.txt"]}
-{"name": "encoding_utf-16le_utf16le_bom.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "utf-16le", "café", "tests/corpus/encoding/utf16le_bom.txt"]}
+{"name": "encoding_utf-16le_utf16le_bom.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "utf-16le", "caf\u00e9", "tests/corpus/encoding/utf16le_bom.txt"]}
 {"name": "encoding_utf-16le_utf16le_bom.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "utf-16le", "second", "tests/corpus/encoding/utf16le_bom.txt"]}
 {"name": "encoding_utf-16le_utf16le_bom.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "utf-16le", "world", "tests/corpus/encoding/utf16le_bom.txt"]}
 {"name": "encoding_utf-16be_utf16be_bom.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "utf-16be", "hello", "tests/corpus/encoding/utf16be_bom.txt"]}
-{"name": "encoding_utf-16be_utf16be_bom.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "utf-16be", "café", "tests/corpus/encoding/utf16be_bom.txt"]}
+{"name": "encoding_utf-16be_utf16be_bom.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "utf-16be", "caf\u00e9", "tests/corpus/encoding/utf16be_bom.txt"]}
 {"name": "encoding_utf-16be_utf16be_bom.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "utf-16be", "second", "tests/corpus/encoding/utf16be_bom.txt"]}
 {"name": "encoding_utf-16be_utf16be_bom.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "utf-16be", "world", "tests/corpus/encoding/utf16be_bom.txt"]}
 {"name": "encoding_x-user-defined_xuser.txt_hello", "suite": "core", "category": "encoding", "args": ["-E", "x-user-defined", "hello", "tests/corpus/encoding/xuser.txt"]}
-{"name": "encoding_x-user-defined_xuser.txt_café", "suite": "core", "category": "encoding", "args": ["-E", "x-user-defined", "café", "tests/corpus/encoding/xuser.txt"]}
+{"name": "encoding_x-user-defined_xuser.txt_caf\u00e9", "suite": "core", "category": "encoding", "args": ["-E", "x-user-defined", "caf\u00e9", "tests/corpus/encoding/xuser.txt"]}
 {"name": "encoding_x-user-defined_xuser.txt_second", "suite": "core", "category": "encoding", "args": ["-E", "x-user-defined", "second", "tests/corpus/encoding/xuser.txt"]}
 {"name": "encoding_x-user-defined_xuser.txt_world", "suite": "core", "category": "encoding", "args": ["-E", "x-user-defined", "world", "tests/corpus/encoding/xuser.txt"]}
 {"name": "encoding_extra_0", "suite": "core", "category": "encoding", "args": ["hello", "tests/corpus/encoding/utf8_bom.txt"]}
@@ -965,8 +965,8 @@
 {"name": "phase3_regex_mode_10", "suite": "core", "category": "regex", "args": ["--sort", "path", "--no-unicode", "-n", "[a-z]+[0-9]+", "tests/corpus/search"]}
 {"name": "phase3_regex_ci", "suite": "core", "category": "regex", "args": ["--sort", "path", "-i", "(foo|bar)", "tests/corpus/search"]}
 {"name": "phase3_regex_smart", "suite": "core", "category": "regex", "args": ["--sort", "path", "-S", "(Foo|bar)", "tests/corpus/search"]}
-{"name": "phase3_regex_unicode", "suite": "core", "category": "regex", "args": ["--sort", "path", "(café|bar)", "tests/corpus/search"]}
-{"name": "phase3_regex_unicode_class", "suite": "core", "category": "regex", "args": ["--sort", "path", "(café|[α-ω]+)", "tests/corpus/search/unicode"]}
+{"name": "phase3_regex_unicode", "suite": "core", "category": "regex", "args": ["--sort", "path", "(caf\u00e9|bar)", "tests/corpus/search"]}
+{"name": "phase3_regex_unicode_class", "suite": "core", "category": "regex", "args": ["--sort", "path", "(caf\u00e9|[\u03b1-\u03c9]+)", "tests/corpus/search/unicode"]}
 {"name": "phase3_fixed_multi_ac", "suite": "core", "category": "regex", "args": ["--sort", "path", "-F", "-e", "foo", "-e", "foo2", "-e", "bar", "-e", "baz", "-e", "bak", "-e", "fo", "-e", "fooo", "-e", "x", "-e", "y", "-e", "z", "-e", "qq", "-e", "rr", "-e", "ss", "-e", "tt", "-e", "uu", "-e", "vv", "-e", "ww", "-e", "aa", "-e", "bb", "-e", "cc", "tests/corpus/search"]}
 {"name": "phase3_fixed_tie", "suite": "core", "category": "regex", "args": ["--sort", "path", "-F", "-e", "ab", "-e", "abc", "-e", "a", "tests/corpus/search"]}
 {"name": "phase3_fixed_tie_rev", "suite": "core", "category": "regex", "args": ["--sort", "path", "-F", "-e", "a", "-e", "ab", "-e", "abc", "tests/corpus/search"]}
@@ -1059,3 +1059,9 @@
 {"name": "phaseA_ctx_before_start", "suite": "core", "category": "search", "args": ["-n", "-B2", "-A1", "needle_one", "edges.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}}
 {"name": "phaseA_ctx_notrail", "suite": "core", "category": "search", "args": ["-n", "-C1", "needle_one", "notrail.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}}
 {"name": "phaseA_regex_ctx_overlap", "suite": "core", "category": "search", "args": ["-n", "-C1", "needle_[a-z]+", "edges.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}}
+{"name": "phaseC_ctx_no_lineno", "suite": "core", "category": "search", "args": ["-C1", "needle_one", "edges.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}}
+{"name": "phaseC_ctx_stats", "suite": "core", "category": "search", "args": ["-C1", "-n", "--stats", "needle_one", "edges.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}, "normalize": ["stats_time"]}
+{"name": "phaseC_ctx_custom_sep", "suite": "core", "category": "search", "args": ["-C1", "-n", "--context-separator=XX", "needle_one", "edges.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}}
+{"name": "phaseC_ctx_color", "suite": "core", "category": "search", "args": ["-C1", "-n", "--color=always", "needle_one", "edges.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}}
+{"name": "phaseC_ctx_heading", "suite": "core", "category": "search", "args": ["--sort", "path", "-C1", "-n", "--heading", "needle_one", "t.txt", "u.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}}
+{"name": "phaseC_ctx_multifile", "suite": "core", "category": "search", "args": ["--sort", "path", "-C1", "-n", "needle_one", "t.txt", "u.txt"], "cwd": "tmp", "files": {"t.txt": "alpha\nneedle_one beta\nctx two\nneedle_two gamma\ndelta\nepsilon\nneedle_one zeta\nomega", "u.txt": "  lead space\n\tneedle_one tabbed indented line that is quite long indeed\nplain\n  another\n", "edges.txt": "needle_one first\nb\nc\nneedle_one adj\nneedle_one adj2\n\n\nneedle_one last\n\n", "all.txt": "needle_one a\nneedle_one b\nneedle_one c\n", "none.txt": "a\nb\nc\n", "notrail.txt": "a\nb\nneedle_one c\nd e", "empty.txt": "", "bin.dat": "aa\u0000needle_one\u0000bb\nplain line\ncc\n", "nul.bin": "aa\u0000needle_one\u0000bb\u0000cc\u0000needle_one\u0000dd", "crlf.txt": "head\r\nneedle_one num\r\nmid\r\nneedle_two\r\nend\r\n"}}

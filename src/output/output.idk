@@ -239,6 +239,66 @@ namespace rgout
         if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
     };
 
+    // Phase C (doc/20): plain context/match line writer with one reserve and
+    // one content copy per line. Writes optional lineno + single-byte
+    // separator + content + '\n', updating byte counts and bounded streaming
+    // exactly like w_int/w_bytes.
+    def w_plain_line(Writer* w, int lineno, bool has_lineno, byte sep, byte* text, int len) -> void
+    {
+        byte[32] tmp;
+        int nd = 0;
+        int i;
+        int total;
+        int p;
+        int x;
+        if (w.failed) { return; };
+        if (has_lineno)
+        {
+            x = lineno;
+            if (x <= 0)
+            {
+                tmp[0] = (byte)'0';
+                nd = 1;
+            }
+            else
+            {
+                while (x > 0 & nd < 31)
+                {
+                    tmp[nd] = (byte)((x % 10) + 48);
+                    x = x / 10;
+                    nd++;
+                };
+            };
+            total = nd + 1 + len + 1;
+        }
+        else
+        {
+            total = len + 1;
+        };
+        if (!w_reserve(w, total)) { return; };
+        p = w.len;
+        if (has_lineno)
+        {
+            for (i = nd - 1; i >= 0; i--)
+            {
+                w.buf[p] = tmp[i];
+                p++;
+            };
+            w.buf[p] = sep;
+            p++;
+        };
+        if (len > 0)
+        {
+            memcpy((void*)(w.buf + p), (void*)text, (size_t)len);
+            p = p + len;
+        };
+        w.buf[p] = (byte)'\n';
+        p++;
+        w.len = p;
+        if (w.count_bytes) { w.counted = w.counted + (i64)total; };
+        if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
+    };
+
     def w_flush_fd(Writer* w, int fd) -> void
     {
         int off = 0;

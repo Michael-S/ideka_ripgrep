@@ -3383,6 +3383,34 @@ namespace rgsearch
         gl.n = gl.n + 1;
     };
 
+    // Phase C (doc/20): plain context output eligibility. Only options that do
+    // not add prefixes, colors, transforms or alternate terminators are
+    // eligible; everything else keeps the generic emitter.
+    def sep_is_char(byte* s, byte c) -> bool
+    {
+        if (s == (byte*)0) { return true; };
+        return s[0] == c & s[1] == (byte)0;
+    };
+
+    def context_plain_fast_eligible(SearchState* st, Options* o) -> bool
+    {
+        if (st.color_on) { return false; };
+        if (st.heading | st.show_filename) { return false; };
+        if (!sep_is_char(o.field_match_separator, (byte)':')) { return false; };
+        if (!sep_is_char(o.field_context_separator, (byte)'-')) { return false; };
+        if (st.column_on) { return false; };
+        if (o.column | o.byte_offset) { return false; };
+        if (o.vimgrep | st.vimgrep) { return false; };
+        if (o.replace !== (byte*)0) { return false; };
+        if (o.only_matching) { return false; };
+        if (o.invert_match | st.m.invert) { return false; };
+        if (o.json) { return false; };
+        if (o.trim) { return false; };
+        if (o.max_columns > 0) { return false; };
+        if (o.null_data | o.crlf) { return false; };
+        return true;
+    };
+
     def emit_store_output(SearchState* st, byte* path, LineStore* ls) -> void
     {
         Options* o = st.o;
@@ -3408,26 +3436,40 @@ namespace rgsearch
             int cur;
             if (ls.sparse_ctx)
             {
-                // Phase B sparse context store: sparse_context_collect marks
-                // the first record of each merged window with group_start, so
-                // emit windows directly without rebuilding a GroupList or
-                // re-deriving boundaries from line numbers.
-                int rptr = 0;
-                while (rptr < ls.n)
+            // Phase B sparse context store: sparse_context_collect marks
+            // the first record of each merged window with group_start, so
+            // emit windows directly without rebuilding a GroupList or
+            // re-deriving boundaries from line numbers.
+            // Phase C: plain context output bypasses emit_record and
+            // writes lineno/separator/content/term with one writer reserve.
+            bool fast = context_plain_fast_eligible(st, o);
+            int rptr = 0;
+            while (rptr < ls.n)
+            {
+                bool any = false;
+                int j;
+                int gstart = rptr;
+                int gend = rptr + 1;
+                while (gend < ls.n & !ls.lines[gend].group_start) { gend++; };
+                for (j = gstart; j < gend; j++)
                 {
-                    bool any = false;
-                    int j;
-                    int gstart = rptr;
-                    int gend = rptr + 1;
-                    while (gend < ls.n & !ls.lines[gend].group_start) { gend++; };
+                    if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched)) { any = true; break; };
+                };
+                rptr = gend;
+                if (!any) { continue; };
+                if (st.any_group_printed & st.separators_active) { emit_separator(st); };
+                st.any_group_printed = true;
+                if (fast)
+                {
                     for (j = gstart; j < gend; j++)
                     {
-                        if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched)) { any = true; break; };
+                        byte sep = (byte)'-';
+                        if (ls.lines[j].matched) { sep = (byte)':'; };
+                        w_plain_line(@st.w, ls.lines[j].lineno, st.line_number, sep, ls.lines[j].text, ls.lines[j].len);
                     };
-                    rptr = gend;
-                    if (!any) { continue; };
-                    if (st.any_group_printed & st.separators_active) { emit_separator(st); };
-                    st.any_group_printed = true;
+                }
+                else
+                {
                     for (j = gstart; j < gend; j++)
                     {
                         if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched))
@@ -3436,7 +3478,8 @@ namespace rgsearch
                         };
                     };
                 };
-                return;
+            };
+            return;
             };
             gl_init(@gl);
             for (i = 0; i < ls.n; i++)

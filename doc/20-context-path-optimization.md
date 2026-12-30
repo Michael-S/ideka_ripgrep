@@ -235,7 +235,7 @@ Only pursue after Phases A-C and re-measuring with `scripts/bench.sh`.
 |---|---|---|---|
 | A | done | Single-pass sparse context construction via neighbor expansion | removes second full-file pass; context_big 42-48 ms -> 26 ms, ratio 1.30x (was 2.4-2.8x) |
 | B | done | Emit context windows directly without regrouping | removes second record scan / GroupList rebuild; context_big 31 ms / 1.23x (Phase A 26 ms / 1.30x) |
-| C | todo | Plain context fast renderer (single reserve + memcpy per line) | context_big target ~15 ms, ratio < 1.0 vs rg |
+| C | done | Plain context fast renderer (single reserve + memcpy per line) | context_big 24 ms / 1.54x (Phase B 31 ms / 1.23x; rg varied 15-25 ms) |
 | D | todo | Micro cleanups: single line-number pass, optional NUL scan revisit | incremental; keep all gates passing |
 
 ## Completion records
@@ -330,3 +330,56 @@ Verification run:
 Remaining: Phase C (plain context fast renderer) and Phase D (micro cleanups)
 remain open; the optional direct context-line materialization in Phase B was
 not required for the window-emission change.
+
+### Phase C — plain context fast renderer (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/output/output.idk`: added `w_plain_line(Writer*, lineno, has_lineno,
+  sep, text, len)`, which formats the line number into a stack digit buffer,
+  reserves `lineno + sep + content + '\n'` once, copies the content with one
+  `memcpy`, and appends the fields in place while preserving `count_bytes` and
+  bounded `stream_flush` behavior.
+- `src/search/search.idk`: added `context_plain_fast_eligible` (and
+  `sep_is_char`) gating the fast path to plain, non-colored, non-heading,
+  single-file (no filename field) context output with default `:`/`-` field
+  separators, no `--trim`, no `--max-columns`, no column/byte-offset/vimgrep,
+  no replacement, no `-o`, no invert, no JSON, no `--null-data` and no
+  `--crlf`. `emit_store_output`'s `ls.sparse_ctx` branch uses `w_plain_line`
+  for each record on eligible output (still emitting group `--` separators and
+  setting `any_group_printed`), and falls back to `emit_record` otherwise.
+  Verified with a gdb breakpoint on `emit_record` that the fast path is taken
+  for `-C1 -n needle_token bigfile.txt`.
+- `tests/differential/manifest.jsonl`: added 6 `phaseC_ctx_*` cases covering
+  no line numbers, `--stats`, custom `--context-separator`, `--color=always`,
+  `--heading` multi-file, and plain multi-file fallback.
+
+Measured results (`bash scripts/bench.sh --reps 5 --gate`, current tree):
+
+| Workload | rg ms | ours ms | ratio | rg RSS KiB | our RSS KiB |
+|---|---:|---:|---:|---:|---:|
+| context_big (`-C1 -n`) | 15 | 24 | 1.54 | 40472 | 38480 |
+
+Absolute time dropped from Phase B's 31 ms to 24 ms (Phase A 26 ms), while
+the oracle also measured faster on this run (15 ms; shared-host variance);
+`/usr/bin/time -v -C1 -n`: wall 0.02 s, user 0.01 s, sys 0.00 s, peak RSS
+38,224 KiB, 1,227 minor faults. Output is byte-identical to `rg -j1`
+(`cmp`), and all 16 workloads pass `--gate`.
+
+Verification run:
+- `bash scripts/build.sh` succeeded.
+- `bash scripts/test.sh`: all unit/integration suites passed, including
+  `search_diff.py` 367/367, `output_diff.py` 232/232, `parallel_diff.py`
+  306/306, `test_release.py`, manifest core 1012/1012 and compressed 40/40.
+- `python3 scripts/differential.py --suite all`: 1067/1067 passed
+  (core 1012, compressed 40, slow 8, perf 7); same after
+  `bash scripts/release.sh` with `--binary "$PWD/dist/rg"` 1067/1067
+  (reproducible checksum `dd1e73f2...`).
+- `bash scripts/bench.sh --reps 5 --gate`: all 16 workloads pass.
+
+Remaining: the measured gap on `context_big` is now primarily the base
+`-n`/scan path (ours ~19 ms vs rg ~14 ms on this host, documented as
+pre-existing) rather than per-line emission; ratio did not reach <1.0 because
+the oracle also ran faster on this measurement. Phase D (micro cleanups,
+including the optional NUL-scan revisit) remains open.

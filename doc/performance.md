@@ -643,6 +643,24 @@ warm cache):
   RSS, 1,229 minor faults (Phase A: 1,263); `-j1` output `cmp` matches
   `rg -j1`. Full differential suite 1061/1061 and bench gate pass.
 
+## doc/20 Phase C — plain context fast renderer
+
+- `src/output/output.idk`: `w_plain_line` writes optional line number,
+  single-byte separator, content and `'\n'` with one `w_reserve` and one
+  `memcpy` per line, preserving `count_bytes` and bounded streaming.
+- `src/search/search.idk`: `context_plain_fast_eligible` gates the sparse
+  context emitter to plain non-colored, non-heading, single-file output with
+  default separators and no transforms/different terminators; eligible records
+  bypass `emit_record` (confirmed via gdb breakpoint) and keep group `--`
+  separators and `any_group_printed` behavior. Other options fall back
+  unchanged. Adds 6 `phaseC_ctx_*` differential cases (no `-n`, `--stats`,
+  custom separator, color, heading and multi-file fallbacks).
+- `context_big` (`-C1 -n`, 34 MiB fixture): rg 15 ms vs ours 24 ms (ratio
+  1.54x on this run; Phase B was rg 25 vs ours 31 ms). Absolute time improved
+  31 -> 24 ms; `/usr/bin/time -v`: wall 0.02 s, user 0.01 s, sys 0.00 s,
+  38,224 KiB peak RSS, 1,227 minor faults. `-j1` output `cmp` matches
+  `rg -j1`; full differential suite 1067/1067 and bench gate pass.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2
