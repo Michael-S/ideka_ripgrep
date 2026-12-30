@@ -1,6 +1,6 @@
 // Output writer abstraction and ripgrep-compatible ANSI color configuration
-// (step 10). The Writer buffers a file's rendered output and flushes it once
-// so a later parallel search can emit whole-file blocks without interleaving.
+// (step 10). The Writer buffers output; with stream_flush enabled it flushes
+// at a small threshold instead of retaining whole-file output (doc/19 phase 2).
 // Color parsing mirrors rg 14.1.0's --colors / --color error messages and its
 // ANSI escape ordering (reset, bold, underline, fg, bg, reset).
 
@@ -28,6 +28,9 @@ namespace rgout
     // Buffered writer
     // ------------------------------------------------------------------
 
+    // Default bounded-stream flush threshold (doc/19 phase 2).
+    #def W_STREAM_THRESHOLD 65536;
+
     struct Writer
     {
         byte* buf;
@@ -36,6 +39,15 @@ namespace rgout
         bool failed;
         bool count_bytes;
         i64 counted;
+        // Bounded streaming flush: when set, w_bytes/w_byte/w_int flush to
+        // the sink (stdout unless sink_fn is set) once len reaches
+        // flush_threshold, keeping capacity bounded by the threshold.
+        bool stream_flush;
+        int flush_threshold;
+        // Optional sink callback for streamed flushes:
+        // bool fn(void* sink_ctx, byte* src, int n).
+        void* sink_ctx;
+        void* sink_fn;
     };
 
     def w_init(Writer* w) -> void
@@ -46,6 +58,17 @@ namespace rgout
         w.failed = false;
         w.count_bytes = false;
         w.counted = (i64)0;
+        w.stream_flush = false;
+        w.flush_threshold = W_STREAM_THRESHOLD;
+        w.sink_ctx = (void*)0;
+        w.sink_fn = (void*)0;
+    };
+
+    // Clears pending bytes while keeping the allocated buffer for reuse
+    // across files (mirrors bb_reset_reuse).
+    def w_reset_reuse(Writer* w) -> void
+    {
+        w.len = 0;
     };
 
     def w_free(Writer* w) -> void
@@ -75,13 +98,68 @@ namespace rgout
         return true;
     };
 
+    // Writes n bytes to the stream sink: the registered callback when set,
+    // otherwise stdout (fd 1). Returns false on failure.
+    def w_stream_raw(Writer* w, byte* src, int n) -> bool
+    {
+        int off = 0;
+        long r;
+        if (n <= 0) { return true; };
+        if (w.sink_fn !== (void*)0)
+        {
+            def{}* fn(void*, byte*, int) -> bool = (byte*)w.sink_fn;
+            return fn(w.sink_ctx, src, n);
+        };
+        while (off < n)
+        {
+            r = write(1, (void*)(src + off), (size_t)(n - off));
+            if (r <= (long)0) { return false; };
+            off = off + (int)r;
+        };
+        return true;
+    };
+
+    // Flushes currently buffered bytes to the stream sink, keeping the
+    // buffer capacity allocated. Marks the writer failed on error.
+    def w_stream_pending(Writer* w) -> void
+    {
+        if (w.failed) { w.len = 0; return; };
+        if (w.len <= 0) { return; };
+        if (!w_stream_raw(w, w.buf, w.len))
+        {
+            w.failed = true;
+            w.len = 0;
+            return;
+        };
+        w.len = 0;
+    };
+
     def w_bytes(Writer* w, byte* src, int n) -> void
     {
         if (w.failed | n <= 0) { return; };
+        if (w.stream_flush)
+        {
+            if (n >= w.flush_threshold)
+            {
+                // Large payload: flush pending bytes, then stream it directly
+                // instead of growing the buffer past the threshold.
+                w_stream_pending(w);
+                if (w.failed) { return; };
+                if (!w_stream_raw(w, src, n)) { w.failed = true; return; };
+                if (w.count_bytes) { w.counted = w.counted + (i64)n; };
+                return;
+            };
+            if (w.len + n >= w.flush_threshold)
+            {
+                w_stream_pending(w);
+                if (w.failed) { return; };
+            };
+        };
         if (!w_reserve(w, n)) { return; };
         memcpy((void*)(w.buf + w.len), (void*)src, (size_t)n);
         w.len = w.len + n;
         if (w.count_bytes) { w.counted = w.counted + (i64)n; };
+        if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
     };
 
     def w_byte(Writer* w, byte b) -> void
@@ -94,6 +172,7 @@ namespace rgout
         w.buf[w.len] = b;
         w.len = w.len + 1;
         if (w.count_bytes) { w.counted = w.counted + (i64)1; };
+        if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
     };
 
     def w_slen(byte* s) -> int
@@ -146,6 +225,7 @@ namespace rgout
             w.len = w.len + 1;
         };
         if (w.count_bytes) { w.counted = w.counted + (i64)total; };
+        if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
     };
 
     def w_flush_fd(Writer* w, int fd) -> void

@@ -51,6 +51,7 @@ extern
         lseek(int, i64, int) -> i64,
         madvise(void*, size_t, int) -> int,
         get_nprocs() -> int,
+        memcpy(void*, void*, size_t) -> void*,
         malloc(size_t) -> void*,
         free(void*) -> void;
 };
@@ -2731,9 +2732,16 @@ namespace rgsearch
 
     def maybe_heading(SearchState* st, byte* path) -> void
     {
+        bool had;
         if (!st.heading | !st.show_filename) { return; };
         if (st.file_heading_printed) { return; };
-        if (st.heading_any)
+        had = st.heading_any;
+        // Publish the flags before writing header bytes so a streaming
+        // worker's chunk sink exposes the file's cross-file formatting
+        // state ahead of its first output bytes (doc/19 phase 2).
+        st.heading_any = true;
+        st.file_heading_printed = true;
+        if (had)
         {
             if (st.o.null_data) { w_byte(@st.w, (byte)0); }
             else { w_byte(@st.w, (byte)'\n'); };
@@ -2741,8 +2749,6 @@ namespace rgsearch
         out_path_styled(st, path);
         if (st.o.null | st.o.null_data) { w_byte(@st.w, (byte)0); }
         else { w_byte(@st.w, (byte)'\n'); };
-        st.heading_any = true;
-        st.file_heading_printed = true;
     };
 
     // Byte index just past maxchars UTF-8 codepoints in s[0..len).
@@ -3285,8 +3291,8 @@ namespace rgsearch
         tmp.span_off = 0;
         tmp.span_cnt = 0;
         maybe_heading(st, path);
-        emit_full_line(st, path, ls, @tmp, true, 0, false, file_offset, st.o.byte_offset, -1);
         st.any_group_printed = true;
+        emit_full_line(st, path, ls, @tmp, true, 0, false, file_offset, st.o.byte_offset, -1);
     };
 
     def emit_separator(SearchState* st) -> void
@@ -3382,8 +3388,8 @@ namespace rgsearch
                 bool ism = ls.lines[i].matched;
                 if (line_will_emit(st, @ls.lines[i], ism))
                 {
-                    emit_record(st, path, ls, @ls.lines[i], ism);
                     st.any_group_printed = true;
+                    emit_record(st, path, ls, @ls.lines[i], ism);
                 };
             };
             return;
@@ -3423,6 +3429,7 @@ namespace rgsearch
                     };
                     if (!any) { continue; };
                     if (st.any_group_printed & st.separators_active) { emit_separator(st); };
+                    st.any_group_printed = true;
                     for (j = gstart; j < gend; j++)
                     {
                         if (line_will_emit(st, @ls.lines[j], ls.lines[j].matched))
@@ -3430,7 +3437,6 @@ namespace rgsearch
                             emit_record(st, path, ls, @ls.lines[j], ls.lines[j].matched);
                         };
                     };
-                    st.any_group_printed = true;
                 };
                 gl_free(@gl);
                 return;
@@ -3455,6 +3461,7 @@ namespace rgsearch
                 };
                 if (!any) { continue; };
                 if (st.any_group_printed & st.separators_active) { emit_separator(st); };
+                st.any_group_printed = true;
                 for (j = gl.items[cur].start; j <= gl.items[cur].end; j++)
                 {
                     bool ism = ls.lines[j].matched;
@@ -3463,7 +3470,6 @@ namespace rgsearch
                         emit_record(st, path, ls, @ls.lines[j], ism);
                     };
                 };
-                st.any_group_printed = true;
             };
             gl_free(@gl);
             return;
@@ -3473,8 +3479,8 @@ namespace rgsearch
             if (!ls.lines[i].matched) { continue; };
             if (line_will_emit(st, @ls.lines[i], true))
             {
-                emit_record(st, path, ls, @ls.lines[i], true);
                 st.any_group_printed = true;
+                emit_record(st, path, ls, @ls.lines[i], true);
             };
         };
     };
@@ -3697,13 +3703,13 @@ namespace rgsearch
                 ci = line_chunk[i];
                 if (ci >= 0)
                 {
-                    if (i == cl.items[ci].line_s) { emit_ml_chunk_replaced(st, path, ls, src, src_len, ml, cl, ci); st.any_group_printed = true; };
+                    if (i == cl.items[ci].line_s) { st.any_group_printed = true; emit_ml_chunk_replaced(st, path, ls, src, src_len, ml, cl, ci); };
                     continue;
                 };
                 if (line_will_emit(st, @ls.lines[i], false))
                 {
-                    emit_record(st, path, ls, @ls.lines[i], false);
                     st.any_group_printed = true;
+                    emit_record(st, path, ls, @ls.lines[i], false);
                 };
             };
         }
@@ -3731,6 +3737,7 @@ namespace rgsearch
                 };
                 if (skipgrp & !any) { continue; };
                 if (st.any_group_printed & st.separators_active) { emit_separator(st); };
+                st.any_group_printed = true;
                 for (j = gl.items[cur].start; j <= gl.items[cur].end; j++)
                 {
                     ci = line_chunk[j];
@@ -3744,7 +3751,6 @@ namespace rgsearch
                         emit_record(st, path, ls, @ls.lines[j], ls.lines[j].matched);
                     };
                 };
-                st.any_group_printed = true;
             };
             gl_free(@gl);
         }
@@ -3755,8 +3761,8 @@ namespace rgsearch
                 ci = line_chunk[i];
                 if (ci >= 0 & i == cl.items[ci].line_s)
                 {
-                    emit_ml_chunk_replaced(st, path, ls, src, src_len, ml, cl, ci);
                     st.any_group_printed = true;
+                    emit_ml_chunk_replaced(st, path, ls, src, src_len, ml, cl, ci);
                 };
             };
         };
@@ -5395,17 +5401,35 @@ namespace rgsearch
     // ------------------------------------------------------------------
     // Step 14: parallel per-file search workers with ordered flushing.
     // Workers pull file indices from a shared queue bounded to a window
-    // ahead of the main thread's ordered flusher, so whole-file output
-    // blocks are emitted in walker order without unbounded buffering and
-    // lines within a file are never interleaved. Each worker owns its
-    // compiled Matcher (the regex VM keeps per-program scratch state) and
-    // its own SearchState/Writer.
+    // ahead of the main thread's ordered flusher, so output is emitted in
+    // walker order without unbounded buffering and lines within a file are
+    // never interleaved. Each worker owns its compiled Matcher (the regex
+    // VM keeps per-program scratch state) and its own SearchState.
+    // Phase 2 (doc/19): workers stream output into fixed-size chunks queued
+    // per task under the shared mutex; the flusher drains results[next]'s
+    // chunks in task order (also before the task finishes) and the worker
+    // blocks when its task's queued bytes exceed PAR_QUEUE_LIMIT, bounding
+    // memory while keeping parallel output byte-identical to -j1.
     // ------------------------------------------------------------------
+
+    #def PAR_CHUNK_SIZE 65536;
+    #def PAR_QUEUE_LIMIT 1048576;
+
+    struct OutChunk
+    {
+        OutChunk* next;
+        int len;
+        byte* buf;
+    };
 
     struct ParResult
     {
         bool done;
-        Writer w;
+        OutChunk* c_head;
+        OutChunk* c_tail;
+        int c_queued;
+        i64 out_counted;
+        bool out_failed;
         Writer errw;
         bool found;
         bool errors;
@@ -5452,7 +5476,15 @@ namespace rgsearch
         int compile_failed;
         int found_any;
         int n_workers;
+        int chunk_limit;
         ParResult* results;
+    };
+
+    struct ParSink
+    {
+        ParShared* sh;
+        ParResult* r;
+        SearchState* lst;
     };
 
     def par_worker_count(Options* o, int n_entries) -> int
@@ -5472,6 +5504,7 @@ namespace rgsearch
     def par_init_worker_state(SearchState* st, ParShared* sh, Matcher* m, bool first) -> void
     {
         Matcher saved;
+        Writer savedw;
         if (!first)
         {
             // Reuse the worker's Matcher (and its regex VM thread-list
@@ -5479,9 +5512,20 @@ namespace rgsearch
             // `m` would reset generation counters while the shared `seen`
             // arrays retain newer generations, silently dropping threads.
             saved = st.m;
+            // Keep the streaming output buffer's capacity across files too
+            // (doc/19 phase 2); per-file output state is reset below.
+            savedw = st.w;
         };
         init_state(st, sh.o, m);
-        if (!first) { st.m = saved; };
+        if (!first)
+        {
+            st.m = saved;
+            st.w = savedw;
+        };
+        w_reset_reuse(@st.w);
+        st.w.counted = (i64)0;
+        st.w.failed = false;
+        st.w.count_bytes = false;
         st.show_filename = sh.show_filename;
         st.colors = sh.colors;
         st.color_on = sh.color_on;
@@ -5505,6 +5549,87 @@ namespace rgsearch
         st.t_total_start_ns = sh.t_total_start_ns;
     };
 
+    // ------------------------------------------------------------------
+    // doc/19 phase 2: ordered parallel output chunks.
+    // ------------------------------------------------------------------
+
+    def par_chunk_new(int n) -> OutChunk*
+    {
+        OutChunk* c;
+        byte* buf;
+        c = (OutChunk*)malloc((size_t)((sizeof(OutChunk) + 7) / 8));
+        if (c == (OutChunk*)0) { return (OutChunk*)0; };
+        buf = (byte*)malloc((size_t)n);
+        if (buf == (byte*)0) { free((void*)c); return (OutChunk*)0; };
+        c.next = (OutChunk*)0;
+        c.len = n;
+        c.buf = buf;
+        return c;
+    };
+
+    def par_chunk_free(OutChunk* c) -> void
+    {
+        if (c.buf !== (byte*)0) { free((void*)c.buf); };
+        free((void*)c);
+    };
+
+    // Writer sink callback for a parallel worker: splits the payload into
+    // PAR_CHUNK_SIZE chunks, queues them on the current task's result under
+    // the shared mutex, and blocks while the task's queued bytes exceed the
+    // backpressure limit. Returns false when stopped or out of memory (the
+    // Writer then marks itself failed).
+    def par_sink_write(void* ctx, byte* src, int n) -> bool
+    {
+        ParSink* ps = (ParSink*)ctx;
+        ParShared* sh = ps.sh;
+        ParResult* r = ps.r;
+        SearchState* lst = ps.lst;
+        OutChunk* c;
+        OutChunk* tail;
+        int off = 0;
+        int take;
+        if (n <= 0) { return true; };
+        while (off < n)
+        {
+            take = n - off;
+            if (take > PAR_CHUNK_SIZE) { take = PAR_CHUNK_SIZE; };
+            c = par_chunk_new(take);
+            if (c == (OutChunk*)0) { return false; };
+            memcpy((void*)c.buf, (void*)(src + off), (size_t)take);
+            mutex_lock(sh.mu);
+            while (sh.stop == 0 & r.c_queued + take > sh.chunk_limit)
+            {
+                condvar_wait(sh.work_cv, sh.mu);
+            };
+            if (sh.stop !== 0)
+            {
+                mutex_unlock(sh.mu);
+                par_chunk_free(c);
+                return false;
+            };
+            // Publish the file's cross-file formatting flags before the
+            // chunk becomes visible, so the flusher can emit headings or
+            // separators ahead of this file's first output bytes.
+            r.heading_printed = lst.file_heading_printed;
+            r.group_printed = lst.any_group_printed;
+            tail = r.c_tail;
+            if (tail == (OutChunk*)0)
+            {
+                r.c_head = c;
+            }
+            else
+            {
+                tail.next = c;
+            };
+            r.c_tail = c;
+            r.c_queued = r.c_queued + take;
+            condvar_broadcast(sh.done_cv);
+            mutex_unlock(sh.mu);
+            off = off + take;
+        };
+        return true;
+    };
+
     def par_worker(void* arg) -> void*
     {
         ParShared* sh = (ParShared*)arg;
@@ -5514,9 +5639,11 @@ namespace rgsearch
         byte[512] err;
         int idx;
         ParResult* r;
+        ParSink sink;
         bool ok;
         bool first_task = true;
         init_state_scratch(@lst);
+        w_init(@lst.w);
         ok = mat_compile(@m, o, @err[0], 512);
         if (!ok)
         {
@@ -5547,22 +5674,26 @@ namespace rgsearch
 
             par_init_worker_state(@lst, sh, @m, first_task);
             first_task = false;
+            sink.sh = sh;
+            sink.r = @sh.results[idx];
+            sink.lst = @lst;
+            lst.w.stream_flush = true;
+            lst.w.flush_threshold = PAR_CHUNK_SIZE;
+            lst.w.sink_ctx = (void*)@sink;
+            lst.w.sink_fn = (void*)@par_sink_write;
             process_file(@lst, sh.entries[idx].path, sh.entries[idx].explicit_root,
                          sh.entries[idx].is_stdin);
+            // Flush any tail bytes still buffered in the worker's Writer
+            // into the sink before handing the task to the flusher.
+            w_stream_pending(@lst.w);
 
             r = @sh.results[idx];
-            r.w = lst.w;
-            lst.w.buf = (byte*)0;
-            lst.w.len = 0;
-            lst.w.cap = 0;
             r.errw = lst.errw;
             lst.errw.buf = (byte*)0;
             lst.errw.len = 0;
             lst.errw.cap = 0;
             r.found = lst.found;
             r.errors = lst.errors;
-            r.heading_printed = lst.file_heading_printed;
-            r.group_printed = lst.any_group_printed;
             r.stat_matches = lst.stat_matches;
             r.stat_lines = lst.stat_lines;
             r.stat_files_with = lst.stat_files_with;
@@ -5574,6 +5705,10 @@ namespace rgsearch
             r.j_files_with = lst.j_files_with;
             r.j_bytes_searched = lst.j_bytes_searched;
             mutex_lock(sh.mu);
+            r.heading_printed = lst.file_heading_printed;
+            r.group_printed = lst.any_group_printed;
+            r.out_counted = lst.w.counted;
+            r.out_failed = lst.w.failed;
             r.done = true;
             if (lst.found & sh.o.quiet & !sh.o.stats & !sh.o.json)
             {
@@ -5587,6 +5722,7 @@ namespace rgsearch
             mutex_unlock(sh.mu);
         };
         mat_free(@m);
+        w_free(@lst.w);
         free_state_scratch(@lst);
         return (void*)0;
     };
@@ -5615,7 +5751,11 @@ namespace rgsearch
         for (i = 0; i < n_entries; i++)
         {
             results[i].done = false;
-            w_init(@results[i].w);
+            results[i].c_head = (OutChunk*)0;
+            results[i].c_tail = (OutChunk*)0;
+            results[i].c_queued = 0;
+            results[i].out_counted = (i64)0;
+            results[i].out_failed = false;
             w_init(@results[i].errw);
             results[i].found = false;
             results[i].errors = false;
@@ -5674,6 +5814,7 @@ namespace rgsearch
         sh.compile_failed = 0;
         sh.found_any = 0;
         sh.n_workers = nw;
+        sh.chunk_limit = PAR_QUEUE_LIMIT;
         sh.results = results;
         sh.mu = mu;
         sh.work_cv = work_cv;
@@ -5696,89 +5837,157 @@ namespace rgsearch
         };
 
         st.w.count_bytes = st.mode == MODE_NORMAL & !o.json;
+        // Ordered chunk draining streams through the flusher's own Writer
+        // with bounded flushing (doc/19 phase 2).
+        st.w.stream_flush = true;
+        st.w.flush_threshold = PAR_CHUNK_SIZE;
+        bool emitted_prefix = false;
+        bool have_chunks;
+        bool task_done;
+        bool hp;
+        bool gp;
+        OutChunk* chain;
+        OutChunk* cnx;
         while (next < n_entries)
         {
             mutex_lock(sh.mu);
-            while (!sh.results[next].done & sh.stop == 0)
+            while (true)
             {
+                r = @sh.results[next];
+                if (r.c_head !== (OutChunk*)0) { break; };
+                if (r.done) { break; };
+                if (sh.stop !== 0) { broke = true; break; };
                 condvar_wait(sh.done_cv, sh.mu);
             };
-            if (!sh.results[next].done)
+            if (broke)
             {
                 mutex_unlock(sh.mu);
-                broke = true;
                 break;
+            };
+            r = @sh.results[next];
+            have_chunks = r.c_head !== (OutChunk*)0;
+            task_done = r.done;
+            hp = r.heading_printed;
+            gp = r.group_printed;
+            chain = (OutChunk*)0;
+            if (have_chunks)
+            {
+                chain = r.c_head;
+                r.c_head = (OutChunk*)0;
+                r.c_tail = (OutChunk*)0;
+                r.c_queued = 0;
+                // Wake workers blocked on this task's backpressure limit.
+                condvar_broadcast(sh.work_cv);
             };
             mutex_unlock(sh.mu);
 
-            r = @sh.results[next];
             // Cross-file formatting state matches the sequential path:
             // heading blank line between files, or '--' before a file's
             // first context group when a previous file already printed one.
-            if (sh.heading)
+            if (!emitted_prefix)
             {
-                if (r.heading_printed & global_heading_any)
+                if (sh.heading)
                 {
-                    if (o.null_data) { w_byte(@st.w, (byte)0); }
-                    else { w_byte(@st.w, (byte)'\n'); };
-                };
-                if (r.heading_printed) { global_heading_any = true; };
-            }
-            else
-            {
-                if (r.group_printed & sh.separators_active & global_any_group)
-                {
-                    if (o.context_separator !== (byte*)0)
+                    if (hp & global_heading_any)
                     {
-                        w_puts(@st.w, o.context_separator);
-                        out_simple_term(st);
+                        if (o.null_data) { w_byte(@st.w, (byte)0); }
+                        else { w_byte(@st.w, (byte)'\n'); };
                     };
+                    if (hp) { global_heading_any = true; };
+                }
+                else
+                {
+                    if (gp & sh.separators_active & global_any_group)
+                    {
+                        if (o.context_separator !== (byte*)0)
+                        {
+                            w_puts(@st.w, o.context_separator);
+                            out_simple_term(st);
+                        };
+                    };
+                    if (gp) { global_any_group = true; };
                 };
-                if (r.group_printed) { global_any_group = true; };
+                emitted_prefix = true;
             };
-            w_flush(@st.w);
+
+            bool out_cb = st.w.count_bytes;
+            st.w.count_bytes = false;
+            while (chain !== (OutChunk*)0)
+            {
+                cnx = chain.next;
+                w_bytes(@st.w, chain.buf, chain.len);
+                par_chunk_free(chain);
+                chain = cnx;
+            };
+            st.w.count_bytes = out_cb;
             if (st.w.failed)
             {
                 broke = true;
-            }
-            else
-            {
-                w_flush(@r.w);
-                if (r.w.failed) { st.w.failed = true; broke = true; };
-                st.w.counted = st.w.counted + r.w.counted;
-            };
-            w_flush_fd(@r.errw, 2);
-            w_free(@r.errw);
-            w_free(@r.w);
-            if (r.found) { st.found = true; };
-            if (r.errors) { st.errors = true; };
-            st.stat_matches = st.stat_matches + r.stat_matches;
-            st.stat_lines = st.stat_lines + r.stat_lines;
-            st.stat_files_with = st.stat_files_with + r.stat_files_with;
-            st.stat_files_searched = st.stat_files_searched + r.stat_files_searched;
-            st.stat_bytes_searched = st.stat_bytes_searched + r.stat_bytes_searched;
-            st.j_matches = st.j_matches + r.j_matches;
-            st.j_lines = st.j_lines + r.j_lines;
-            st.j_searches = st.j_searches + r.j_searches;
-            st.j_files_with = st.j_files_with + r.j_files_with;
-            st.j_bytes_searched = st.j_bytes_searched + r.j_bytes_searched;
-            next++;
-            mutex_lock(sh.mu);
-            sh.next_flush = next;
-            condvar_broadcast(sh.work_cv);
-            mutex_unlock(sh.mu);
-            if (broke)
-            {
                 mutex_lock(sh.mu);
                 sh.stop = 1;
                 condvar_broadcast(sh.work_cv);
+                condvar_broadcast(sh.done_cv);
                 mutex_unlock(sh.mu);
                 break;
             };
+
+            if (task_done & !have_chunks)
+            {
+                // Task finished with no chunks left: emit diagnostics in file
+                // order and merge counters exactly as the sequential path.
+                w_flush(@st.w);
+                if (st.w.failed)
+                {
+                    broke = true;
+                }
+                else
+                {
+                    if (r.out_failed)
+                    {
+                        st.w.failed = true;
+                        broke = true;
+                    }
+                    else
+                    {
+                        st.w.counted = st.w.counted + r.out_counted;
+                    };
+                };
+                w_flush_fd(@r.errw, 2);
+                w_free(@r.errw);
+                r.errw.buf = (byte*)0;
+                r.errw.len = 0;
+                r.errw.cap = 0;
+                if (r.found) { st.found = true; };
+                if (r.errors) { st.errors = true; };
+                st.stat_matches = st.stat_matches + r.stat_matches;
+                st.stat_lines = st.stat_lines + r.stat_lines;
+                st.stat_files_with = st.stat_files_with + r.stat_files_with;
+                st.stat_files_searched = st.stat_files_searched + r.stat_files_searched;
+                st.stat_bytes_searched = st.stat_bytes_searched + r.stat_bytes_searched;
+                st.j_matches = st.j_matches + r.j_matches;
+                st.j_lines = st.j_lines + r.j_lines;
+                st.j_searches = st.j_searches + r.j_searches;
+                st.j_files_with = st.j_files_with + r.j_files_with;
+                st.j_bytes_searched = st.j_bytes_searched + r.j_bytes_searched;
+                next++;
+                emitted_prefix = false;
+                mutex_lock(sh.mu);
+                sh.next_flush = next;
+                condvar_broadcast(sh.work_cv);
+                mutex_unlock(sh.mu);
+                if (broke)
+                {
+                    mutex_lock(sh.mu);
+                    sh.stop = 1;
+                    condvar_broadcast(sh.work_cv);
+                    mutex_unlock(sh.mu);
+                    break;
+                };
+            };
         };
 
-        // Stop and join every worker, then release any result buffers that
-        // were produced but not flushed after an early break.
+        // Stop and join every worker, then release any queued chunks and
+        // error buffers that were produced but not flushed after an early break.
         mutex_lock(sh.mu);
         sh.stop = 1;
         condvar_broadcast(sh.work_cv);
@@ -5787,10 +5996,16 @@ namespace rgsearch
         for (i = 0; i < created; i++) { thread_join(threads[i]); };
         for (i = 0; i < n_entries; i++)
         {
-            if (results[i].done & results[i].w.buf !== (byte*)0)
+            chain = results[i].c_head;
+            while (chain !== (OutChunk*)0)
             {
-                w_free(@results[i].w);
+                cnx = chain.next;
+                par_chunk_free(chain);
+                chain = cnx;
             };
+            results[i].c_head = (OutChunk*)0;
+            results[i].c_tail = (OutChunk*)0;
+            results[i].c_queued = 0;
             if (results[i].done & results[i].errw.buf !== (byte*)0)
             {
                 w_free(@results[i].errw);
@@ -5937,6 +6152,11 @@ namespace rgsearch
         }
         else
         {
+        // Sequential output streams through the bounded Writer (doc/19
+        // phase 2): safe to flush inside a file because no other file can
+        // interleave and diagnostics go to st.errw.
+        st.w.stream_flush = true;
+        st.w.flush_threshold = 65536;
         for (i = 0; i < n_entries; i++)
         {
             if (st.quiet & st.found & !o.stats & !o.json) { break; };

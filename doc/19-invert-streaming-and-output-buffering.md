@@ -513,3 +513,76 @@ Verification run:
   differs).
 - No known gaps; `-o` with `-v` intentionally remains on the build-lines path
   until a later phase covers span-based invert excerpts explicitly.
+
+### Phase 2 — Bound and reuse the output Writer (implemented)
+
+Files changed:
+- `src/output/output.idk`: `Writer` gained `stream_flush`, `flush_threshold`
+  (default `W_STREAM_THRESHOLD` 64 KiB), `sink_ctx`/`sink_fn` callback fields,
+  `w_stream_raw` (callback or stdout fd), `w_stream_pending`, and
+  `w_reset_reuse`. `w_bytes`/`w_byte`/`w_int` flush at the threshold in order;
+  `w_bytes` streams payloads >= threshold directly without growing the buffer;
+  capacity stays <= threshold; byte counting and failure semantics preserved.
+- `src/search/search.idk`:
+  - Sequential loop sets `st.w.stream_flush = true` (threshold 64 KiB); final
+    `w_flush` calls kept.
+  - Parallel path replaced whole-file `ParResult.w` with per-task linked
+    `OutChunk` (64 KiB) queues under `sh.mu`. Workers stream via
+    `par_sink_write` (writer sink callback), block while a task has more than
+    `PAR_QUEUE_LIMIT` (1 MiB) queued bytes, publish cross-file formatting flags
+    with each chunk, and flush the writer tail with `w_stream_pending` before
+    completion. Worker output buffers keep capacity across files
+    (`par_init_worker_state` saves/restores `st.w`).
+  - Ordered flusher drains `results[next]` chunks incrementally (also before
+    the task finishes), emits heading/separator state once per file before its
+    first chunk, skips `st.w.counted` while copying chunks (worker
+    `out_counted` is merged at completion, matching old counting), flushes
+    `st.w` before per-file stderr, merges stats/found/errors as before, and
+    frees queued chunks and `errw` on all exit paths.
+  - To make cross-file heading/context flags visible before a file's first
+    bytes, `maybe_heading` and all `any_group_printed` assignments now set
+    their flags before writing output bytes (behavior unchanged).
+- `tests/unit/output_test.idk`: Writer streaming tests (threshold flush order,
+  direct large payload, capacity retention, `w_reset_reuse`, byte counting,
+  sink failure).
+- `tests/integration/parallel_diff.py`: large-file streaming cases (two
+  120k/90k-line files plus small file) comparing default/-j2/-j3/-j4/
+  `--threads=2`/`-j 0` against `-j1` for normal, invert, heading,
+  heading+context, context, count and quiet modes, plus `rg -j1` comparisons.
+- `doc/performance.md`: added the doc/19 Phase 2 results section and updated
+  the remaining-gaps note.
+
+Measurements (`/usr/bin/time -v`, warm cache, this host):
+- `-j1 -v needle_token bigfile.txt`: wall 0.05 s, user 0.05 s, sys 0.00 s,
+  peak RSS 36,940 KiB, minor faults 894 (doc/19 start: 0.17-0.19 s /
+  146.6 MiB / 39,707; Phase 1: 0.16 s / 102,904 KiB / 25,693). `strace -c`
+  shows 528 `write` calls and 16 `mmap`s. Matches rg's ~40 MiB / ~1k faults.
+- `-j1 -v -c needle_token bigfile.txt`: wall 0.02 s, peak RSS 36,940 KiB,
+  895 faults (unchanged shape).
+- `-j1 --json`: 0.12 s / 65,140 KiB / 13,358 faults; `-j1 -r FOO`: 0.10 s /
+  65,136 KiB / 13,341 faults (generic record store still dominates; Phase 4).
+- `-j1 -C1 -n`: 0.02 s / 38,904 KiB / 1,689 faults.
+- Parallel memory bound: two 35 MiB files with `-j3 -v` use 73,176 KiB peak
+  RSS (two input mappings plus bounded buffers) and output is byte-identical
+  to `-j1`; `-j1` over the same two files uses 36,940 KiB (maps one at a time).
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 gates pass; `invert_big` is
+  rg 51 ms vs ours 59 ms (1.15x, rg RSS 40,484 vs ours 37,196 KiB), from
+  Phase 1's 171 ms / 3.62x; `invert_count_big` 36 vs 38 ms (1.04x).
+
+Verification run:
+- `bash scripts/test.sh` passes (unit incl. new output_test checks, integration,
+  parallel_diff 294/294, differential manifest core 966/966, compressed 40/40).
+- `python3 scripts/differential.py --suite all` passes 1021/1021; after
+  `bash scripts/release.sh` (checksum `569137c5...`),
+  `python3 scripts/differential.py --binary $PWD/dist/rg --suite all` passes
+  1021/1021 (core=966, compressed=40, perf=7, slow=8).
+- `--stats` bytes-printed counts verified equal to rg on sequential and
+  parallel directory runs (`basic`, `context`, `nested`, `unicode`); a
+  `parallel_diff.py` quiet+`--stats` case was not added because stat timing
+  lines vary between runs.
+- Broken pipe (`-v bigfile | head -1`) exits 1; parallel explicit-file error
+  ordering (missing path between two files) matches `-j1` byte-for-byte for
+  stdout and stderr.
+- No known gaps; worker matcher/regex scratch behavior unchanged. Output
+  parity for all Phase 1 flags is preserved through the existing differential
+  manifest plus the new parallel streaming cases.

@@ -20,6 +20,40 @@ def has_sub(byte* s, byte* sub) -> bool
     return false;
 };
 
+struct SinkCtx
+{
+    byte* buf;
+    int len;
+    int cap;
+    bool fail;
+};
+
+def test_sink(void* ctx, byte* src, int n) -> bool
+{
+    SinkCtx* s = (SinkCtx*)ctx;
+    int i = 0;
+    if (s.fail) { return false; };
+    if (s.len + n > s.cap) { s.fail = true; return false; };
+    while (i < n)
+    {
+        s.buf[s.len + i] = src[i];
+        i++;
+    };
+    s.len = s.len + n;
+    return true;
+};
+
+def sink_eq(SinkCtx* s, byte* expected) -> bool
+{
+    int i = 0;
+    while (expected[i] !== (byte)0)
+    {
+        if (i >= s.len | s.buf[i] !== expected[i]) { return false; };
+        i++;
+    };
+    return i == s.len;
+};
+
 def main() -> int
 {
     ColorConfig c;
@@ -87,6 +121,53 @@ def main() -> int
     w.count_bytes = false;
     w_byte(@w, (byte)'!');
     if (w.counted !== (i64)6 | w.len !== 7) { println("FAIL: writer uncounted"); return 1; };
+    w_free(@w);
+
+    // Bounded streaming flush (doc/19 phase 2): flushes in order at the
+    // threshold, streams large payloads directly, keeps capacity, counts
+    // bytes, reuses storage, and reports sink failure.
+    byte[4096] sbuf;
+    SinkCtx sk;
+    int cap_before;
+    sk.buf = @sbuf[0];
+    sk.len = 0;
+    sk.cap = 4096;
+    sk.fail = false;
+    w_init(@w);
+    w.stream_flush = true;
+    w.flush_threshold = 8;
+    w.count_bytes = true;
+    w.sink_ctx = (void*)@sk;
+    w.sink_fn = (void*)@test_sink;
+    w_bytes(@w, "abc", 3);
+    if (w.len !== 3 | sk.len !== 0) { println("FAIL: stream small no flush"); return 1; };
+    w_bytes(@w, "defg", 4);
+    if (w.len !== 7 | sk.len !== 0) { println("FAIL: stream below threshold"); return 1; };
+    w_bytes(@w, "h", 1);
+    if (w.len !== 1 | sk.len !== 7) { println("FAIL: stream threshold flush"); return 1; };
+    cap_before = w.cap;
+    w_bytes(@w, "ijklmnop", 8);
+    if (w.len !== 0 | sk.len !== 16) { println("FAIL: stream large direct"); return 1; };
+    if (w.cap > cap_before) { println("FAIL: stream grew capacity"); return 1; };
+    w_bytes(@w, "z", 1);
+    if (!sink_eq(@sk, "abcdefghijklmnop")) { println("FAIL: stream order"); return 1; };
+    if (w.counted !== (i64)17) { println("FAIL: stream count"); return 1; };
+    w_reset_reuse(@w);
+    if (w.len !== 0 | w.cap !== cap_before | w.buf == (byte*)0) { println("FAIL: writer reset reuse"); return 1; };
+    w_free(@w);
+
+    // Sink failure marks the writer failed and drops pending bytes.
+    sk.len = 0;
+    sk.fail = true;
+    w_init(@w);
+    w.stream_flush = true;
+    w.flush_threshold = 4;
+    w.sink_ctx = (void*)@sk;
+    w.sink_fn = (void*)@test_sink;
+    w_bytes(@w, "abcd", 4);
+    if (!w.failed | w.len !== 0) { println("FAIL: stream sink failure"); return 1; };
+    w_bytes(@w, "more", 4);
+    if (!w.failed | w.len !== 0 | sk.len !== 0) { println("FAIL: stream failed drops"); return 1; };
     w_free(@w);
 
     println("PASS: output_test");

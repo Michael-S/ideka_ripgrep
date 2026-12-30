@@ -441,6 +441,44 @@ Summary of measured effects across Phases 1-4 (doc/18):
   --suite all` passes 1021/1021 against `dist/rg`, and release build is
   reproducible.
 
+## Phase 2 follow-up (doc/19) — bound and reuse the output Writer
+
+- `src/output/output.idk`: `Writer` gained bounded streaming (`stream_flush`,
+  `flush_threshold`, default `W_STREAM_THRESHOLD` 64 KiB) with `w_stream_raw`
+  (stdout fd or an optional `sink_fn(void*, byte*, int) -> bool` callback),
+  `w_stream_pending`, and `w_reset_reuse`. `w_bytes`/`w_byte`/`w_int` flush in
+  order at the threshold; payloads at or above the threshold stream directly
+  without growing the buffer. Capacity stays at or below the threshold, byte
+  counting is preserved, and sink failure sets `failed`.
+- `src/search/search.idk`: the sequential search loop enables bounded
+  flushing on `st.w`; parallel workers stream into `PAR_CHUNK_SIZE` (64 KiB)
+  linked `OutChunk`s queued per `ParResult` under the shared mutex, with
+  per-task backpressure at `PAR_QUEUE_LIMIT` (1 MiB). The ordered flusher
+  drains `results[next]` chunks incrementally in task order, emits cross-file
+  heading/separator state before the first chunk (pre-write flag publishing in
+  `maybe_heading` and the `any_group_printed` emitters), merges counters and
+  flushes per-file stderr in order, and frees queued chunks on every exit
+  path. Worker output buffers keep their capacity across files.
+- `-v needle_token bigfile.txt` (`/usr/bin/time -v`, warm cache, this host):
+  wall 0.05 s, user 0.05 s, sys 0.00 s, peak RSS 36,940 KiB, 894 minor
+  faults (doc/19 start: 0.17-0.19 s / 146.6 MiB / 39,707; Phase 1: 0.16 s /
+  102,904 KiB / 25,693). `strace -c` shows 528 `write` calls (~64 KiB each)
+  and 16 `mmap`s instead of whole-file buffer growth. `-v -c` stays at
+  0.02 s / 36,940 KiB / 895 faults.
+- JSON (`--json`: 0.12 s / 65,140 KiB / 13,358 faults) and replacement
+  (`-r FOO`: 0.10 s / 65,136 KiB / 13,341 faults) are unchanged in shape:
+  their remaining memory is the generic record stores, targeted by Phase 4.
+- Parallel streaming check: two 35 MiB files with `-j3 -v` use 73,176 KiB
+  peak RSS (two input mappings plus bounded buffers) and output is
+  byte-identical to `-j1`; 294/294 parallel differential checks pass with new
+  large-file streaming cases.
+- `scripts/bench.sh --reps 3 --gate` passes all 16 workloads; `invert_big` is
+  rg 51 ms vs ours 59 ms (1.15x, RSS 40,484 vs 37,196 KiB), from the Phase 1
+  171 ms / 3.62x, and `invert_count_big` is 36 vs 38 ms (1.04x).
+- Added `Writer` unit tests for threshold flushing, direct large payloads,
+  capacity retention, `w_reset_reuse`, byte counting and sink failure, plus
+  large-file parallel streaming cases in `tests/integration/parallel_diff.py`.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
@@ -452,10 +490,10 @@ Summary of measured effects across Phases 1-4 (doc/18):
   Unicode case-folded literals; capture extraction still uses the Pike VM.
 - Literal extraction, the multi-literal engine and non-matching-byte
   analysis (Phase 3) are implemented; sparse invert/context and lazy line
-  records (Phase 4) are implemented. Plain `-v` output now streams without a
-  per-line record store (doc/19 Phase 1), but the writer still buffers a whole
-  file's output until doc/19 Phase 2 bounds it; JSON/replacement paths still
-  build whole-file line stores.
+  records (Phase 4) are implemented. Plain `-v` output streams without a
+  per-line record store (doc/19 Phase 1), and the sequential and parallel
+  output writers are now bounded (doc/19 Phase 2); JSON/replacement paths still
+  build whole-file line stores and their growth still copies (doc/19 Phase 4).
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.

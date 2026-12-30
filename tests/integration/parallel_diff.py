@@ -114,6 +114,38 @@ cmp_seq_par("dir-binary", ["-n", "foo", "tests/corpus/search/binary"])
 cmp_seq_par("dir-sort", ["--sort", "path", "-n", "foo", "tests/corpus/search"])
 cmp_seq_par("dir-multiline", ["-U", "-n", "foo", "tests/corpus/search/multiline"])
 
+# --- bounded streaming output in parallel mode (doc/19 phase 2) ---
+# Large files whose output exceeds multiple 64 KiB chunks and the per-task
+# backpressure window; parallel output must still be byte-identical to -j1.
+import tempfile
+
+
+def write_big(dirpath, name, nlines):
+    path = os.path.join(dirpath, name)
+    with open(path, "w") as f:
+        for i in range(nlines):
+            if i % 500 == 0:
+                f.write("line %06d foo bar\n" % i)
+            else:
+                f.write("line %06d filler text here\n" % i)
+    return path
+
+
+with tempfile.TemporaryDirectory() as td:
+    big1 = write_big(td, "big1.txt", 120000)
+    big2 = write_big(td, "big2.txt", 90000)
+    small = write_big(td, "small.txt", 200)
+    cmp_seq_par("stream-normal", ["-n", "foo", big1, small])
+    cmp_seq_par("stream-invert", ["-v", "-n", "foo", big1, small])
+    cmp_seq_par("stream-heading", ["--heading", "-n", "foo", big1, small, big2])
+    cmp_seq_par("stream-heading-context", ["--heading", "-C1", "foo", big1, small, big2])
+    cmp_seq_par("stream-context", ["-C1", "foo", big2, small])
+    cmp_seq_par("stream-count", ["-c", "foo", big1, small])
+    cmp_seq_par("stream-quiet", ["-q", "foo", big1, small])
+    cmp_seq_par("stream-quiet-late", ["-q", "foo", small, big1])
+    cmp_rg("stream-files-invert", ["-v", "-n", "foo", big1, small])
+    cmp_rg("stream-files-heading-ctx", ["--heading", "-C1", "foo", big1, small, big2])
+
 for label, detail in failures[:20]:
     print("FAIL:", label, detail)
 print("parallel_diff: %d/%d checks passed" % (checks - len(failures), checks))
