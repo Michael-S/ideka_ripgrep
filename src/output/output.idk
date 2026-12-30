@@ -124,7 +124,7 @@ namespace rgout
         for (i = n - 1; i >= 0; i--) { w_byte(w, tmp[i]); };
     };
 
-    def w_flush(Writer* w) -> void
+    def w_flush_fd(Writer* w, int fd) -> void
     {
         int off = 0;
         long n;
@@ -135,7 +135,7 @@ namespace rgout
         };
         while (off < w.len)
         {
-            n = write(1, (void*)(w.buf + off), (size_t)(w.len - off));
+            n = write(fd, (void*)(w.buf + off), (size_t)(w.len - off));
             if (n <= (long)0)
             {
                 w.failed = true;
@@ -147,6 +147,11 @@ namespace rgout
             };
         };
         w.len = 0;
+    };
+
+    def w_flush(Writer* w) -> void
+    {
+        w_flush_fd(w, 1);
     };
 
     // Decides whether --color=auto/always/never (or ansi) should emit colors

@@ -268,6 +268,7 @@ namespace rgsearch
         bool separators_active;
         bool any_group_printed;
         Writer w;
+        Writer errw;
         ColorConfig colors;
         bool color_on;
         bool match_color;
@@ -368,16 +369,16 @@ namespace rgsearch
         return *q;
     };
 
-    def s_write_int_err(i64 v) -> void
+    def s_write_int_err(Writer* ew, i64 v) -> void
     {
         byte[32] tmp;
         int n = 0;
         int i;
         i64 x = v;
-        if (x < (i64)0) { write(2, "-", (size_t)1); x = -x; };
+        if (x < (i64)0) { w_byte(ew, (byte)'-'); x = -x; };
         if (x == (i64)0)
         {
-            write(2, "0", (size_t)1);
+            w_byte(ew, (byte)'0');
             return;
         };
         while (x > (i64)0 & n < 31)
@@ -388,11 +389,11 @@ namespace rgsearch
         };
         for (i = n - 1; i >= 0; i--)
         {
-            write(2, (void*)@tmp[i], (size_t)1);
+            w_byte(ew, tmp[i]);
         };
     };
 
-    def s_print_err(byte* path) -> void
+    def s_print_err(Writer* ew, byte* path) -> void
     {
         byte[32] num;
         byte* es;
@@ -400,59 +401,59 @@ namespace rgsearch
         if (e == 0) { e = 5; };
         es = strerror(e);
         if (es == (byte*)0) { es = "Unknown error\0"; };
-        write(2, "rg: ", (size_t)4);
-        s_write(path, s_len(path));
-        write(2, ": ", (size_t)2);
-        s_write(es, s_len(es));
-        write(2, " (os error ", (size_t)11);
-        s_write_int_err((i64)e);
-        write(2, ")\n", (size_t)2);
+        w_puts(ew, "rg: ");
+        w_bytes(ew, path, s_len(path));
+        w_puts(ew, ": ");
+        w_bytes(ew, es, s_len(es));
+        w_puts(ew, " (os error ");
+        s_write_int_err(ew, (i64)e);
+        w_puts(ew, ")\n");
     };
 
     // ------------------------------------------------------------------
     // Step 12 decompression / preprocessor error formatting
     // ------------------------------------------------------------------
 
-    def s_eputs(byte* s) -> void
+    def s_eputs(Writer* ew, byte* s) -> void
     {
         int n = s_len(s);
-        if (n > 0) { write(2, (void*)s, (size_t)n); };
+        if (n > 0) { w_bytes(ew, s, n); };
     };
 
-    def s_dashes() -> void
+    def s_dashes(Writer* ew) -> void
     {
         int i;
-        for (i = 0; i < 79; i++) { write(2, "-", (size_t)1); };
-        write(2, "\n", (size_t)1);
+        for (i = 0; i < 79; i++) { w_byte(ew, (byte)'-'); };
+        w_byte(ew, (byte)'\n');
     };
 
     // Rust Debug-style quoting used by rg for command arguments: double
     // quoted with backslash escapes for quote, backslash and common controls.
-    def s_write_quoted(byte* s) -> void
+    def s_write_quoted(Writer* ew, byte* s) -> void
     {
         int i = 0;
         byte c;
         byte[1] one;
-        write(2, "\"", (size_t)1);
+        w_byte(ew, (byte)'"');
         while (s[i] !== (byte)0)
         {
             c = s[i];
-            if (c == (byte)'"') { write(2, "\\\"", (size_t)2); i++; continue; };
-            if (c == (byte)'\\') { write(2, "\\\\", (size_t)2); i++; continue; };
-            if (c == (byte)10) { write(2, "\\n", (size_t)2); i++; continue; };
-            if (c == (byte)13) { write(2, "\\r", (size_t)2); i++; continue; };
-            if (c == (byte)9) { write(2, "\\t", (size_t)2); i++; continue; };
+            if (c == (byte)'"') { w_puts(ew, "\\\""); i++; continue; };
+            if (c == (byte)'\\') { w_puts(ew, "\\\\"); i++; continue; };
+            if (c == (byte)10) { w_puts(ew, "\\n"); i++; continue; };
+            if (c == (byte)13) { w_puts(ew, "\\r"); i++; continue; };
+            if (c == (byte)9) { w_puts(ew, "\\t"); i++; continue; };
             one[0] = c;
-            write(2, @one[0], (size_t)1);
+            w_bytes(ew, @one[0], 1);
             i++;
         };
-        write(2, "\"", (size_t)1);
+        w_byte(ew, (byte)'"');
     };
 
     // Formats rg's child-command error:
     //   rg: PATH: MSG: 'PROG' 'PATH': <stderr is empty>
     // or with a 79-dash box around the captured stderr.
-    def s_cmd_error_box(byte* path, bool has_cmd_msg, byte* prog, ByteBuf* errbuf) -> void
+    def s_cmd_error_box(Writer* ew, byte* path, bool has_cmd_msg, byte* prog, ByteBuf* errbuf) -> void
     {
         int a = 0;
         int b = errbuf.len;
@@ -470,48 +471,48 @@ namespace rgsearch
             if (c == (byte)32 | c == (byte)10 | c == (byte)13 | c == (byte)9 | c == (byte)11 | c == (byte)12) { b--; }
             else { break; };
         };
-        write(2, "rg: ", (size_t)4);
-        write(2, (void*)path, (size_t)s_len(path));
-        write(2, ": ", (size_t)2);
+        w_puts(ew, "rg: ");
+        w_bytes(ew, path, s_len(path));
+        w_puts(ew, ": ");
         if (has_cmd_msg)
         {
-            s_eputs("preprocessor command failed: '");
-            s_write_quoted(prog);
-            s_eputs(" ");
-            s_write_quoted(path);
-            s_eputs("'");
+            s_eputs(ew, "preprocessor command failed: '");
+            s_write_quoted(ew, prog);
+            s_eputs(ew, " ");
+            s_write_quoted(ew, path);
+            s_eputs(ew, "'");
         };
         if (b <= a)
         {
-            if (has_cmd_msg) { s_eputs(": <stderr is empty>\n"); }
-            else { s_eputs("<stderr is empty>\n"); };
+            if (has_cmd_msg) { s_eputs(ew, ": <stderr is empty>\n"); }
+            else { s_eputs(ew, "<stderr is empty>\n"); };
             return;
         };
-        if (has_cmd_msg) { s_eputs(": \n"); }
-        else { s_eputs("\n"); };
-        s_dashes();
-        write(2, (void*)(errbuf.buf + a), (size_t)(b - a));
-        write(2, "\n", (size_t)1);
-        s_dashes();
+        if (has_cmd_msg) { s_eputs(ew, ": \n"); }
+        else { s_eputs(ew, "\n"); };
+        s_dashes(ew);
+        w_bytes(ew, errbuf.buf + a, b - a);
+        w_byte(ew, (byte)'\n');
+        s_dashes(ew);
     };
 
-    def s_pre_start_error(byte* path, byte* pre, int e) -> void
+    def s_pre_start_error(Writer* ew, byte* path, byte* pre, int e) -> void
     {
         byte* es;
         if (e == 0) { e = 2; };
         es = strerror(e);
         if (es == (byte*)0) { es = "Unknown error\0"; };
-        s_eputs("rg: ");
-        write(2, (void*)path, (size_t)s_len(path));
-        s_eputs(": preprocessor command could not start: '");
-        s_write_quoted(pre);
-        s_eputs(" ");
-        s_write_quoted(path);
-        s_eputs("': ");
-        s_eputs(es);
-        s_eputs(" (os error ");
-        s_write_int_err((i64)e);
-        s_eputs(")\n");
+        s_eputs(ew, "rg: ");
+        w_bytes(ew, path, s_len(path));
+        s_eputs(ew, ": preprocessor command could not start: '");
+        s_write_quoted(ew, pre);
+        s_eputs(ew, " ");
+        s_write_quoted(ew, path);
+        s_eputs(ew, "': ");
+        s_eputs(ew, es);
+        s_eputs(ew, " (os error ");
+        s_write_int_err(ew, (i64)e);
+        s_eputs(ew, ")\n");
     };
 
     // ------------------------------------------------------------------
@@ -4830,7 +4831,7 @@ namespace rgsearch
         {
             if (!read_fd_all(0, @buf))
             {
-                if (o.messages) { s_print_err(path); };
+                if (o.messages) { s_print_err(@st.errw, path); };
                 st.errors = true;
                 bb_free(@buf);
                 return;
@@ -4852,7 +4853,7 @@ namespace rgsearch
             };
             if (load_mm < 0)
             {
-                if (o.messages) { s_print_err(path); };
+                if (o.messages) { s_print_err(@st.errw, path); };
                 st.errors = true;
                 bb_free(@buf);
                 return;
@@ -4861,7 +4862,7 @@ namespace rgsearch
             {
                 if (!read_file_all(path, @buf))
                 {
-                    if (o.messages) { s_print_err(path); };
+                    if (o.messages) { s_print_err(@st.errw, path); };
                     st.errors = true;
                     bb_free(@buf);
                     return;
@@ -4886,7 +4887,7 @@ namespace rgsearch
             };
             if (comp_status == COMP_START_FAILED)
             {
-                s_pre_start_error(path, o.pre, comp_spawn_errno);
+                s_pre_start_error(@st.errw, path, o.pre, comp_spawn_errno);
                 bb_free(@comp_err);
                 st.errors = true;
                 bb_free(@buf);
@@ -4896,18 +4897,18 @@ namespace rgsearch
             {
                 if (o.pre !== (byte*)0)
                 {
-                    s_cmd_error_box(path, true, o.pre, @comp_err);
+                    s_cmd_error_box(@st.errw, path, true, o.pre, @comp_err);
                 }
                 else
                 {
-                    s_cmd_error_box(path, false, (byte*)0, @comp_err);
+                    s_cmd_error_box(@st.errw, path, false, (byte*)0, @comp_err);
                 };
                 st.errors = true;
                 input_failed = true;
             }
             elif (comp_status == COMP_NOMEM)
             {
-                if (o.messages) { s_print_err(path); };
+                if (o.messages) { s_print_err(@st.errw, path); };
                 bb_free(@comp_err);
                 st.errors = true;
                 bb_free(@buf);
@@ -4918,7 +4919,7 @@ namespace rgsearch
 
         if (!apply_encoding(@buf, o))
         {
-            if (o.messages) { s_print_err(path); };
+            if (o.messages) { s_print_err(@st.errw, path); };
             st.errors = true;
             bb_free(@buf);
             return;
@@ -5316,6 +5317,7 @@ namespace rgsearch
         st.t_search_start_ns = (i64)0;
         st.t_total_start_ns = (i64)0;
         w_init(@st.w);
+        w_init(@st.errw);
         if (o.before_context_set) { st.before = o.before_context; }
         else { st.before = o.context; };
         if (o.after_context_set) { st.after = o.after_context; }
@@ -5339,6 +5341,7 @@ namespace rgsearch
     {
         bool done;
         Writer w;
+        Writer errw;
         bool found;
         bool errors;
         bool heading_printed;
@@ -5382,6 +5385,7 @@ namespace rgsearch
         int window;
         int stop;
         int compile_failed;
+        int found_any;
         int n_workers;
         ParResult* results;
     };
@@ -5485,6 +5489,10 @@ namespace rgsearch
             lst.w.buf = (byte*)0;
             lst.w.len = 0;
             lst.w.cap = 0;
+            r.errw = lst.errw;
+            lst.errw.buf = (byte*)0;
+            lst.errw.len = 0;
+            lst.errw.cap = 0;
             r.found = lst.found;
             r.errors = lst.errors;
             r.heading_printed = lst.file_heading_printed;
@@ -5501,6 +5509,14 @@ namespace rgsearch
             r.j_bytes_searched = lst.j_bytes_searched;
             mutex_lock(sh.mu);
             r.done = true;
+            if (lst.found & sh.o.quiet & !sh.o.stats & !sh.o.json)
+            {
+                // Quiet mode needs only the first match: stop handing out
+                // work and let the flusher exit as soon as it sees `stop`.
+                sh.found_any = 1;
+                sh.stop = 1;
+                condvar_broadcast(sh.work_cv);
+            };
             condvar_broadcast(sh.done_cv);
             mutex_unlock(sh.mu);
         };
@@ -5533,6 +5549,7 @@ namespace rgsearch
         {
             results[i].done = false;
             w_init(@results[i].w);
+            w_init(@results[i].errw);
             results[i].found = false;
             results[i].errors = false;
             results[i].heading_printed = false;
@@ -5588,6 +5605,7 @@ namespace rgsearch
         if (sh.window < 2) { sh.window = 2; };
         sh.stop = 0;
         sh.compile_failed = 0;
+        sh.found_any = 0;
         sh.n_workers = nw;
         sh.results = results;
         sh.mu = mu;
@@ -5662,6 +5680,8 @@ namespace rgsearch
                 if (r.w.failed) { st.w.failed = true; broke = true; };
                 st.w.counted = st.w.counted + r.w.counted;
             };
+            w_flush_fd(@r.errw, 2);
+            w_free(@r.errw);
             w_free(@r.w);
             if (r.found) { st.found = true; };
             if (r.errors) { st.errors = true; };
@@ -5704,8 +5724,13 @@ namespace rgsearch
             {
                 w_free(@results[i].w);
             };
+            if (results[i].done & results[i].errw.buf !== (byte*)0)
+            {
+                w_free(@results[i].errw);
+            };
         };
         if (st.w.failed) { st.broken_pipe = true; };
+        if (sh.found_any !== 0) { st.found = true; };
         if (sh.compile_failed !== 0) { st.errors = true; };
         for (i = 0; i < nw; i++) { ffree((void*)threads[i]); };
         ffree((void*)threads);
@@ -5834,9 +5859,7 @@ namespace rgsearch
         st.match_color = st.colors.match.present;
 
         int nw = par_worker_count(o, n_entries);
-        bool use_par = nw > 1 & !o.quiet & !o.json & !o.sort_files &
-                       o.sort == (byte*)0 & o.sortr == (byte*)0 &
-                       !o.stats & !o.search_zip & o.pre == (byte*)0;
+        bool use_par = nw > 1;
         if (use_par)
         {
             for (i = 0; i < n_entries; i++)
@@ -5855,6 +5878,7 @@ namespace rgsearch
             if (st.quiet & st.found & !o.stats & !o.json) { break; };
             process_file(@st, entries[i].path, entries[i].explicit_root, entries[i].is_stdin);
             w_flush(@st.w);
+            w_flush_fd(@st.errw, 2);
             if (st.w.failed)
             {
                 st.broken_pipe = true;
@@ -5862,9 +5886,11 @@ namespace rgsearch
             };
         };
         };
+        w_flush_fd(@st.errw, 2);
 
         if (st.broken_pipe)
         {
+            w_free(@st.errw);
             w_free(@st.w);
             pathlist_free(@pl);
             mat_free(@m);
@@ -5876,6 +5902,7 @@ namespace rgsearch
             w_flush(@st.w);
             if (st.w.failed)
             {
+                w_free(@st.errw);
                 w_free(@st.w);
                 pathlist_free(@pl);
                 mat_free(@m);
@@ -5888,6 +5915,7 @@ namespace rgsearch
             w_flush(@st.w);
             if (st.w.failed)
             {
+                w_free(@st.errw);
                 w_free(@st.w);
                 pathlist_free(@pl);
                 mat_free(@m);
@@ -5895,6 +5923,7 @@ namespace rgsearch
             };
         };
         w_flush(@st.w);
+        w_free(@st.errw);
         w_free(@st.w);
         pathlist_free(@pl);
         mat_free(@m);

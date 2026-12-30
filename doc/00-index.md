@@ -87,9 +87,11 @@ and the release summary in `doc/usage.md` / `README.md`.
 
 Follow-up performance work from `doc/17-performance-improvements.md`:
 phases 1 (mmap/input view), 2 (slot-less regex span path + lazy byte DFA),
-3 (AST literal extraction, multi-literal engine, non-matching-byte analysis)
-and 4 (sparse invert/context line stores, lazy line-record loop for early
-exit) are implemented; phases 5–6 remain planned.
+3 (AST literal extraction, multi-literal engine, non-matching-byte analysis),
+4 (sparse invert/context line stores, lazy line-record loop for early
+exit) and 5 (parallel `-z`/`--pre` via `posix_spawnp`, ordered stderr capture,
+parallel `--stats`/`--json`/`-q`/`--sort` with quiet early-stop; compressed_tree
+67->19 ms) are implemented; phase 6 remains planned.
 
 ## Global definition of done
 

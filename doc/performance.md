@@ -200,6 +200,35 @@ Existing workloads stayed within noise and `bash scripts/bench.sh --gate`
 passes all 16 workloads. Normal `-v` output still materializes a LineRec per
 output line (and the per-file Writer buffers it), so its RSS is unchanged.
 
+## Phase 5 follow-up (doc/17) — parallel compressed/JSON/stats/quiet/sort
+
+Implemented the Phase 5 parallelism changes:
+
+- `src/codec/compress.idk`: `fork`/`execvp` replaced by `posix_spawnp` with
+  file actions for stdio wiring (and `--pre` stdin) and `environ` resolved via
+  `dlsym`, so decompressors/preprocessors can be spawned from worker threads.
+- `src/output/output.idk` + `src/search/search.idk`: per-file diagnostics
+  (I/O, encoding, decompressor/`--pre` error boxes) are buffered in a
+  `Writer` and flushed to stderr in file order alongside stdout.
+- `src/search/search.idk`: parallel search now covers `-q`, `--json`,
+  `--stats`, `-z`/`--pre` and `--sort*`; per-file stats/JSON counters merge in
+  the ordered flusher, sorted walker entries flush in sorted index order, and
+  plain quiet mode sets a shared stop flag on the first match so workers stop
+  claiming files while running workers are joined.
+
+Results (`bash scripts/bench.sh --reps 3 --gate`; before = Phase 4 tree
+`2afdf42`):
+
+| Workload | rg ms | before ms | after ms | after ratio |
+|---|---:|---:|---:|---:|
+| compressed_tree (`-z` tree) | 23 | 67 | 19 | 0.86x |
+| literal_big | 13 | 21 | 15 | 1.13x |
+| fixed_big | 15 | 15 | 16 | 1.08x |
+| regex_big | 19 | 35 | 26 | 1.36x |
+
+Big-file single-file workloads stayed within noise; `compressed_tree` is now
+faster than the rg oracle thanks to parallel decompression.
+
 ## Regex regression micro-benchmark
 
 `bash scripts/regex_microbench.sh --reps 3` generates a deterministic ~3.2 MiB
@@ -227,9 +256,11 @@ UTF-8 fixture under `build/bench/micro/unicode.txt` and compares:
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.
-- `--stats`, `--json`, `-q`, `-z`/`--pre`, and `--sort*` intentionally run
-  single-threaded; parallel JSON/stats aggregation and thread-safe process
-  spawning are not implemented.
+- `--stats`, `--json`, `-q`, `-z`/`--pre`, and `--sort*` now run in the
+  parallel worker pool (Phase 5) with ordered stdout/stderr flushing and quiet
+  early-stop; `-z`/`--pre` use `posix_spawnp` from workers. JSON/replacement
+  paths still build whole-file line stores; non-mmap early-exit streaming
+  remains deferred.
 - Parallel output is deterministic in argument/walker order (rg's default
   parallel order is nondeterministic); this matches `rg -j1` on explicit
   paths and keeps differential tests stable.

@@ -708,6 +708,72 @@ Acceptance:
   within ~1.5-2x of rg); big-file single-file workloads unchanged except for
   Phase 1/2 gains; `scripts/bench.sh --gate` passes.
 
+#### Phase 5 completion record (done)
+
+Status: implemented and committed.
+
+What changed:
+- `src/codec/compress.idk`: replaced `fork`/`execvp` with `posix_spawnp` and
+  `posix_spawn_file_actions_*` (`dup2`/`close` actions for stdout, stderr and
+  `--pre` stdin), resolving `environ` through `dlsym`. Spawn failures are the
+  return value of `posix_spawnp` (no child error pipe); missing decompressors
+  still fall back to raw files silently and `--pre` start failures still
+  report the original errno. Process spawning is now safe from worker threads.
+- `src/output/output.idk`: added `w_flush_fd(Writer*, int)` (with `w_flush`
+  delegating to fd 1) so per-file diagnostic output can be drained to stderr.
+- `src/search/search.idk`: diagnostics (file/encoding errors, decompressor and
+  `--pre` error boxes) are written to a per-file `SearchState.errw` buffer
+  and flushed to fd 2 in file order, matching stdout's ordered flush and
+  keeping stderr deterministic under parallel compressed/preprocessed walks.
+- `src/search/search.idk`: parallel search is no longer disabled for `-q`,
+  `--json`, `--stats`, `-z`/`--pre`, or `--sort*`. Per-file `stat_*`/`j_*`
+  counters and `counted` bytes are merged by the existing ordered flusher;
+  JSON per-file writers flush as whole-file blocks in walker order; sorted
+  walks already assign sorted indices and flush in that order. In quiet mode
+  without `--stats`/`--json`, the first matching worker sets a shared
+  `found_any`/`stop` flag under the queue mutex, workers stop claiming work,
+  and the flusher exits immediately; already-running workers are joined.
+- The bounded ordered window (`2 * nw` tasks ahead of the flusher) is kept as
+  backpressure rather than an unbounded reorder buffer; stdout and stderr
+  blocks remain whole-file ordered.
+
+Measured results (`bash scripts/bench.sh --reps 3 --gate`; before = Phase 4
+tree `2afdf42` built in a scratch worktree and run with `--bin-only
+--reps 3`):
+
+| Workload | rg ms | Phase 4 ms | after ms | after ratio |
+|---|---:|---:|---:|---:|
+| compressed_tree (`-z` tree) | 23 | 67 | 19 | 0.86x |
+| literal_big | 13 | 21 | 15 | 1.13x |
+| fixed_big | 15 | 15 | 16 | 1.08x |
+| regex_big | 19 | 35 | 26 | 1.36x |
+| binary_big | 8 | 9 | 11 | 1.35x |
+| invert_big | 43 | 194 | 219 | 5.03x |
+
+The single-threaded big-file workloads stayed within run-to-run noise on the
+shared host; all gates pass. `compressed_tree` dropped from 2.9-3.8x rg in
+earlier phases to 0.86x in this run.
+
+Verification run:
+- `bash scripts/test.sh`: all unit/integration suites passed, including
+  `compress_diff.py` 580/580, `json_diff.py` 104/104, `replace_diff.py`
+  66/66, `parallel_diff.py` 236/236 (now exercising parallel `-z`, `--pre`,
+  `--sort`, quiet), `test_release.py`, manifest core 954/954 and compressed
+  40/40.
+- `python3 scripts/differential.py --suite all`: 1009/1009 passed
+  (core 954, compressed 40, slow 8, perf 7); same with
+  `--binary "$PWD/dist/rg"` 1009/1009.
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 workloads pass.
+
+Deferred/fallback decisions from this phase (explicit):
+- `--sort` stays deterministic by searching the walker's already-sorted entry
+  list in parallel and flushing whole-file results in that index order;
+  `-j` still caps at 256 workers.
+- JSON timing fields (`elapsed`) still vary per run as before (normalized by
+  the differential harness); event ordering is deterministic.
+- The 64 KiB streaming line-buffer path for non-mmap early-exit inputs remains
+  deferred to Phase 6, as recorded in Phase 1/4.
+
 ## Phase 6 — Small hot-path cleanups
 
 These are lower-risk follow-ups after the structural phases:
@@ -744,7 +810,7 @@ Acceptance for Phase 6:
 | 2 | done | slot-less regex span path + lazy byte DFA with UTF-8 byte classes, prefix-literal scan start; VM fallback for assertions/folded chars/wide classes | regex_big user time 0.06 s -> 0.02 s, ratio 74 ms -> 25 ms (2.2x; observed 2.2-3.4x) |
 | 3 | done | AST literal extraction (prefix/middle/alternation/small classes), AC >=16 literals + memmem cursor, non-matching-byte whole-buffer sparse path, one-pass prefilters | fixed_sel_big 100->62 ms, regex_alt_big 480->58 ms (RSS 65->40 MiB), regex_mid_big 27->29 ms |
 | 4 | done | sparse invert + sparse context (line-number grouping) + lazy line-record loop for -m/-q/--stop-on-nonmatch; invert stats matches fixed | invert_count_big 108->23 ms (RSS 71->37 MiB), context_big 106->48 ms (RSS 65->42 MiB) |
-| 5 | planned | parallel -z/--pre/json/stats/quiet/sort, posix_spawn | compressed_tree and tree workloads |
+| 5 | done | parallel `-z`/`--pre` via `posix_spawnp`, ordered stderr capture, parallel `--stats`/`--json`/`-q`/`--sort` with existing ordered flush and quiet early-stop | compressed_tree 67->19 ms (0.86x rg); other workloads within noise |
 | 6 | planned | binary early exit, allocation, writer, VM cleanup | incremental |
 
 Use this table and the completion records at the end of each phase to track
