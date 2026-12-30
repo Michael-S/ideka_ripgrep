@@ -699,16 +699,37 @@ warm cache):
   separators, no-lineno, empty content, byte counting). Full suites pass
   1067/1067 and bench gate passes; all doc/20 phases complete.
 
+## doc/21 Phase A — prefix-pruned multi-literal scan
+
+- `mat_store_lits` (`src/search/search.idk`) now builds a prefix-minimal,
+  deduplicated scan set over the `-F` literal table and resolves each
+  candidate position against the full table by lowest original pattern index
+  (preserving leftmost-first ordering and span length). `mat_setup_cand` prunes
+  the regex required-literal set the same way (start positions are unchanged).
+- For `fixed_sel_big` the six literals reduce to the two prefix-minimal
+  scans `{needle_, alpha_be}`; no output or matching semantics change.
+- Targeted Python timing probe (median of 20 warm runs, `/dev/null`):
+  `fixed_sel_big` full 47.2 -> 27.4 ms, `-c` 46.1 -> 23.4 ms (rg ~21-23 ms);
+  single-literal 12.8 -> 13.6 ms (unchanged within noise); six non-matching
+  disjoint literals remain ~66 ms (Phase B target).
+- `bash scripts/bench.sh --reps 5 --gate` all 16 workloads pass; this run
+  measured `fixed_sel_big` rg 35 ms vs ours 31 ms (0.88x), `fixed_big` 1.25x,
+  `literal_big` 1.41x, `regex_alt_big` 1.29x.
+- Added 8 `phaseA_lit_*` differential cases (prefix overlap both orders,
+  duplicates, color, replace, JSON, `-w` fallback, 16-pattern shared-prefix
+  set); full differential 1075/1075 passes.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2
   byte DFA and Phase 3 literal extraction; the remaining cost is per-line
-  candidate scanning and output formatting. The multi-pattern/fixed workloads
-  are the highest relative-cost cases (`fixed_sel_big` ~2.2-2.6x, gate 5x;
-  `regex_mid_big` ~2.0-2.9x, gate 8x; `regex_alt_big` ~1.0-1.6x). Broad
-  Unicode classes exceed the DFA size cap and fall back to the slot-less Pike
-  VM, though non-ASCII prefix literals are now extracted
-  (`needle_[α-ω]+[0-9]+` micro-benchmark is ~8 vs 10 ms).
+  candidate scanning and output formatting. `fixed_sel_big` improved from
+  ~2.2-2.6x to ~0.9-1.2x with doc/21 Phase A (gate 5x); disjoint multi-literal
+  sets still do one memmem pass per literal (~66 ms for six non-matching
+  literals) and are the Phase B target. `regex_mid_big` is ~2.0-2.9x (gate 8x)
+  and `regex_alt_big` ~1.0-1.6x. Broad Unicode classes exceed the DFA size cap
+  and fall back to the slot-less Pike VM, though non-ASCII prefix literals are
+  now extracted (`needle_[α-ω]+[0-9]+` micro-benchmark is ~8 vs 10 ms).
 - The DFA falls back to the slot-less VM for assertions (`^`/`$`/`\b`) and
   Unicode case-folded literals; capture extraction still uses the Pike VM.
 - Literal extraction, the multi-literal engine and non-matching-byte

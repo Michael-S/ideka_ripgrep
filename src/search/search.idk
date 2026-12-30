@@ -268,6 +268,11 @@ namespace rgsearch
         int n_lits;
         byte** lit_ptrs;
         int* lit_lens;
+        // Phase A (doc/21): prefix-minimal, deduplicated literal subset used
+        // for scanning; matches are resolved against lit_ptrs/lit_lens.
+        int n_lit_scan;
+        byte** lit_scan_ptrs;
+        int* lit_scan_lens;
         // Phase 3 required-literal candidate set extracted from the regex
         // analysis (every match contains at least one candidate).
         int cand_n;
@@ -1152,12 +1157,67 @@ namespace rgsearch
         return true;
     };
 
+    def mat_is_prefix(byte* a, int alen, byte* b, int blen) -> bool
+    {
+        int i;
+        if (alen <= 0 | alen > blen) { return false; };
+        for (i = 0; i < alen; i++)
+        {
+            if (a[i] !== b[i]) { return false; };
+        };
+        return true;
+    };
+
+    def mat_prefix_eq(byte* hay, int len, int pos, byte* pat, int plen) -> bool
+    {
+        int i;
+        if (plen <= 0 | pos < 0 | pos + plen > len) { return false; };
+        for (i = 0; i < plen; i++)
+        {
+            if (hay[pos + i] !== pat[i]) { return false; };
+        };
+        return true;
+    };
+
+    // Phase A (doc/21): a literal is redundant for scanning when another
+    // literal is a prefix of it (every occurrence of the longer literal starts
+    // at an occurrence of the shorter one), or when an identical literal with
+    // a lower pattern index already exists. Returns true when index i is kept.
+    def mat_lit_scan_keep(byte** ptrs, int* lens, int n, int i) -> bool
+    {
+        int j;
+        for (j = 0; j < n; j++)
+        {
+            if (j == i) { continue; };
+            if (!mat_is_prefix(ptrs[j], lens[j], ptrs[i], lens[i])) { continue; };
+            if (lens[j] < lens[i]) { return false; };
+            if (lens[j] == lens[i] & j < i) { return false; };
+        };
+        return true;
+    };
+
+    // Lowest pattern index that matches at pos gives leftmost-first ordering;
+    // the full pattern length is needed for the span end.
+    def mat_lit_resolve_end(Matcher* m, byte* hay, int len, int pos) -> int
+    {
+        int i;
+        for (i = 0; i < m.n_lits; i++)
+        {
+            if (mat_prefix_eq(hay, len, pos, m.lit_ptrs[i], m.lit_lens[i]))
+            {
+                return pos + m.lit_lens[i];
+            };
+        };
+        return pos + 1;
+    };
+
     def mat_store_lits(Matcher* m, Options* o) -> bool
     {
         int n = o.n_patterns;
         int i;
         int j;
         int len;
+        int nscan = 0;
         byte* src;
         byte* copy;
         if (n < 1) { return false; };
@@ -1177,7 +1237,39 @@ namespace rgsearch
         };
         m.n_lits = n;
         m.lit_fast = true;
-        m.lit_next = (int*)fmalloc((size_t)n * (size_t)4);
+        m.lit_scan_ptrs = (byte**)fmalloc((size_t)n * (size_t)8);
+        m.lit_scan_lens = (int*)fmalloc((size_t)n * (size_t)4);
+        if (m.lit_scan_ptrs == (byte**)0 | m.lit_scan_lens == (int*)0)
+        {
+            m.n_lit_scan = 0;
+        }
+        else
+        {
+            for (i = 0; i < n; i++)
+            {
+                if (mat_lit_scan_keep(m.lit_ptrs, m.lit_lens, n, i))
+                {
+                    m.lit_scan_ptrs[nscan] = m.lit_ptrs[i];
+                    m.lit_scan_lens[nscan] = m.lit_lens[i];
+                    nscan++;
+                };
+            };
+            m.n_lit_scan = nscan;
+        };
+        if (m.n_lit_scan <= 0)
+        {
+            // Fallback: scan every literal (e.g. allocation failure).
+            for (i = 0; i < n; i++)
+            {
+                if (m.lit_scan_ptrs !== (byte**)0)
+                {
+                    m.lit_scan_ptrs[i] = m.lit_ptrs[i];
+                    m.lit_scan_lens[i] = m.lit_lens[i];
+                };
+            };
+            m.n_lit_scan = n;
+        };
+        m.lit_next = (int*)fmalloc((size_t)m.n_lit_scan * (size_t)4);
         m.lit_hay = (byte*)0;
         m.lit_hay_len = -1;
         m.lit_last_start = -1;
@@ -1241,13 +1333,44 @@ namespace rgsearch
         };
         m.cand_prefix = m.re.lits_prefix;
         m.cand_valid = true;
-        m.cand_next = (int*)fmalloc((size_t)ls.n * (size_t)4);
+        // Phase A (doc/21): scan only the prefix-minimal, deduplicated subset.
+        // Every dropped literal starts with a kept one, so presence and
+        // earliest candidate position are unchanged.
+        byte** sp;
+        int* sl;
+        int nscan = 0;
+        sp = (byte**)fmalloc((size_t)ls.n * (size_t)8);
+        sl = (int*)fmalloc((size_t)ls.n * (size_t)4);
+        if (sp == (byte**)0 | sl == (int*)0)
+        {
+            if (sp !== (byte**)0) { ffree((void*)sp); };
+            if (sl !== (int*)0) { ffree((void*)sl); };
+            m.cand_n = ls.n;
+        }
+        else
+        {
+            for (i = 0; i < ls.n; i++)
+            {
+                if (mat_lit_scan_keep(m.cand_ptrs, m.cand_lens, ls.n, i))
+                {
+                    sp[nscan] = m.cand_ptrs[i];
+                    sl[nscan] = m.cand_lens[i];
+                    nscan++;
+                };
+            };
+            ffree((void*)m.cand_ptrs);
+            ffree((void*)m.cand_lens);
+            m.cand_ptrs = sp;
+            m.cand_lens = sl;
+            m.cand_n = nscan;
+        };
+        m.cand_next = (int*)fmalloc((size_t)m.cand_n * (size_t)4);
         m.cand_hay = (byte*)0;
         m.cand_hay_len = -1;
         m.cand_last_start = -1;
-        if (ls.n >= 16)
+        if (m.cand_n >= 16)
         {
-            m.ac_ok = ac_build(@m.ac, m.cand_ptrs, m.cand_lens, ls.n);
+            m.ac_ok = ac_build(@m.ac, m.cand_ptrs, m.cand_lens, m.cand_n);
         };
     };
 
@@ -1395,6 +1518,7 @@ namespace rgsearch
         int abs_pos;
         int best_abs = -1;
         int best_len = 0;
+        int nscan;
         int apos;
         int alen;
         int apid;
@@ -1407,11 +1531,14 @@ namespace rgsearch
             out.end = apos + alen;
             return true;
         };
+        nscan = m.n_lit_scan;
+        if (nscan <= 0) { nscan = m.n_lits; };
         if (m.lit_next == (int*)0)
         {
-            for (i = 0; i < m.n_lits; i++)
+            for (i = 0; i < nscan; i++)
             {
-                rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]);
+                if (m.lit_scan_ptrs !== (byte**)0) { rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_scan_ptrs[i], m.lit_scan_lens[i]); }
+                else { rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]); };
                 if (rel >= 0)
                 {
                     abs_pos = start + rel;
@@ -1424,22 +1551,23 @@ namespace rgsearch
             };
             if (best_abs < 0) { return false; };
             out.start = best_abs;
-            out.end = best_abs + best_len;
+            out.end = mat_lit_resolve_end(m, hay, len, best_abs);
             return true;
         };
         if (m.lit_hay !== hay | m.lit_hay_len !== len | start <= 0 | start < m.lit_last_start)
         {
-            for (i = 0; i < m.n_lits; i++) { m.lit_next[i] = -1; };
+            for (i = 0; i < nscan; i++) { m.lit_next[i] = -1; };
             m.lit_hay = hay;
             m.lit_hay_len = len;
         };
         m.lit_last_start = start;
-        for (i = 0; i < m.n_lits; i++)
+        for (i = 0; i < nscan; i++)
         {
             rel = m.lit_next[i];
             if (rel < start)
             {
-                rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]);
+                if (m.lit_scan_ptrs !== (byte**)0) { rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_scan_ptrs[i], m.lit_scan_lens[i]); }
+                else { rel = rgbuf::mem_find_literal(hay + start, len - start, m.lit_ptrs[i], m.lit_lens[i]); };
                 if (rel >= 0) { rel = start + rel; } else { rel = len + 1; };
                 m.lit_next[i] = rel;
             };
@@ -1454,7 +1582,7 @@ namespace rgsearch
         };
         if (best_abs < 0) { return false; };
         out.start = best_abs;
-        out.end = best_abs + best_len;
+        out.end = mat_lit_resolve_end(m, hay, len, best_abs);
         return true;
     };
 
@@ -1470,6 +1598,9 @@ namespace rgsearch
         m.n_lits = 0;
         m.lit_ptrs = (byte**)0;
         m.lit_lens = (int*)0;
+        m.n_lit_scan = 0;
+        m.lit_scan_ptrs = (byte**)0;
+        m.lit_scan_lens = (int*)0;
         m.cand_n = 0;
         m.cand_ptrs = (byte**)0;
         m.cand_lens = (int*)0;
@@ -1605,6 +1736,11 @@ namespace rgsearch
         };
         if (m.lit_lens !== (int*)0) { ffree((void*)m.lit_lens); };
         mat_cand_free(m);
+        if (m.lit_scan_ptrs !== (byte**)0) { ffree((void*)m.lit_scan_ptrs); };
+        if (m.lit_scan_lens !== (int*)0) { ffree((void*)m.lit_scan_lens); };
+        m.lit_scan_ptrs = (byte**)0;
+        m.lit_scan_lens = (int*)0;
+        m.n_lit_scan = 0;
         if (m.lit_next !== (int*)0) { ffree((void*)m.lit_next); };
         m.lit_next = (int*)0;
         m.lit_hay = (byte*)0;

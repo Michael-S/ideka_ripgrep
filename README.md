@@ -111,7 +111,9 @@ install -Dm644 dist/completions/rg.bash /usr/share/bash-completion/completions/r
 - `doc/19-invert-streaming-and-output-buffering.md` — invert streaming and
   output buffering plan (all phases implemented)
 - `doc/20-context-path-optimization.md` — sparse context path optimization
-  (phase A implemented; phases B–D open)
+  (all phases implemented)
+- `doc/21-multi-literal-scan-optimization.md` — multi-literal fixed-pattern
+  scan optimization (phase A implemented; phase B open)
 
 ## Repository layout
 

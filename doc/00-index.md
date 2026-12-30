@@ -112,6 +112,11 @@ chunks, bulk range writes, `realloc`-friendly growth, and single-pass
 complement derivation from matched-line records. Status: planned (phases 1-5
 pending).
 
+A further follow-up plan, `doc/21-multi-literal-scan-optimization.md`, targets
+the multi-literal fixed-pattern scan gap (`fixed_sel_big`). Status: Phase A
+(prefix-pruned, deduplicated literal scan set with exact-pattern resolution)
+implemented; Phase B (one-pass Aho-Corasick for small literal sets) pending.
+
 ## Global definition of done
 
 A step is complete only when:
