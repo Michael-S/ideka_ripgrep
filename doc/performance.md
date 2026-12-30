@@ -232,12 +232,17 @@ faster than the rg oracle thanks to parallel decompression.
 ## Regex regression micro-benchmark
 
 `bash scripts/regex_microbench.sh --reps 3` generates a deterministic ~3.2 MiB
-UTF-8 fixture under `build/bench/micro/unicode.txt` and compares:
+UTF-8 fixture under `build/bench/micro/unicode.txt`. The Phase 2 baseline
+table was:
 
 | Workload | rg ms | ours ms | Notes |
 |---|---:|---:|---|
 | regex_candidates (`needle_[a-z]+[0-9]{99}` on `bigfile.txt`) | 14 | 22 | 7,547 required-literal candidate lines, zero matches |
 | unicode_class (`needle_[α-ω]+[0-9]+` on `unicode.txt`) | 10 | 59 | UTF-8 byte-class DFA; narrow Greek class |
+
+Current rerun (`--reps 3`, same host): `regex_candidates` rg 21 ms vs ours
+19 ms, `unicode_class` rg 10 ms vs ours 8 ms (shared-host variance; see the
+Phase 6 follow-up below for the earlier improvement).
 
 ## Phase 6 follow-up (doc/17) — small hot-path cleanups
 
@@ -596,13 +601,34 @@ Summary of measured effects across Phases 1-4 (doc/18):
   `--null-data`, `--crlf` and binary-text cases without falling back to the
   full walk. No known gaps; all doc/19 phases are complete.
 
+## Final verification run
+
+Reran the full suite on the Phase 5 binary (Linux x86-64, 4 logical CPUs,
+warm cache):
+
+- `bash scripts/bench.sh --reps 3 --gate` and `--reps 5 --gate` both pass all
+  16 workloads. Fresh ratios vary with shared-host load; typical medians are
+  `literal_big` 1.2-1.8x, `fixed_big` ~1.0x, `regex_big` 1.2-1.6x,
+  `regex_mid_big` 2.1-2.9x, `fixed_sel_big` 2.2-2.4x, `invert_big` 0.5-1.2x,
+  `compressed_tree` 0.8-1.0x. Peak RSS numbers are stable and unchanged
+  (e.g. `invert_big` 37,200 KiB vs rg 40,448 KiB, `literal_big` 37,200 KiB).
+- `bash scripts/regex_microbench.sh --reps 3`: `regex_candidates` rg 21 ms vs
+  ours 19 ms; `unicode_class` rg 10 ms vs ours 8 ms.
+- `-j1` measured workloads still match the Phase 5 figures: `-v` wall
+  0.02-0.03 s / 36,944 KiB / 846-847 faults; `--json` 0.07 s / 58,448 KiB /
+  6,210-6,211 faults; `-r FOO` 0.06-0.07 s / 58,320 KiB / 6,192-6,194
+  faults; `-C1 -n` 0.04 s / 38,352 KiB / 1,260 faults.
+
 ## Remaining performance gaps
 
-- `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
-  literal extraction; the remaining cost is per-line candidate scanning and
-  output formatting. Broad Unicode classes exceed the DFA size cap and fall
-  back to the slot-less Pike VM, though non-ASCII prefix literals are now
-  extracted (`needle_[α-ω]+[0-9]+` micro-benchmark is ~6 vs 5 ms).
+- `regex_big` is ~1.2-2.0x rg across repeated runs (gate 8x) after the Phase 2
+  byte DFA and Phase 3 literal extraction; the remaining cost is per-line
+  candidate scanning and output formatting. The multi-pattern/fixed workloads
+  are the highest relative-cost cases (`fixed_sel_big` ~2.2-2.6x, gate 5x;
+  `regex_mid_big` ~2.0-2.9x, gate 8x; `regex_alt_big` ~1.0-1.6x). Broad
+  Unicode classes exceed the DFA size cap and fall back to the slot-less Pike
+  VM, though non-ASCII prefix literals are now extracted
+  (`needle_[α-ω]+[0-9]+` micro-benchmark is ~8 vs 10 ms).
 - The DFA falls back to the slot-less VM for assertions (`^`/`$`/`\b`) and
   Unicode case-folded literals; capture extraction still uses the Pike VM.
 - Literal extraction, the multi-literal engine and non-matching-byte
