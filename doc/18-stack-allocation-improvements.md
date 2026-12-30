@@ -61,9 +61,17 @@ missing `/ 8` over-allocate by exactly 8x:
 Evidence from the malloc counter on `-r FOO needle_token bigfile.txt`: the
 `LineStore` grows to a 524,288-entry cap and requests
 `524,288 * 448 = 234,881,024` bytes, i.e. 8x the 56-byte `LineRec`; the `-v`
-path allocates ~713 MiB total instead of ~90 MiB. The touched RSS is lower
-because untouched pages are not faulted, but the oversized requests cross
-glibc's mmap/trim thresholds and cause extra `mmap`/`munmap`/`brk` churn.
+path allocates ~713 MiB total (the rest is dominated by the Writer output
+buffer). The touched RSS is lower because untouched pages are not faulted, but
+the oversized requests cross glibc's mmap/trim thresholds and cause extra
+`mmap`/`munmap`/`brk` churn.
+
+Important detail: the byte size of a bit-packed struct is
+`ceil(sizeof(T) / 8)`, not `sizeof(T) / 8`. Some structs have a bit width that
+is not a multiple of 8 (`PathEntry` = 66 bits = 9 bytes, `Result` = 225 bits =
+29 bytes, `Rule` = 67 bits = 9 bytes, `Chunk` = 130 bits = 17 bytes), so plain
+integer division under-allocates the array and corrupts adjacent memory. Use
+the ceiling form `((sizeof(T) + 7) / 8)` for dynamic allocation sizes.
 
 Line numbers in this plan are from the pre-change tree (`81749f5`); re-check
 them before editing.
@@ -93,14 +101,15 @@ them before editing.
 ### Changes
 
 1. Audit every dynamic allocation in `src/**/*.idk` that multiplies by
-   `sizeof(T)`. Many sites already use `(sizeof(T) / 8) * count`; convert the
-   missing ones above (and any others found) to `(sizeof(T) / 8) * count`.
+   `sizeof(T)`. Convert bare `sizeof(T)` sites and existing `sizeof(T) / 8`
+   sites to the ceiling form `((sizeof(T) + 7) / 8)` so both the 8x
+   over-allocation and bit-packed-struct under-allocation are fixed.
 2. Keep allocation expressions overflow-safe and consistent with existing
    style; verify no allocation relied on the larger size (all indexing already
    uses the compiler's byte stride, so behavior is unchanged).
 3. Add a small note/comment near hot arrays or a lint-style test script check
    if practical: fail if a dynamic allocation uses bare `* sizeof(` without
-   `/ 8` except known byte-sized cases.
+   rounding to bytes except known byte-sized cases.
 
 Files likely touched:
 - `src/search/search.idk`
@@ -122,6 +131,50 @@ Acceptance:
   `bash scripts/bench.sh --reps 3 --gate` pass with no output regressions.
 - `doc/performance.md` gets the before/after virtual-allocation and timing
   note.
+
+#### Phase 1 completion record (done)
+
+Status: implemented.
+
+What changed:
+- Converted every dynamic allocation expression that used `sizeof` in
+  `src/pattern/regex.idk`, `src/search/search.idk`, `src/walk/walker.idk` and
+  `src/walk/ignore.idk` to the ceiling form `((sizeof(T) + 7) / 8)`.
+- Fixed the 8x over-allocations listed above and also the pre-existing
+  `sizeof(T) / 8` sites (some of which would under-allocate bit-packed structs
+  such as `PathEntry`, `Result`, `Rule`, `Chunk` and `ParResult`).
+- Verified no bare `sizeof` allocation or non-ceiling `/ 8` allocation remains
+  in `src/**/*.idk`.
+
+Measured allocation counter results (`LD_PRELOAD` malloc counter, same host):
+
+| Workload | before total | after total | before max | after max |
+|---|---:|---:|---:|---:|
+| `-j1 -r FOO needle_token bigfile.txt` | 451.50 MiB | 57.77 MiB | 234,881,024 | 29,360,128 |
+| `-j1 -v needle_token bigfile.txt` | 712.99 MiB | 201.15 MiB | 234,881,024 | 67,108,864 |
+
+The `-r` `LineStore` now requests 29,360,128 bytes at the 524,288-entry cap
+(56 bytes/entry, matching `sizeof(LineRec) = 448` bits). `-v` still totals
+~201 MiB because its ~35 MiB output drives the `Writer` buffer to grow to
+64 MiB; the LineStore/Span arrays themselves are now correctly sized. Tree
+workloads (`-j1 needle_token tree`) dropped from 45.67 MiB to 41.15 MiB
+requested (file-read buffers dominate).
+
+Verification:
+- `bash scripts/test.sh` passed: all unit tests, integration suites,
+  `test_release.py`, `parallel_diff.py` (236/236), manifest core 954/954 and
+  compressed 40/40.
+- `python3 scripts/differential.py --suite all`: 1009/1009 passed
+  (core=954, compressed=40, perf=7, slow=8).
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 workloads pass gates
+  (`literal_tree` 0.86x, `fixed_multi_tree` 0.92x, `compressed_tree` 0.83x,
+  `invert_big` 4.37x; no behavior regressions).
+- Initial implementation used plain `/ 8` and segfaulted on directory walks
+  because `PathEntry`/`Result` bit widths are not multiples of 8; corrected to
+  `((sizeof(T) + 7) / 8)` before the passing runs above.
+
+Known gaps: Phase 1 does not add the lint-style audit test; the grep above was
+run manually. Phases 2-5 remain planned.
 
 ## Phase 2 — Stack/SBO or per-worker reuse for LineStore, SpanList, small file buffers and `comp_err` (highest leverage)
 

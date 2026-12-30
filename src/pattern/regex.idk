@@ -480,7 +480,7 @@ namespace rgpat
     def rb_init(RangeBuf* b, int cap0) -> bool
     {
         if (cap0 < 1) { cap0 = 1; };
-        b.r = (ReRange*)fmalloc((size_t)((sizeof(ReRange) / 8) * cap0));
+        b.r = (ReRange*)fmalloc((size_t)((((sizeof(ReRange) + 7) / 8)) * cap0));
         if (b.r == (ReRange*)0) { b.n = 0; b.cap = 0; b.upper = 0; return false; };
         b.n = 0;
         b.cap = cap0;
@@ -521,7 +521,7 @@ namespace rgpat
             if (cap < 1) { cap = 4; };
             if (cap > RE_MAX_RANGES / 2) { cap = RE_MAX_RANGES; } else { cap = cap * 2; };
             if (cap <= b.n) { return false; };
-            nr = (ReRange*)fmalloc((size_t)((sizeof(ReRange) / 8) * cap));
+            nr = (ReRange*)fmalloc((size_t)((((sizeof(ReRange) + 7) / 8)) * cap));
             if (nr == (ReRange*)0) { return false; };
             for (i = 0; i < b.n; i++) { nr[i].lo = b.r[i].lo; nr[i].hi = b.r[i].hi; };
             if (b.r !== (ReRange*)0) { ffree((void*)b.r); };
@@ -843,7 +843,7 @@ namespace rgpat
                 if (cap > RE_MAX_RANGES / 2) { cap = RE_MAX_RANGES; break; };
                 cap = cap * 2;
             };
-            nr = (ReRange*)fmalloc((size_t)((sizeof(ReRange) / 8) * cap));
+            nr = (ReRange*)fmalloc((size_t)((((sizeof(ReRange) + 7) / 8)) * cap));
             if (nr == (ReRange*)0) { perr(p, "out of memory", p.pos); return -1; };
             for (i = 0; i < g.nranges; i++) { nr[i].lo = g.ranges[i].lo; nr[i].hi = g.ranges[i].hi; };
             if (g.ranges !== (ReRange*)0) { ffree((void*)g.ranges); };
@@ -866,7 +866,7 @@ namespace rgpat
                 if (cap > RE_MAX_CLASSES / 2) { cap = RE_MAX_CLASSES; break; };
                 cap = cap * 2;
             };
-            nc = (ReClass*)fmalloc((size_t)((sizeof(ReClass) / 8) * cap));
+            nc = (ReClass*)fmalloc((size_t)((((sizeof(ReClass) + 7) / 8)) * cap));
             if (nc == (ReClass*)0) { perr(p, "out of memory", p.pos); return -1; };
             for (i = 0; i < g.nclasses; i++)
             {
@@ -918,7 +918,7 @@ namespace rgpat
             cap = p.nodes_cap;
             if (cap < 16) { cap = 16; };
             if (cap > RE_MAX_AST / 2) { cap = RE_MAX_AST; } else { cap = cap * 2; };
-            nn = (RNode*)fmalloc((size_t)((sizeof(RNode) / 8) * cap));
+            nn = (RNode*)fmalloc((size_t)((((sizeof(RNode) + 7) / 8)) * cap));
             if (nn == (RNode*)0) { perr(p, "out of memory", p.pos); return -1; };
             for (i = 0; i < p.nnodes; i++)
             {
@@ -2448,7 +2448,7 @@ namespace rgpat
             cap = g.inst_cap;
             if (cap < 32) { cap = 32; };
             if (cap > RE_MAX_INST / 2) { cap = RE_MAX_INST; } else { cap = cap * 2; };
-            ni = (ReInst*)fmalloc((size_t)((sizeof(ReInst) / 8) * cap));
+            ni = (ReInst*)fmalloc((size_t)((((sizeof(ReInst) + 7) / 8)) * cap));
             if (ni == (ReInst*)0) { perr(p, "out of memory", p.pos); return -1; };
             for (i = 0; i < g.ninst; i++)
             {
@@ -2484,7 +2484,7 @@ namespace rgpat
             child = p.nodes[child].sibling;
         };
         if (count == 0) { return cont; };
-        arr = (int*)fmalloc((size_t)((sizeof(int) / 8) * count));
+        arr = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * count));
         if (arr == (int*)0) { perr(p, "out of memory", p.pos); return -1; };
         child = first;
         i = 0;
@@ -2551,7 +2551,7 @@ namespace rgpat
             count = 0;
             while (child >= 0) { count++; child = p.nodes[child].sibling; };
             if (count == 0) { return cont; };
-            starts = (int*)fmalloc((size_t)((sizeof(int) / 8) * count));
+            starts = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * count));
             if (starts == (int*)0) { perr(p, "out of memory", p.pos); return -1; };
             child = p.nodes[node].child;
             i = 0;
@@ -2761,8 +2761,8 @@ namespace rgpat
     def ll_init(LitList* l, bool exact) -> void
     {
         l.buf = (byte*)fmalloc((size_t)RE_LIT_DATA_CAP);
-        l.offs = (int*)fmalloc((size_t)((sizeof(int) / 8) * RE_MAX_LITS));
-        l.lens = (int*)fmalloc((size_t)((sizeof(int) / 8) * RE_MAX_LITS));
+        l.offs = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * RE_MAX_LITS));
+        l.lens = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * RE_MAX_LITS));
         l.n = 0;
         l.buf_len = 0;
         l.buf_cap = RE_LIT_DATA_CAP;
@@ -3406,11 +3406,11 @@ namespace rgpat
         int j;
         int off;
         if (g.lits !== (ReLitSet*)0) { lit_set_free(g.lits); g.lits = (ReLitSet*)0; };
-        s = (ReLitSet*)fmalloc((size_t)(sizeof(ReLitSet) / 8));
+        s = (ReLitSet*)fmalloc((size_t)(((sizeof(ReLitSet) + 7) / 8)));
         if (s == (ReLitSet*)0) { return; };
         s.buf = (byte*)fmalloc((size_t)RE_LIT_DATA_CAP);
-        s.offs = (int*)fmalloc((size_t)((sizeof(int) / 8) * RE_MAX_LITS));
-        s.lens = (int*)fmalloc((size_t)((sizeof(int) / 8) * RE_MAX_LITS));
+        s.offs = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * RE_MAX_LITS));
+        s.lens = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * RE_MAX_LITS));
         if (s.buf == (byte*)0 | s.offs == (int*)0 | s.lens == (int*)0)
         {
             s.n = 0;
@@ -3669,9 +3669,9 @@ namespace rgpat
     def tl_init(ReThreadList* t, int cap, int nslots) -> bool
     {
         int i;
-        t.pcs = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
-        t.seen = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
-        t.slots = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap * nslots));
+        t.pcs = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
+        t.seen = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
+        t.slots = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * cap * nslots));
         t.n = 0;
         t.cap = cap;
         t.nslots = nslots;
@@ -3775,9 +3775,9 @@ namespace rgpat
         {
             cap = pl.cap;
             if (cap < 16) { cap = 16; } else { cap = cap * 2; };
-            nl = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
-            nf = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
-            nt = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+            nl = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
+            nf = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
+            nt = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
             if (nl == (int*)0 | nf == (int*)0 | nt == (int*)0)
             {
                 if (nl !== (int*)0) { free((void*)nl); };
@@ -3817,7 +3817,7 @@ namespace rgpat
         {
             cap = sl.cap;
             if (cap < 16) { cap = 16; } else { cap = cap * 2; };
-            nf = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+            nf = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
             if (nf == (int*)0) { b.d.failed = true; return false; };
             for (i = 0; i < sl.n; i++) { nf[i] = sl.first[i]; };
             if (sl.first !== (int*)0) { free((void*)sl.first); };
@@ -3843,7 +3843,7 @@ namespace rgpat
             if (cap < 32) { cap = 32; } else { cap = cap * 2; };
             if (cap > DFA_MAX_DINST) { cap = DFA_MAX_DINST; };
             if (cap <= d.ndinst) { d.failed = true; return -1; };
-            nd = (DInst*)malloc((size_t)((sizeof(DInst) / 8) * cap));
+            nd = (DInst*)malloc((size_t)((((sizeof(DInst) + 7) / 8)) * cap));
             if (nd == (DInst*)0) { d.failed = true; return -1; };
             for (i = 0; i < d.ndinst; i++)
             {
@@ -4099,8 +4099,8 @@ namespace rgpat
         if (cap < 64) { cap = 64; };
         while (cap < need) { cap = cap * 2; };
         if (cap > DFA_MAX_DINST + 1) { cap = DFA_MAX_DINST + 1; };
-        np = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
-        nq = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+        np = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
+        nq = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
         if (np == (int*)0 | nq == (int*)0)
         {
             if (np !== (int*)0) { free((void*)np); };
@@ -4129,8 +4129,8 @@ namespace rgpat
         if (cap < 16) { cap = 16; };
         while (cap < need) { cap = cap * 2; };
         if (cap > DFA_MAX_DINST + 1) { cap = DFA_MAX_DINST + 1; };
-        na = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
-        nb = (int*)malloc((size_t)((sizeof(int) / 8) * cap));
+        na = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
+        nb = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
         if (na == (int*)0 | nb == (int*)0)
         {
             if (na !== (int*)0) { free((void*)na); };
@@ -4188,15 +4188,15 @@ namespace rgpat
             if (cap < 16) { cap = 16; } else { cap = cap * 2; };
             if (cap > DFA_MAX_STATES) { cap = DFA_MAX_STATES; };
             if (cap <= d.nstates) { d.failed = true; return false; };
-            ns = (DfaState*)malloc((size_t)((sizeof(DfaState) / 8) * cap));
+            ns = (DfaState*)malloc((size_t)((((sizeof(DfaState) + 7) / 8)) * cap));
             if (ns == (DfaState*)0) { d.failed = true; return false; };
             for (i = 0; i < d.nstates; i++) { ns[i] = d.states[i]; };
             if (d.states !== (DfaState*)0) { free((void*)d.states); };
             d.states = ns;
             d.states_cap = cap;
         };
-        pcs = (int*)malloc((size_t)((sizeof(int) / 8) * (n + 1)));
-        tc = (int*)malloc((size_t)((sizeof(int) / 8) * d.nclasses));
+        pcs = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * (n + 1)));
+        tc = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * d.nclasses));
         if (pcs == (int*)0 | tc == (int*)0)
         {
             if (pcs !== (int*)0) { free((void*)pcs); };
@@ -4272,7 +4272,7 @@ namespace rgpat
             if (cap < 16) { cap = 16; } else { cap = cap * 2; };
             if (cap > DFA_MAX_TRANS) { cap = DFA_MAX_TRANS; };
             if (cap <= d.ntrans) { d.failed = true; return false; };
-            nt = (DfaTrans*)malloc((size_t)((sizeof(DfaTrans) / 8) * cap));
+            nt = (DfaTrans*)malloc((size_t)((((sizeof(DfaTrans) + 7) / 8)) * cap));
             if (nt == (DfaTrans*)0) { d.failed = true; return false; };
             for (j = 0; j < d.ntrans; j++) { nt[j] = d.trans[j]; };
             if (d.trans !== (DfaTrans*)0) { free((void*)d.trans); };
@@ -4288,7 +4288,7 @@ namespace rgpat
                 d.failed = true;
                 return false;
             };
-            par = (int*)malloc((size_t)((sizeof(int) / 8) * np));
+            par = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * np));
             if (par == (int*)0) { d.failed = true; return false; };
             for (j = 0; j < np; j++) { par[j] = d.tmp_par[j]; };
             d.total_parent_cells = d.total_parent_cells + np;
@@ -4430,12 +4430,12 @@ namespace rgpat
         {
             if (p.inst[i].op == OP_ASSERT) { return; };
         };
-        d = (DfaProg*)malloc((size_t)(sizeof(DfaProg) / 8));
+        d = (DfaProg*)malloc((size_t)(((sizeof(DfaProg) + 7) / 8)));
         if (d == (DfaProg*)0) { return; };
         dfa_zero_prog(d);
         b.p = p;
         b.d = d;
-        b.entry = (int*)malloc((size_t)((sizeof(int) / 8) * p.ninst));
+        b.entry = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * p.ninst));
         b.patches.loc = (int*)0;
         b.patches.field = (int*)0;
         b.patches.target = (int*)0;
@@ -4632,8 +4632,8 @@ namespace rgpat
             };
         };
         d.seen_cap = d.ndinst;
-        d.seen = (int*)malloc((size_t)((sizeof(int) / 8) * d.seen_cap));
-        d.htab = (int*)malloc((size_t)((sizeof(int) / 8) * DFA_HASH_SIZE));
+        d.seen = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * d.seen_cap));
+        d.htab = (int*)malloc((size_t)((((sizeof(int) + 7) / 8)) * DFA_HASH_SIZE));
         if (d.seen == (int*)0 | d.htab == (int*)0)
         {
             dfa_free(d);
@@ -4668,9 +4668,9 @@ namespace rgpat
     {
         int i;
         if (cap < 1) { cap = 1; };
-        t.pcs = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
-        t.starts = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
-        t.seen = (int*)fmalloc((size_t)((sizeof(int) / 8) * cap));
+        t.pcs = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
+        t.starts = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
+        t.seen = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * cap));
         t.n = 0;
         t.cap = cap;
         t.gen = 0;
@@ -4923,7 +4923,7 @@ namespace rgpat
         rp.nodes_cap = 0;
         rp.next_group = 1;
         rp.depth = 0;
-        rp.img_buf = (int*)fmalloc((size_t)((sizeof(int) / 8) * RE_IMG_PAIRS * 2));
+        rp.img_buf = (int*)fmalloc((size_t)((((sizeof(int) + 7) / 8)) * RE_IMG_PAIRS * 2));
         if (rp.img_buf == (int*)0) { return false; };
         for (i = 0; i < RE_IMG_PAIRS * 2; i++) { rp.img_buf[i] = 0; };
         if (errcap > 0) { err[0] = (byte)0; };

@@ -441,7 +441,7 @@ namespace rgwalk
         {
             int newcap = w.res_cap * 2;
             if (newcap < 64) { newcap = 64; };
-            Result* nr = (Result*)fmalloc((size_t)newcap * sizeof(Result));
+            Result* nr = (Result*)fmalloc((size_t)newcap * (((sizeof(Result) + 7) / 8)));
             int i;
             for (i = 0; i < w.res_n; i++)
             {
@@ -881,7 +881,7 @@ namespace rgwalk
     {
         l.cap = 16;
         l.n = 0;
-        l.items = (PathEntry*)fmalloc((size_t)l.cap * sizeof(PathEntry));
+        l.items = (PathEntry*)fmalloc((size_t)l.cap * (((sizeof(PathEntry) + 7) / 8)));
     };
 
     def pathlist_free(PathList* l) -> void
@@ -927,7 +927,7 @@ namespace rgwalk
                 if (out.n >= out.cap)
                 {
                     int newcap0 = out.cap * 2;
-                    PathEntry* ne0 = (PathEntry*)fmalloc((size_t)newcap0 * sizeof(PathEntry));
+                    PathEntry* ne0 = (PathEntry*)fmalloc((size_t)newcap0 * (((sizeof(PathEntry) + 7) / 8)));
                     int k0;
                     for (k0 = 0; k0 < out.n; k0++)
                     {
@@ -956,7 +956,7 @@ namespace rgwalk
                 if (out.n >= out.cap)
                 {
                     int newcap = out.cap * 2;
-                    PathEntry* ne = (PathEntry*)fmalloc((size_t)newcap * sizeof(PathEntry));
+                    PathEntry* ne = (PathEntry*)fmalloc((size_t)newcap * (((sizeof(PathEntry) + 7) / 8)));
                     int k;
                     for (k = 0; k < out.n; k++)
                     {

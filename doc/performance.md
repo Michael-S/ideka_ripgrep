@@ -255,6 +255,25 @@ Results (`bash scripts/bench.sh --reps 3 --gate`): all 16 workloads pass
 `unicode_class` 7 rg / 6 ours. Large-file changes remain within shared-host
 noise, as expected for these incremental cleanups.
 
+## Phase 7 follow-up (doc/18) — exact allocation sizing (`sizeof` ceiling)
+
+- Replaced bare `sizeof(T)` and plain `sizeof(T) / 8` dynamic-allocation
+  expressions with `((sizeof(T) + 7) / 8)` in `src/search/search.idk`,
+  `src/pattern/regex.idk`, `src/walk/walker.idk` and `src/walk/ignore.idk`.
+  `sizeof` returns bits and bit-packed structs have byte strides rounded up
+  (e.g. `PathEntry` is 66 bits = 9 bytes), so plain `/ 8` can under-allocate;
+  the ceiling form fixes both the 8x over-allocation and packed-struct sizing.
+- `LD_PRELOAD` malloc counter on `-r FOO needle_token bigfile.txt`: total
+  requested bytes 451.50 -> 57.77 MiB; largest single request 234,881,024 ->
+  29,360,128 bytes (524,288-entry `LineStore` cap at 56 bytes/entry).
+  `-j1 -v needle_token bigfile.txt`: 712.99 -> 201.15 MiB total (the remainder
+  is mostly the 64 MiB `Writer` buffer for the ~35 MiB output). Tree
+  `-j1 needle_token tree`: 45.67 -> 41.15 MiB requested.
+- No output behavior changes: `bash scripts/test.sh` passes,
+  `python3 scripts/differential.py --suite all` passes 1009/1009 and
+  `bash scripts/bench.sh --reps 3 --gate` passes all 16 workloads (timings
+  within normal shared-host noise).
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3

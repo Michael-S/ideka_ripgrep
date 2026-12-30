@@ -97,7 +97,8 @@ clamps) are implemented.
 A further follow-up plan, `doc/18-stack-allocation-improvements.md`, covers
 stack/small-buffer allocation changes (per-file LineStore/SpanList/file-read
 buffers, context/JSON/replacement scratch, walker/ignore arenas) and the
-`sizeof(T)/8` dynamic-allocation size fix. Status: planned.
+`sizeof(T)` allocation-size fix. Status: Phase 1 (exact `sizeof` ceiling
+allocation sizing) implemented; phases 2-5 planned.
 
 ## Global definition of done
 
