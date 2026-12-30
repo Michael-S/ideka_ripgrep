@@ -2,30 +2,31 @@
 
 ## Current comparison
 
-Latest `bash scripts/bench.sh --reps 5 --gate` run on commit `84d2d4c`
+Latest `bash scripts/bench.sh --reps 7 --gate` run on commit `2dbe68b`
 (Linux x86-64, 4 logical CPUs, warm page cache; median wall time and peak
-RSS, all 16 workloads, all gates pass):
+RSS, all 16 workloads, all gates pass; shared-host load drifts individual
+ms cells, see the doc/24 completion record for interleaved probes):
 
 | Workload | rg ms | our ms | ratio | rg RSS KiB | our RSS KiB |
 |---|---:|---:|---:|---:|---:|
-| literal_big | 13 | 11 | 0.86x | 40472 | 36644 |
-| literal_tree | 11 | 10 | 0.91x | 6960 | 3492 |
-| fixed_big | 11 | 11 | 1.05x | 40456 | 36644 |
-| fixed_multi_tree | 10 | 18 | 1.72x | 7088 | 3492 |
-| fixed_sel_big | 25 | 30 | 1.20x | 40188 | 36644 |
-| regex_alt_big | 37 | 24 | 0.64x | 40496 | 36644 |
-| regex_mid_big | 12 | 16 | 1.26x | 40452 | 36644 |
-| regex_big | 20 | 13 | 0.68x | 40472 | 36644 |
-| regex_tree | 12 | 12 | 1.02x | 7120 | 3360 |
-| invert_big | 54 | 33 | 0.60x | 40456 | 37156 |
-| invert_count_big | 29 | 20 | 0.72x | 40328 | 37156 |
-| context_big | 21 | 14 | 0.66x | 40328 | 36640 |
-| nomatch_big | 10 | 11 | 1.05x | 40360 | 36516 |
-| ignore_tree | 12 | 7 | 0.55x | 6884 | 3360 |
-| binary_big | 9 | 11 | 1.15x | 23164 | 19620 |
-| compressed_tree | 20 | 20 | 1.00x | 7168 | 4128 |
+| literal_big | 11 | 10 | 0.92x | 40192 | 37340 |
+| literal_tree | 11 | 13 | 1.13x | 6896 | 3376 |
+| fixed_big | 13 | 8 | 0.61x | 40188 | 37168 |
+| fixed_multi_tree | 12 | 15 | 1.22x | 6888 | 3504 |
+| fixed_sel_big | 29 | 12 | 0.42x | 40360 | 37424 |
+| regex_alt_big | 33 | 23 | 0.71x | 40444 | 36656 |
+| regex_mid_big | 18 | 13 | 0.71x | 40400 | 36656 |
+| regex_big | 19 | 14 | 0.76x | 40484 | 36656 |
+| regex_tree | 14 | 12 | 0.84x | 7060 | 3504 |
+| invert_big | 49 | 33 | 0.68x | 40484 | 37168 |
+| invert_count_big | 38 | 25 | 0.65x | 40404 | 37168 |
+| context_big | 26 | 15 | 0.57x | 40472 | 36656 |
+| nomatch_big | 15 | 9 | 0.59x | 40484 | 36780 |
+| ignore_tree | 10 | 8 | 0.81x | 6928 | 3368 |
+| binary_big | 10 | 8 | 0.79x | 23208 | 19760 |
+| compressed_tree | 20 | 20 | 0.99x | 7104 | 4016 |
 
-Geometric mean ratio across the 16 workloads: 0.90x.
+Geometric mean ratio across the 16 workloads: 0.75x.
 
 ## Benchmark harness
 
