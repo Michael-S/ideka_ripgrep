@@ -2,30 +2,30 @@
 
 ## Current comparison
 
-Latest `bash scripts/bench.sh --reps 5 --gate` run on commit `0dde356`
+Latest `bash scripts/bench.sh --reps 5 --gate` run on commit `84d2d4c`
 (Linux x86-64, 4 logical CPUs, warm page cache; median wall time and peak
 RSS, all 16 workloads, all gates pass):
 
 | Workload | rg ms | our ms | ratio | rg RSS KiB | our RSS KiB |
 |---|---:|---:|---:|---:|---:|
-| literal_big | 11 | 12 | 1.04x | 40456 | 36700 |
-| literal_tree | 14 | 12 | 0.91x | 6716 | 3420 |
-| fixed_big | 11 | 12 | 1.12x | 40444 | 36692 |
-| fixed_multi_tree | 12 | 12 | 0.99x | 7092 | 3416 |
-| fixed_sel_big | 22 | 23 | 1.03x | 40408 | 36700 |
-| regex_alt_big | 46 | 37 | 0.82x | 40612 | 36700 |
-| regex_mid_big | 19 | 16 | 0.83x | 40192 | 36700 |
-| regex_big | 12 | 16 | 1.34x | 40492 | 36700 |
-| regex_tree | 12 | 10 | 0.88x | 6988 | 3420 |
-| invert_big | 54 | 39 | 0.72x | 40496 | 37212 |
-| invert_count_big | 29 | 17 | 0.60x | 40328 | 37212 |
-| context_big | 16 | 32 | 2.01x | 40436 | 38364 |
-| nomatch_big | 14 | 8 | 0.62x | 40312 | 36572 |
-| ignore_tree | 11 | 6 | 0.59x | 6904 | 3292 |
-| binary_big | 8 | 6 | 0.82x | 23168 | 19548 |
-| compressed_tree | 20 | 19 | 0.95x | 7160 | 3804 |
+| literal_big | 13 | 11 | 0.86x | 40472 | 36644 |
+| literal_tree | 11 | 10 | 0.91x | 6960 | 3492 |
+| fixed_big | 11 | 11 | 1.05x | 40456 | 36644 |
+| fixed_multi_tree | 10 | 18 | 1.72x | 7088 | 3492 |
+| fixed_sel_big | 25 | 30 | 1.20x | 40188 | 36644 |
+| regex_alt_big | 37 | 24 | 0.64x | 40496 | 36644 |
+| regex_mid_big | 12 | 16 | 1.26x | 40452 | 36644 |
+| regex_big | 20 | 13 | 0.68x | 40472 | 36644 |
+| regex_tree | 12 | 12 | 1.02x | 7120 | 3360 |
+| invert_big | 54 | 33 | 0.60x | 40456 | 37156 |
+| invert_count_big | 29 | 20 | 0.72x | 40328 | 37156 |
+| context_big | 21 | 14 | 0.66x | 40328 | 36640 |
+| nomatch_big | 10 | 11 | 1.05x | 40360 | 36516 |
+| ignore_tree | 12 | 7 | 0.55x | 6884 | 3360 |
+| binary_big | 9 | 11 | 1.15x | 23164 | 19620 |
+| compressed_tree | 20 | 20 | 1.00x | 7168 | 4128 |
 
-Geometric mean ratio across the 16 workloads: 0.91x.
+Geometric mean ratio across the 16 workloads: 0.90x.
 
 ## Benchmark harness
 
