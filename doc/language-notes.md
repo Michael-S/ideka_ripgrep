@@ -1,12 +1,12 @@
 # IDEKA Language and Toolchain Notes
 
 Findings verified against the local IDEKA v3.0.5 tree
-(`/home/mswierczek/Documents/projects/ideka_flux/ideka`) and small compiled
+(`$HOME/Documents/projects/ideka_flux/ideka`) and small compiled
 probes on 2026-12-29.
 
 ## Build and run loop
 
-- Required env: `export IDEKA_SRCDIR=/home/mswierczek/Documents/projects/ideka_flux/ideka`
+- Required env: `export IDEKA_SRCDIR=$HOME/Documents/projects/ideka_flux/ideka`
 - Build: `scripts/build.sh [source.idk]` (defaults to `src/main.idk`).
   It prints the output binary path as the last line.
 - The compiler writes `build/<source-basename>/<source-basename>` plus `.s`

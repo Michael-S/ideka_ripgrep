@@ -9,7 +9,7 @@ reports 2.4.5. The setup guide is also outdated.
 
 ## Starting state
 
-- IDEKA source checkout: `/home/mswierczek/Documents/projects/ideka_flux/ideka`
+- IDEKA source checkout: `$HOME/Documents/projects/ideka_flux/ideka`
 - `./idkc`, `./build/idkc/Linux/Release/idkc`, and sibling binary artifacts
   report v2.4.5 / v2.4.4.
 - `version.idk` reports 3.0.5.
@@ -19,19 +19,19 @@ reports 2.4.5. The setup guide is also outdated.
 
 ## Required reading
 
-- `/home/mswierczek/Documents/projects/ideka_flux/ideka/bootstrap.sh`
-- `/home/mswierczek/Documents/projects/ideka_flux/ideka/scripts/setup.py`
-- `/home/mswierczek/Documents/projects/ideka_flux/ideka/readme.md`
-- `/home/mswierczek/Documents/projects/ideka_flux/ideka/docs/SetupGuides/linux_setup_guide.md`
+- `$HOME/Documents/projects/ideka_flux/ideka/bootstrap.sh`
+- `$HOME/Documents/projects/ideka_flux/ideka/scripts/setup.py`
+- `$HOME/Documents/projects/ideka_flux/ideka/readme.md`
+- `$HOME/Documents/projects/ideka_flux/ideka/docs/SetupGuides/linux_setup_guide.md`
   (use as background only; it contains stale version references)
-- `/home/mswierczek/Documents/projects/ideka_flux/ideka/project_structure.md`
+- `$HOME/Documents/projects/ideka_flux/ideka/project_structure.md`
 
 ## Tasks
 
 1. Confirm the mismatch and record exact versions:
 
    ```bash
-   cd /home/mswierczek/Documents/projects/ideka_flux/ideka
+   cd $HOME/Documents/projects/ideka_flux/ideka
    ./idkc nofile.idk 2>&1 | head -3
    cat version.idk
    git log -1 --oneline
@@ -41,7 +41,7 @@ reports 2.4.5. The setup guide is also outdated.
    seed. Try a non-destructive build first:
 
    ```bash
-   cd /home/mswierczek/Documents/projects/ideka_flux/ideka
+   cd $HOME/Documents/projects/ideka_flux/ideka
    ./idkc idkc.idk
    ```
 
@@ -64,7 +64,7 @@ reports 2.4.5. The setup guide is also outdated.
 4. Bootstrap from source with a compatible seed:
 
    ```bash
-   cd /home/mswierczek/Documents/projects/ideka_flux/ideka
+   cd $HOME/Documents/projects/ideka_flux/ideka
    export IDEKA_SRCDIR="$PWD"
    ./bootstrap.sh
    ```
@@ -73,7 +73,7 @@ reports 2.4.5. The setup guide is also outdated.
    and to produce `./idkc`, `./idkvm`, `./iasm`, `./ilink`.
 
 5. Make the toolchain reliably invocable for this project:
-   - Export `IDEKA_SRCDIR=/home/mswierczek/Documents/projects/ideka_flux/ideka`
+   - Export `IDEKA_SRCDIR=$HOME/Documents/projects/ideka_flux/ideka`
      in every build shell, or document/prepend a wrapper in this repo.
    - Decide whether to use the checkout's binaries directly or copy them into
      a project-local `toolchain/bin/`. Do not modify the IDEKA checkout beyond
@@ -82,8 +82,8 @@ reports 2.4.5. The setup guide is also outdated.
 6. Verify hello-world end-to-end from the project directory:
 
    ```bash
-   mkdir -p /home/mswierczek/Documents/projects/ideka_ripgrep/build
-   cd /home/mswierczek/Documents/projects/ideka_ripgrep
+   mkdir -p $HOME/Documents/projects/ideka_ripgrep/build
+   cd $HOME/Documents/projects/ideka_ripgrep
    "$IDEKA_SRCDIR/idkc" "$IDEKA_SRCDIR/examples/helloworld.idk"
    # Locate and run the produced binary (inventory the build tree to find it).
    ```
@@ -92,7 +92,7 @@ reports 2.4.5. The setup guide is also outdated.
    established stdlib import path.
 
 7. Record the exact toolchain recipe in
-   `/home/mswierczek/Documents/projects/ideka_ripgrep/doc/toolchain-notes.md`
+   `$HOME/Documents/projects/ideka_ripgrep/doc/toolchain-notes.md`
    (compiler path, env vars, compile command, output location, known seed
    source and version).
 
@@ -116,7 +116,7 @@ reports 2.4.5. The setup guide is also outdated.
 
 ## Completion record
 
-- Compiler path/version: `/home/mswierczek/Documents/projects/ideka_flux/ideka/idkc`,
+- Compiler path/version: `$HOME/Documents/projects/ideka_flux/ideka/idkc`,
   Gracious Guillotine - Archon v3.0.5 (release 20261229)
 - Seed source used: git commit `9e1b7c81` Python compiler v1.6.5 bootstrapped
   to a native compiler, then self-hosted to v3.0.5; details in

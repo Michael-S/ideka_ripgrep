@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IDEKA_SRCDIR="${IDEKA_SRCDIR:-/home/mswierczek/Documents/projects/ideka_flux/ideka}"
+IDEKA_SRCDIR="${IDEKA_SRCDIR:-$HOME/Documents/projects/ideka_flux/ideka}"
 export IDEKA_SRCDIR
 
 if [ ! -x "$IDEKA_SRCDIR/idkc" ]; then

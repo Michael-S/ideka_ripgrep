@@ -8,8 +8,10 @@ regex and PCRE2 engines, encodings, compressed-file support, replacement and
 JSON output, output formats, parallel search and three-stage differential
 verification against `/usr/bin/rg` 14.1.0.
 
-Status: steps 01–16 of the implementation plan in `doc/` are implemented
-(the full differential manifest suite passes against the release binary).
+Status: the 16 implementation steps in `doc/` and the follow-up performance
+plans `doc/17`–`doc/20` (phases implemented; see `doc/00-index.md`) are in
+place. The full differential manifest suite (1,061 cases) passes against the
+release binary.
 
 ## Requirements
 
@@ -17,10 +19,10 @@ Status: steps 01–16 of the implementation plan in `doc/` are implemented
 - The pinned IDEKA v3.0.5 compiler checkout and `IDEKA_SRCDIR`:
 
   ```sh
-  export IDEKA_SRCDIR=/home/mswierczek/Documents/projects/ideka_flux/ideka
+  export IDEKA_SRCDIR=$HOME/Documents/projects/ideka_flux/ideka
   ```
 
-- Python 3 (test harness, documentation/completion generator)
+- Python 3 (test harness and CLI documentation generator)
 - Optional at runtime: `libpcre2-8.so.0` for `-P/--pcre2`; external
   decompressors (`gzip`, `bzip2`, `xz`, `lz4`, `brotli`, `zstd`) for `-z`.
 
@@ -54,7 +56,7 @@ Additional suites:
 ```sh
 python3 scripts/differential.py --suite slow
 python3 scripts/differential.py --suite perf
-python3 scripts/differential.py --suite all          # 940 cases
+python3 scripts/differential.py --suite all          # 1061 cases
 python3 scripts/differential.py --help                # filters, --binary, etc.
 bash scripts/bench.sh --gate                          # performance gate
 ```
@@ -89,8 +91,17 @@ install -Dm644 dist/completions/rg.bash /usr/share/bash-completion/completions/r
 - `doc/rg-flag-matrix.md` — flag matrix (source for help, man page and
   completions via `scripts/gen_cli_docs.py`)
 - `doc/verification-status.md` — differential verification coverage
-- `doc/performance.md` — performance design and measurements
+- `doc/performance.md` — performance design, measurements and optimization
+  phases (steps 14, 17–20)
 - `doc/16-packaging-and-release.md` — step 16 completion record
+- `doc/17-performance-improvements.md` — follow-up performance plan (phases
+  1–6 implemented)
+- `doc/18-stack-allocation-improvements.md` — stack/allocation plan (phases
+  1–5 implemented)
+- `doc/19-invert-streaming-and-output-buffering.md` — invert streaming and
+  output buffering plan (all phases implemented)
+- `doc/20-context-path-optimization.md` — sparse context path optimization
+  (phase A implemented; phases B–D open)
 
 ## Repository layout
 

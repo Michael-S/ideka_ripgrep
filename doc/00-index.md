@@ -4,7 +4,7 @@
 
 Reimplement ripgrep (`rg`, reference version 14.1.0) in the IDEKA language with
 full feature parity for Linux x86-64, using the local IDEKA implementation at
-`/home/mswierczek/Documents/projects/ideka_flux/ideka` (source version 3.0.5).
+`$HOME/Documents/projects/ideka_flux/ideka` (source version 3.0.5).
 
 The result must be a standalone `rg`-compatible CLI: recursive directory search,
 regular expressions, gitignore semantics, compressed files, encodings, JSON
@@ -12,8 +12,8 @@ output, PCRE2 mode, and ripgrep-class performance.
 
 ## Fixed project context
 
-- Working repository: `/home/mswierczek/Documents/projects/ideka_ripgrep`
-- IDEKA source checkout: `/home/mswierczek/Documents/projects/ideka_flux/ideka`
+- Working repository: `$HOME/Documents/projects/ideka_ripgrep`
+- IDEKA source checkout: `$HOME/Documents/projects/ideka_flux/ideka`
 - IDEKA documentation root: `<IDEKA checkout>/docs`
 - Language specification: `<IDEKA checkout>/docs/Specs/language_specification.md`
 - Standard library sources: `<IDEKA checkout>/src/stdlib`

@@ -2,12 +2,12 @@
 
 ## Working toolchain
 
-Compiler root: `/home/mswierczek/Documents/projects/ideka_flux/ideka`
+Compiler root: `$HOME/Documents/projects/ideka_flux/ideka`
 
 Required environment variable:
 
 ```bash
-export IDEKA_SRCDIR=/home/mswierczek/Documents/projects/ideka_flux/ideka
+export IDEKA_SRCDIR=$HOME/Documents/projects/ideka_flux/ideka
 ```
 
 Without `IDEKA_SRCDIR`, compilation fails with `Could not find import: standard.idk`.
@@ -20,8 +20,8 @@ Installed binaries in the compiler root:
 ## Compile and run
 
 ```bash
-export IDEKA_SRCDIR=/home/mswierczek/Documents/projects/ideka_flux/ideka
-cd /home/mswierczek/Documents/projects/ideka_ripgrep
+export IDEKA_SRCDIR=$HOME/Documents/projects/ideka_flux/ideka
+cd $HOME/Documents/projects/ideka_ripgrep
 "$IDEKA_SRCDIR/idkc" <path/to/program.idk>
 ```
 

@@ -13,7 +13,7 @@ scope, as verified by the differential suite.
 Build from a checkout:
 
 ```sh
-export IDEKA_SRCDIR=/home/mswierczek/Documents/projects/ideka_flux/ideka
+export IDEKA_SRCDIR=$HOME/Documents/projects/ideka_flux/ideka
 bash scripts/build.sh src/main.idk     # -> build/main/main
 ```
 

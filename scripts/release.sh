@@ -18,7 +18,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IDEKA_SRCDIR="${IDEKA_SRCDIR:-/home/mswierczek/Documents/projects/ideka_flux/ideka}"
+IDEKA_SRCDIR="${IDEKA_SRCDIR:-$HOME/Documents/projects/ideka_flux/ideka}"
 VERSION="1.0.0"
 COMPAT="14.1.0"
 VERIFY=0
