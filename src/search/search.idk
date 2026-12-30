@@ -4807,14 +4807,9 @@ namespace rgsearch
 
     def sparse_advance_lineno(byte* src, byte delim, int target, int* counted, int* lineno) -> void
     {
-        int d;
-        while (*counted < target)
-        {
-            d = rgbuf::mem_find_byte(src + *counted, target - *counted, delim);
-            if (d < 0) { break; };
-            *counted = *counted + d + 1;
-            *lineno = *lineno + 1;
-        };
+        if (target <= *counted) { return; };
+        *lineno = *lineno + rgbuf::mem_count_byte(src + *counted, target - *counted, delim);
+        *counted = target;
     };
 
     // Phase C (doc/22): lazy mmap binary detection. The first 64 KiB was
@@ -4929,6 +4924,471 @@ namespace rgsearch
         *cl = ls.n;
         *cm = cm_total;
         *fm = ls.n > 0;
+    };
+
+    // Phase A/B (doc/23): helpers for the direct plain context emitter.
+    // ctx_walk_back steps back up to n lines from line start `pos`, not below
+    // `floor`, and reports how many lines were walked in *walked.
+    def ctx_walk_back(byte* src, int floor, int pos, int n, int* walked) -> int
+    {
+        int cur = pos;
+        int k = 0;
+        int r;
+        while (k < n & cur > floor)
+        {
+            r = rgbuf::mem_rfind_byte(src, cur - 1, (byte)'\n');
+            if (r >= 0)
+            {
+                if (r + 1 < floor) { break; };
+                cur = r + 1;
+            }
+            else
+            {
+                if (floor > 0) { break; };
+                cur = 0;
+            };
+            k++;
+        };
+        *walked = k;
+        return cur;
+    };
+
+    // ctx_walk_fwd advances up to n lines from `pos`, stopping at `limit`.
+    def ctx_walk_fwd(byte* src, int limit, int pos, int n) -> int
+    {
+        int cur = pos;
+        int k = 0;
+        int d;
+        while (k < n & cur < limit)
+        {
+            d = rgbuf::mem_find_byte(src + cur, limit - cur, (byte)'\n');
+            if (d >= 0) { cur = cur + d + 1; }
+            else { cur = limit; };
+            k++;
+        };
+        return cur;
+    };
+
+    // Pending contiguous raw output run for the no-line-number plain context
+    // path: contiguous matched/context lines are source bytes verbatim, so
+    // they are merged and flushed with one w_bytes (minus an unterminated
+    // final line, which still gets a terminator).
+    struct PlainCtxRun
+    {
+        int start;
+        int end;
+        bool active;
+    };
+
+    def ctx_run_flush(SearchState* st, PlainCtxRun* rb, byte* src, int len) -> void
+    {
+        int r;
+        int last_start;
+        if (!rb.active) { return; };
+        rb.active = false;
+        if (rb.end <= rb.start) { rb.start = 0; rb.end = 0; return; };
+        if (rb.end == len & src[len - 1] !== (byte)'\n')
+        {
+            r = rgbuf::mem_rfind_byte(src, rb.end, (byte)'\n');
+            if (r >= rb.start) { last_start = r + 1; } else { last_start = rb.start; };
+            if (last_start > rb.start)
+            {
+                w_bytes(@st.w, src + rb.start, last_start - rb.start);
+            };
+            w_plain_line(@st.w, 0, false, (byte)'-', src + last_start, rb.end - last_start);
+        }
+        else
+        {
+            w_bytes(@st.w, src + rb.start, rb.end - rb.start);
+        };
+        rb.start = 0;
+        rb.end = 0;
+    };
+
+    def ctx_emit_sep(SearchState* st, PlainCtxRun* rb, byte* src, int len) -> void
+    {
+        if (st.file_binary & !st.lazy_bin) { return; };
+        if (!st.line_number) { ctx_run_flush(st, rb, src, len); };
+        emit_separator(st);
+    };
+
+    // Writes a contiguous range of source lines with one separator and
+    // optional line numbers, first_lineno for the first line of the range.
+    // Without line numbers the bytes are accumulated into the pending raw run
+    // and flushed as one bulk write.
+    def emit_plain_ctx_range(SearchState* st, PlainCtxRun* rb, byte* src, int len, int start, int end, int first_lineno, byte sep) -> void
+    {
+        int nul_idx;
+        int nul_off;
+        int rr;
+        int nstart;
+        if (st.file_binary & !st.lazy_bin) { return; };
+        if (end <= start) { return; };
+        if (st.lazy_bin)
+        {
+            nul_idx = rgbuf::mem_find_byte(src + start, end - start, (byte)0);
+            if (nul_idx >= 0)
+            {
+                nul_off = start + nul_idx;
+                rr = rgbuf::mem_rfind_byte(src, nul_off, (byte)'\n');
+                if (rr >= start) { nstart = rr + 1; } else { nstart = start; };
+                st.file_binary = true;
+                st.file_bin_off = (i64)nul_off;
+                st.lazy_bin = false;
+                if (nstart > start)
+                {
+                    if (st.line_number)
+                    {
+                        w_plain_lines(@st.w, src, start, nstart, first_lineno, true, sep);
+                    }
+                    else
+                    {
+                        if (!(rb.active & rb.end == start)) { ctx_run_flush(st, rb, src, len); };
+                        if (!rb.active) { rb.start = start; rb.active = true; };
+                        rb.end = nstart;
+                    };
+                };
+                if (!st.line_number) { ctx_run_flush(st, rb, src, len); };
+                return;
+            };
+        };
+        if (st.line_number)
+        {
+            w_plain_lines(@st.w, src, start, end, first_lineno, true, sep);
+            return;
+        };
+        if (rb.active & rb.end == start)
+        {
+            rb.end = end;
+            return;
+        };
+        ctx_run_flush(st, rb, src, len);
+        rb.start = start;
+        rb.end = end;
+        rb.active = true;
+    };
+
+    // Phase C (doc/23) fused scan for a single literal: choose a rare byte of
+    // the literal as a sentinel and scan for sentinel hits while counting
+    // newlines in the same AVX2 pass, yielding the same non-overlapping
+    // leftmost matches as mat_next plus the exact line number at each match.
+    struct FusedLitCtx
+    {
+        byte* src;
+        int len;
+        byte* lit;
+        int lit_len;
+        int lit_off;
+        byte sentinel;
+        int cand_end;
+        int nl_count;
+        int nl_pos;
+        int search_low;
+        bool done;
+        bool want_nl;
+    };
+
+    def fused_lit_init(FusedLitCtx* fc, byte* src, int len, Matcher* m, bool want_nl) -> bool
+    {
+        int i;
+        int sample;
+        int[256] counts;
+        int minc;
+        int minoff;
+        int c;
+        byte* lit;
+        int lit_len;
+        if (!m.lit_fast) { return false; };
+        if (m.n_lits !== 1) { return false; };
+        if (m.lit_ptrs == (byte**)0 | m.lit_lens == (int*)0) { return false; };
+        lit = m.lit_ptrs[0];
+        lit_len = m.lit_lens[0];
+        if (lit == (byte*)0 | lit_len <= 0) { return false; };
+        for (i = 0; i < lit_len; i++)
+        {
+            if (lit[i] == (byte)'\n') { return false; };
+        };
+        for (i = 0; i < 256; i++) { counts[i] = 0; };
+        sample = len;
+        if (sample > 4096) { sample = 4096; };
+        for (i = 0; i < sample; i++)
+        {
+            c = (int)src[i];
+            counts[c] = counts[c] + 1;
+        };
+        minc = -1;
+        minoff = 0;
+        for (i = 0; i < lit_len; i++)
+        {
+            c = counts[(int)lit[i]];
+            if (minc < 0 | c < minc)
+            {
+                minc = c;
+                minoff = i;
+            };
+        };
+        // Dense sentinel bytes make candidate verification expensive; fall
+        // back to the regular matcher scan in that case.
+        if (sample > 0 & minc > sample / 16) { return false; };
+        fc.src = src;
+        fc.len = len;
+        fc.lit = lit;
+        fc.lit_len = lit_len;
+        fc.lit_off = minoff;
+        fc.sentinel = lit[minoff];
+        fc.cand_end = len - (lit_len - minoff) + 1;
+        if (fc.cand_end < 0) { fc.cand_end = 0; };
+        fc.nl_count = 0;
+        fc.nl_pos = 0;
+        fc.search_low = 0;
+        fc.done = false;
+        fc.want_nl = want_nl;
+        return true;
+    };
+
+    def fused_lit_next(FusedLitCtx* fc, Span* sp, int* lineno) -> bool
+    {
+        int start;
+        int hit;
+        int nl;
+        int cand;
+        while (!fc.done)
+        {
+            start = fc.search_low + fc.lit_off;
+            if (start >= fc.cand_end)
+            {
+                fc.done = true;
+                return false;
+            };
+            if (fc.want_nl)
+            {
+                if (start > fc.nl_pos)
+                {
+                    fc.nl_count = fc.nl_count + rgbuf::mem_count_byte(fc.src + fc.nl_pos, start - fc.nl_pos, (byte)'\n');
+                    fc.nl_pos = start;
+                };
+                hit = rgbuf::mem_scan_sentinel_nl(fc.src, start, fc.cand_end, fc.sentinel, @nl);
+            }
+            else
+            {
+                nl = 0;
+                hit = rgbuf::mem_scan_sentinel_only(fc.src, start, fc.cand_end, fc.sentinel);
+            };
+            if (hit < 0)
+            {
+                fc.done = true;
+                return false;
+            };
+            fc.nl_count = fc.nl_count + nl;
+            fc.nl_pos = hit;
+            cand = hit - fc.lit_off;
+            if (rgbuf::mem_eq_n(fc.src + cand, fc.lit, fc.lit_len))
+            {
+                sp.start = cand;
+                sp.end = cand + fc.lit_len;
+                *lineno = fc.nl_count + 1;
+                fc.search_low = sp.end;
+                return true;
+            };
+            fc.search_low = cand + 1;
+        };
+        return false;
+    };
+
+    // Phase A/B (doc/23): direct single-pass plain context emitter for the
+    // literal/whole-buffer scan. Emits matched lines and their -A/-B/-C
+    // windows straight from the match scan with no LineStore, GroupList or
+    // second emission loop. Gap windows are delayed until the next matched
+    // line is known so a matching line is always emitted as a match (':'),
+    // and '--' is emitted only when a real unprinted gap separates windows.
+    def sparse_emit_plain_ctx_lit(SearchState* st, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    {
+        int pos = 0;
+        int last_end = -1;
+        bool done = false;
+        Span sp;
+        int cur_lstart = -1;
+        int cur_lend = -1;
+        int counted = 0;
+        int line_no = 1;
+        int matched_lines = 0;
+        int cm_total = 0;
+        int r;
+        int lstart;
+        int d;
+        int delim_idx;
+        int line_end;
+        int L;
+        int prev_lend = -1;
+        int prev_lineno = 0;
+        bool have_prev = false;
+        bool need_ln;
+        int gap_start;
+        int prefix_end;
+        int suffix_start;
+        int bs;
+        int k;
+        FusedLitCtx fc;
+        bool use_fused;
+        bool use_req;
+        bool have_match;
+        int fused_ln = 1;
+        PlainCtxRun rb;
+        int search_pos = 0;
+        int plen_hit;
+        int p;
+        int next_search;
+        int start_pos;
+        int content_len;
+        int raw_cur = 0;
+        int mpos;
+        int mlast_end;
+        bool mdone;
+        Span msp;
+        rb.start = 0;
+        rb.end = 0;
+        rb.active = false;
+        need_ln = st.line_number;
+        use_req = !(st.m.lit_fast | (!st.m.cand_valid & mat_whole_safe(st, o)));
+        use_fused = false;
+        if (!use_req) { use_fused = fused_lit_init(@fc, src, len, @st.m, need_ln); };
+        while (true)
+        {
+            raw_cur = 0;
+            if (use_req)
+            {
+                have_match = false;
+                while (search_pos < len)
+                {
+                    if (!mat_cand_find(@st.m, src, len, search_pos, @p, @plen_hit)) { search_pos = len; break; };
+                    r = rgbuf::mem_rfind_byte(src, p, (byte)'\n');
+                    if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+                    d = rgbuf::mem_find_byte(src + p, len - p, (byte)'\n');
+                    if (d >= 0) { delim_idx = p + d; } else { delim_idx = len; };
+                    if (delim_idx < len) { next_search = delim_idx + 1; } else { next_search = len; };
+                    content_len = delim_idx - lstart;
+                    if (st.m.cand_prefix & p >= lstart & p - lstart <= content_len)
+                    {
+                        start_pos = p - lstart;
+                    }
+                    else
+                    {
+                        start_pos = 0;
+                    };
+                    search_pos = next_search;
+                    if (mat_has_match(@st.m, src + lstart, content_len, start_pos))
+                    {
+                        mpos = start_pos;
+                        mlast_end = -1;
+                        mdone = false;
+                        while (mat_next(@st.m, src + lstart, content_len, @mpos, @mlast_end, @mdone, @msp))
+                        {
+                            raw_cur++;
+                        };
+                        sp.start = lstart;
+                        sp.end = lstart + 1;
+                        have_match = true;
+                        break;
+                    };
+                };
+            }
+            elif (use_fused) { have_match = fused_lit_next(@fc, @sp, @fused_ln); }
+            else { have_match = mat_next(@st.m, src, len, @pos, @last_end, @done, @sp); };
+            if (!have_match) { break; };
+            if (cur_lstart >= 0 & sp.start >= cur_lstart & sp.start < cur_lend)
+            {
+                lstart = cur_lstart;
+            }
+            else
+            {
+                r = rgbuf::mem_rfind_byte(src, sp.start, (byte)'\n');
+                if (r >= 0) { lstart = r + 1; } else { lstart = 0; };
+            };
+            if (lstart !== cur_lstart)
+            {
+                d = rgbuf::mem_find_byte(src + sp.start, len - sp.start, (byte)'\n');
+                if (d >= 0) { delim_idx = sp.start + d; } else { delim_idx = len; };
+                cur_lstart = lstart;
+                cur_lend = delim_idx;
+                if (use_fused)
+                {
+                    line_no = fused_ln;
+                }
+                elif (need_ln)
+                {
+                    sparse_advance_lineno(src, (byte)'\n', lstart, @counted, @line_no);
+                };
+                L = line_no;
+                if (!have_prev)
+                {
+                    k = 0;
+                    bs = ctx_walk_back(src, 0, lstart, st.before, @k);
+                    if (st.any_group_printed & st.separators_active) { ctx_emit_sep(st, @rb, src, len); };
+                    st.any_group_printed = true;
+                    if (bs < lstart)
+                    {
+                        emit_plain_ctx_range(st, @rb, src, len, bs, lstart, L - k, (byte)'-');
+                    };
+                }
+                else
+                {
+                    gap_start = prev_lend + 1;
+                    if (lstart > gap_start)
+                    {
+                        if (st.after > 0)
+                        {
+                            prefix_end = ctx_walk_fwd(src, lstart, gap_start, st.after);
+                        }
+                        else { prefix_end = gap_start; };
+                        if (st.before > 0)
+                        {
+                            k = 0;
+                            suffix_start = ctx_walk_back(src, gap_start, lstart, st.before, @k);
+                        }
+                        else { suffix_start = lstart; };
+                        if (prefix_end >= suffix_start)
+                        {
+                            emit_plain_ctx_range(st, @rb, src, len, gap_start, lstart, prev_lineno + 1, (byte)'-');
+                        }
+                        else
+                        {
+                            if (prefix_end > gap_start)
+                            {
+                                emit_plain_ctx_range(st, @rb, src, len, gap_start, prefix_end, prev_lineno + 1, (byte)'-');
+                            };
+                            if (st.separators_active) { ctx_emit_sep(st, @rb, src, len); };
+                            emit_plain_ctx_range(st, @rb, src, len, suffix_start, lstart, L - st.before, (byte)'-');
+                        };
+                    };
+                };
+                if (st.file_binary & !st.lazy_bin) { break; };
+                line_end = delim_idx;
+                if (delim_idx < len) { line_end = delim_idx + 1; };
+                emit_plain_ctx_range(st, @rb, src, len, lstart, line_end, L, (byte)':');
+                prev_lend = delim_idx;
+                prev_lineno = L;
+                have_prev = true;
+                matched_lines++;
+            };
+            if (use_req) { cm_total = cm_total + raw_cur; } else { cm_total++; };
+            if (st.file_binary & !st.lazy_bin) { break; };
+        };
+        if (have_prev & st.after > 0 & !(st.file_binary & !st.lazy_bin))
+        {
+            gap_start = prev_lend + 1;
+            if (gap_start < len)
+            {
+                suffix_start = ctx_walk_fwd(src, len, gap_start, st.after);
+                if (suffix_start > gap_start)
+                {
+                    emit_plain_ctx_range(st, @rb, src, len, gap_start, suffix_start, prev_lineno + 1, (byte)'-');
+                };
+            };
+        };
+        ctx_run_flush(st, @rb, src, len);
+        *cl = matched_lines;
+        *cm = cm_total;
+        *fm = matched_lines > 0;
     };
 
     // Phase C (doc/21): direct plain whole-line emission for literal scans.
@@ -5355,6 +5815,18 @@ namespace rgsearch
         if (st.m.lit_fast) { return true; };
         if (st.m.cand_valid) { return true; };
         return false;
+    };
+
+    // Phase D (doc/23): direct plain context path eligibility without the
+    // binary/text check, used both to decide lazy mmap binary probing and to
+    // dispatch the direct emitter in process_file.
+    def sparse_ctx_direct_eligible(SearchState* st, Options* o) -> bool
+    {
+        if (!sparse_context_eligible(st, o)) { return false; };
+        if (st.mode !== MODE_NORMAL) { return false; };
+        if (st.quiet) { return false; };
+        if (!context_plain_fast_eligible(st, o)) { return false; };
+        return true;
     };
 
     // Phase 3 (doc/19): plain invert output with no per-line prefix or content
@@ -5900,13 +6372,15 @@ namespace rgsearch
         };
 
         bool lazy_bin;
+        bool ctx_direct_ok;
         st.stat_files_searched = st.stat_files_searched + 1;
         text_mode = o.text | o.null_data;
         binary = false;
         bin_off = (i64)0;
+        ctx_direct_ok = sparse_ctx_direct_eligible(st, o);
         if (!text_mode)
         {
-            if (buf.map_ptr !== (void*)0 & sparse_eligible(st, o))
+            if (buf.map_ptr !== (void*)0 & (sparse_eligible(st, o) | ctx_direct_ok))
             {
                 int probe = buf.len;
                 if (probe > 65536) { probe = 65536; };
@@ -6055,9 +6529,18 @@ namespace rgsearch
         }
         else if (will_sparse_ctx)
         {
+            bool direct_ctx;
+            direct_ctx = ctx_direct_ok & !(binary & !text_mode);
             ls_reset(@st.tmp_scratch);
-            sparse_collect_matched(st, @st.tmp_scratch, buf.buf, buf.len, o, -1, false, true);
-            sparse_context_collect(st, @st.tmp_scratch, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+            if (direct_ctx)
+            {
+                sparse_emit_plain_ctx_lit(st, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+            }
+            else
+            {
+                sparse_collect_matched(st, @st.tmp_scratch, buf.buf, buf.len, o, -1, false, true);
+                sparse_context_collect(st, @st.tmp_scratch, ls, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+            };
         }
         else if (st.m.multiline)
         {

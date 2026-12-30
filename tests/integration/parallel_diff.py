@@ -142,6 +142,8 @@ with tempfile.TemporaryDirectory() as td:
     cmp_seq_par("stream-heading", ["--heading", "-n", "foo", big1, small, big2])
     cmp_seq_par("stream-heading-context", ["--heading", "-C1", "foo", big1, small, big2])
     cmp_seq_par("stream-context", ["-C1", "foo", big2, small])
+    cmp_seq_par("stream-context-n", ["-C1", "-n", "foo", big2, small])
+    cmp_seq_par("stream-context-ab", ["-A1", "-B1", "-n", "foo", big1, small])
     cmp_seq_par("stream-count", ["-c", "foo", big1, small])
     cmp_seq_par("stream-quiet", ["-q", "foo", big1, small])
     cmp_seq_par("stream-quiet-late", ["-q", "foo", small, big1])

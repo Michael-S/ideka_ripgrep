@@ -827,6 +827,44 @@ warm cache):
   dist differential 1123/1123, and `bench.sh --reps 5 --gate` (all 16 gates,
   `regex_mid_big` 21 vs 13 ms, 0.63x) all pass.
 
+## doc/23 Phases A-D — direct plain context emission, bulk writes, fused newline scan
+
+- `src/search/search.idk`: new `sparse_emit_plain_ctx_lit` streams plain
+  context output directly from the match scan (literal or candidate-regex) with
+  no temporary `LineStore`/`GroupList`/second emission loop. `PlainCtxRun`
+  coalesces contiguous no-`-n` windows into single `w_bytes` runs; `w_plain_lines`
+  (`src/output/output.idk`) batches line-numbered output. `FusedLitCtx` uses a
+  new AVX2/SSE2 sentinel+newline scanner (`mem_scan_sentinel_nl` in
+  `src/io/buffer.idk`) so single-literal context searches count newlines in the
+  same pass as literal matching; `sparse_advance_lineno` uses the new
+  `mem_count_byte`. Lazy mmap NUL detection now covers the direct plain context
+  path, stopping before the NUL line and preserving prior output.
+- Targeted 25-run interleaved medians on `bigfile.txt` (`/dev/null` stdout):
+
+  | Command | rg ms | ours ms | ratio |
+  |---|---:|---:|---:|
+  | `-c needle_token` | 10.43 | 10.06 | 0.96x |
+  | `-n needle_token` | 13.80 | 12.14 | 0.88x |
+  | `-C1 -n needle_token` | 16.13 | 11.12 | 0.69x |
+  | `-C1 needle_token` | 12.89 | 9.91 | 0.77x |
+  | `-A1 -n needle_token` | 12.85 | 9.27 | 0.72x |
+  | `-B1 -n needle_token` | 12.80 | 9.26 | 0.72x |
+
+  Starting probes before the change were `-C1 -n` rg 14.04 vs ours 29.27 ms
+  (2.09x), `-C1` rg 12.33 vs 25.47 ms (2.07x), `-A1 -n` 12.81 vs 19.86 ms
+  (1.55x), `-B1 -n` 12.87 vs 20.25 ms (1.57x). `cmp` of
+  `-j1 -C1 -n needle_token bigfile.txt` vs `rg -j1` is byte-identical.
+- `bash scripts/bench.sh --reps 5 --gate`: all 16 gates pass; `context_big`
+  measured rg 21 ms vs ours 14 ms (0.66x, RSS 40,328 vs 36,640 KiB).
+- Tests: 121 `doc23_*` manifest cases, unit checks for `mem_count_byte`/
+  `mem_scan_sentinel_nl`/`w_plain_lines`, and two large-file parallel context
+  streaming checks in `parallel_diff.py`. `bash scripts/test.sh` passes
+  (`parallel_diff` 318/318, differential core 1189/1189, compressed 40/40);
+  `bash scripts/release.sh` + `differential.py --binary "$PWD/dist/rg"
+  --suite all` passes 1244/1244.
+- Generic (non-plain) context still uses the temporary matched-line store and
+  second window `LineStore`; doc/23 D1/D2 remain follow-ups.
+
 ## Remaining performance gaps
 
 - `regex_mid_big` is now ~0.63-0.90x rg (gate 8x) after doc/22 Phases A-C;
@@ -852,9 +890,13 @@ warm cache):
   grow via `realloc` without a second-generation copy (doc/19 Phase 4); JSON
   and replacement paths still build whole-file line stores. Invert output now
   derives complement ranges directly from the matched-line records and skips
-  matched lines instead of walking every line (doc/19 Phase 5), and sparse
-  context windows are now expanded only around matched groups rather than by
-  walking the whole file (doc/20 Phase A).
+  matched lines instead of walking every line (doc/19 Phase 5), sparse
+  context windows are expanded only around matched groups rather than by
+  walking the whole file (doc/20 Phase A), and plain context output now streams
+  directly from the match scan with fused newline counting, batched line-number
+  writes and bulk no-`-n` range copies (doc/23 Phases A-C). Generic colored/
+  record context still materializes the temporary matched-line store
+  (doc/23 D1/D2 follow-ups remain).
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is
   deferred to Phase 4/6 of `doc/17-performance-improvements.md`.

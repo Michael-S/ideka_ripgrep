@@ -255,6 +255,101 @@ def main() -> int
     if (mem_find_any2(@anybuf[0], 24, (byte)'q', (byte)'m') !== 23) { return fail("mem_find_any2 tail"); };
     if (mem_find_any2(@anybuf[0], 23, (byte)'k', (byte)'q') !== 17) { return fail("mem_find_any2 bound"); };
 
+    // Phase C (doc/23): mem_count_byte and mem_scan_sentinel_nl over
+    // exhaustive offsets and block-boundary lengths, compared to a scalar
+    // reference implementation.
+    byte[160] scanbuf;
+    int si;
+    int sc2;
+    int want_nl;
+    int got_nl;
+    int want_hit;
+    int got_hit;
+    int sl;
+    int se;
+    int sp;
+    for (si = 0; si < 160; si++) { scanbuf[si] = (byte)'a'; };
+    scanbuf[0] = (byte)'\n';
+    scanbuf[1] = (byte)'|';
+    scanbuf[15] = (byte)'\n';
+    scanbuf[16] = (byte)'|';
+    scanbuf[31] = (byte)'\n';
+    scanbuf[32] = (byte)'|';
+    scanbuf[33] = (byte)'\n';
+    scanbuf[63] = (byte)'\n';
+    scanbuf[64] = (byte)'|';
+    scanbuf[65] = (byte)'\n';
+    scanbuf[127] = (byte)'\n';
+    scanbuf[128] = (byte)'|';
+    scanbuf[159] = (byte)'\n';
+    // Occupy a few nearby bytes with mixed sentinel/newline bytes.
+    scanbuf[10] = (byte)'|';
+    scanbuf[11] = (byte)'|';
+    scanbuf[12] = (byte)'\n';
+    scanbuf[48] = (byte)'|';
+    scanbuf[49] = (byte)'\n';
+    if (mem_count_byte(@scanbuf[0], 160, (byte)'\n') !== 10) { return fail("mem_count_byte full"); };
+    if (mem_count_byte(@scanbuf[0], 0, (byte)'\n') !== 0) { return fail("mem_count_byte zero"); };
+    if (mem_count_byte(@scanbuf[0], 15, (byte)'\n') !== 2) { return fail("mem_count_byte tail"); };
+    if (mem_count_byte(@scanbuf[0], 16, (byte)'\n') !== 3) { return fail("mem_count_byte blk"); };
+    if (mem_count_byte(@scanbuf[0], 32, (byte)'n') !== 0) { return fail("mem_count_byte miss"); };
+    for (sl = 0; sl < 160; sl++)
+    {
+        for (se = sl; se <= 160; se++)
+        {
+            want_nl = 0;
+            for (sp = sl; sp < se; sp++)
+            {
+                if (scanbuf[sp] == (byte)'\n') { want_nl++; };
+            };
+            got_nl = mem_count_byte(@scanbuf[0] + sl, se - sl, (byte)'\n');
+            if (got_nl !== want_nl) { return fail("mem_count_byte matrix"); };
+            // Empty, single-byte and unterminated sliding test of the first
+            // eight bytes (covers length 0/1/2/3/4/7/8 around boundaries).
+            if (se - sl <= 8)
+            {
+                want_hit = -1;
+                for (sp = sl; sp < se; sp++)
+                {
+                    if (want_hit < 0 & scanbuf[sp] == (byte)'|') { want_hit = sp; };
+                };
+                if (want_hit < 0)
+                {
+                    want_nl = 0;
+                    for (sp = sl; sp < se; sp++) { if (scanbuf[sp] == (byte)'\n') { want_nl++; }; };
+                }
+                else
+                {
+                    want_nl = 0;
+                    for (sp = sl; sp < want_hit; sp++) { if (scanbuf[sp] == (byte)'\n') { want_nl++; }; };
+                };
+                got_hit = mem_scan_sentinel_nl(@scanbuf[0], sl, se, (byte)'|', @got_nl);
+                if (got_hit !== want_hit | got_nl !== want_nl) { return fail("mem_scan_sentinel_nl matrix"); };
+            };
+        };
+    };
+    // Longer block-boundary spans with many newlines/sentinels.
+    want_nl = 0;
+    want_hit = -1;
+    for (sp = 3; sp < 159; sp++)
+    {
+        if (want_hit < 0 & scanbuf[sp] == (byte)'|') { want_hit = sp; };
+    };
+    got_hit = mem_scan_sentinel_nl(@scanbuf[0], 3, 159, (byte)'|', @got_nl);
+    if (got_hit !== want_hit) { return fail("mem_scan_sentinel_nl long hit"); };
+    if (got_nl !== 0) { return fail("mem_scan_sentinel_nl long nl"); };
+    got_hit = mem_scan_sentinel_nl(@scanbuf[0], 3, 159, (byte)'Z', @got_nl);
+    if (got_hit !== -1) { return fail("mem_scan_sentinel_nl miss hit"); };
+    want_nl = 0;
+    for (sp = 3; sp < 159; sp++) { if (scanbuf[sp] == (byte)'\n') { want_nl++; }; };
+    if (got_nl !== want_nl) { return fail("mem_scan_sentinel_nl miss nl"); };
+    got_hit = mem_scan_sentinel_only(@scanbuf[0], 0, 160, (byte)'|');
+    if (got_hit !== 1) { return fail("mem_scan_sentinel_only"); };
+    if (!mem_eq_n(@scanbuf[0], @scanbuf[0], 160) | mem_eq_n(@scanbuf[0], @scanbuf[1], 10))
+    {
+        return fail("mem_eq_n");
+    };
+
     // Arbitrary-length line split across internal 64 KiB read chunks
     byte* big = (byte*)fmalloc((size_t)200000);
     int bi;

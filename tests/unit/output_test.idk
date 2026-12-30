@@ -205,6 +205,32 @@ def main() -> int
     if (!w.failed | w.len !== 0 | sk.len !== 0) { println("FAIL: stream failed drops"); return 1; };
     w_free(@w);
 
+    // Phase B (doc/23): batched plain lines writer.
+    byte* src_lines = "a\nbb\nccc\0";
+    w_init(@w);
+    w.count_bytes = true;
+    w_plain_lines(@w, src_lines, 0, 8, 10, true, (byte)':');
+    if (w.len !== 18 | w.counted !== (i64)18) { println("FAIL: w_plain_lines len/count"); return 1; };
+    if (w.buf[0] !== (byte)'1' | w.buf[2] !== (byte)':' | w.buf[3] !== (byte)'a' |
+        w.buf[5] !== (byte)'1' | w.buf[8] !== (byte)'b' | w.buf[17] !== (byte)'\n')
+    {
+        println("FAIL: w_plain_lines bytes");
+        return 1;
+    };
+    w_free(@w);
+    w_init(@w);
+    w_plain_lines(@w, src_lines, 0, 8, 0, false, (byte)'-');
+    if (w.len !== 9) { println("FAIL: w_plain_lines noprefix len"); return 1; };
+    if (w.buf[0] !== (byte)'a' | w.buf[1] !== (byte)'\n' | w.buf[2] !== (byte)'b' |
+        w.buf[8] !== (byte)'\n')
+    {
+        println("FAIL: w_plain_lines noprefix bytes");
+        return 1;
+    };
+    w_plain_lines(@w, src_lines, 2, 2, 99, true, (byte)':');
+    if (w.len !== 9) { println("FAIL: w_plain_lines empty range"); return 1; };
+    w_free(@w);
+
     println("PASS: output_test");
     return 0;
 };

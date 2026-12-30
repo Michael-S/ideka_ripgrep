@@ -17,6 +17,7 @@ extern
         write(int, void*, size_t) -> long,
         isatty(int) -> int,
         getenv(byte*) -> byte*,
+        memchr(void*, int, size_t) -> void*,
         memcpy(void*, void*, size_t) -> void*,
         malloc(size_t) -> void*,
         realloc(void*, size_t) -> void*,
@@ -297,6 +298,89 @@ namespace rgout
         w.len = p;
         if (w.count_bytes) { w.counted = w.counted + (i64)total; };
         if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
+    };
+
+    // Phase B (doc/23): batched plain-line writer. Writes each line of the
+    // contiguous source range [start, end) (lines separated by '\n', last
+    // line possibly unterminated) with optional "lineno + sep" prefixes,
+    // formatting all numbers into the writer buffer with an inline capacity
+    // check instead of a w_plain_line call/reserve/threshold check per line.
+    // Always appends '\n' after each line (matches out_term in plain mode).
+    def w_plain_lines(Writer* w, byte* src, int start, int end, int first_lineno, bool has_lineno, byte sep) -> void
+    {
+        byte[32] tmp;
+        int p;
+        int lineno;
+        int nd;
+        int i;
+        int x;
+        int line_end;
+        int slen;
+        int total;
+        int q;
+        void* nl;
+        if (w.failed | end <= start) { return; };
+        p = start;
+        lineno = first_lineno;
+        while (p < end)
+        {
+            nl = memchr((void*)(src + p), 10, (size_t)(end - p));
+            if (nl !== (void*)0) { line_end = p + (int)((u64)nl - (u64)(src + p)); }
+            else { line_end = end; };
+            slen = line_end - p;
+            if (has_lineno)
+            {
+                x = lineno;
+                nd = 0;
+                if (x <= 0)
+                {
+                    tmp[0] = (byte)'0';
+                    nd = 1;
+                }
+                else
+                {
+                    while (x > 0 & nd < 31)
+                    {
+                        tmp[nd] = (byte)((x % 10) + 48);
+                        x = x / 10;
+                        nd++;
+                    };
+                };
+                total = nd + 1 + slen + 1;
+            }
+            else
+            {
+                nd = 0;
+                total = slen + 1;
+            };
+            if (w.len + total > w.cap)
+            {
+                if (!w_reserve(w, total)) { return; };
+            };
+            q = w.len;
+            if (has_lineno)
+            {
+                for (i = nd - 1; i >= 0; i--)
+                {
+                    w.buf[q] = tmp[i];
+                    q++;
+                };
+                w.buf[q] = sep;
+                q++;
+            };
+            if (slen > 0)
+            {
+                memcpy((void*)(w.buf + q), (void*)(src + p), (size_t)slen);
+                q = q + slen;
+            };
+            w.buf[q] = (byte)'\n';
+            q++;
+            w.len = q;
+            if (w.count_bytes) { w.counted = w.counted + (i64)total; };
+            if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
+            p = line_end + 1;
+            lineno++;
+        };
     };
 
     def w_flush_fd(Writer* w, int fd) -> void

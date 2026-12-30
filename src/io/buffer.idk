@@ -33,6 +33,7 @@ extern
         memchr(void*, int, size_t) -> void*,
         memrchr(void*, int, size_t) -> void*,
         memmem(void*, size_t, void*, size_t) -> void*,
+        memcmp(void*, void*, size_t) -> int,
         memcpy(void*, void*, size_t) -> void*,
         malloc(size_t) -> void*,
         free(void*) -> void;
@@ -314,6 +315,297 @@ namespace rgbuf
         p = memrchr((void*)buf, (int)target, (size_t)len);
         if (p == (void*)0) { return -1; };
         return (int)((u64)p - (u64)buf);
+    };
+
+    // Phase C (doc/23): count occurrences of a byte in a buffer. On
+    // AVX2+POPCNT x86-64 use 32-byte compares with a branch-free popcount; on
+    // other x86-64 use 16-byte SSE2 compares and a sparse bit-clear loop;
+    // elsewhere fall back to the per-occurrence memchr loop. Used for newline
+    // counting between matched lines in sparse scans.
+    def mem_count_byte(byte* buf, int len, byte target) -> int
+    {
+        int i = 0;
+        int count = 0;
+        int d;
+        if (len <= 0) { return 0; };
+#ifdef __ARCH_X86_64__
+        if (compiler.target.has_avx2 & compiler.target.has_popcnt)
+        {
+            volatile asm
+            {
+                movq $1, %rsi
+                movl $2, %ecx
+                movl $3, %edx
+                movd %edx, %xmm0
+                vpbroadcastb %xmm0, %ymm0
+                xorl %r8d, %r8d
+                cmpl $$32, %ecx
+                jl .Lmcavx_tail
+            .Lmcavx_loop:
+                vpcmpeqb (%rsi), %ymm0, %ymm1
+                vpmovmskb %ymm1, %r9d
+                popcntl %r9d, %r9d
+                addl %r9d, %r8d
+                addq $$32, %rsi
+                subl $$32, %ecx
+                cmpl $$32, %ecx
+                jge .Lmcavx_loop
+            .Lmcavx_tail:
+                vzeroupper
+                testl %ecx, %ecx
+                jle .Lmcavx_done
+                movzbl (%rsi), %r9d
+                cmpl %edx, %r9d
+                jne .Lmcavx_skip
+                incl %r8d
+            .Lmcavx_skip:
+                incq %rsi
+                decl %ecx
+                jmp .Lmcavx_tail
+            .Lmcavx_done:
+                movl %r8d, $0
+            } : "=r"(count) : "r"(buf), "r"(len), "r"((int)target) : "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "ymm0", "ymm1", "memory";
+            return count;
+        };
+        volatile asm
+        {
+            movq $1, %rsi
+            movl $2, %ecx
+            movl $3, %edx
+            movd %edx, %xmm0
+            punpcklbw %xmm0, %xmm0
+            punpcklwd %xmm0, %xmm0
+            pshufd $$0, %xmm0, %xmm0
+            xorl %r8d, %r8d
+            cmpl $$16, %ecx
+            jl .Lmcount_tail
+        .Lmcount_loop:
+            movdqu (%rsi), %xmm1
+            pcmpeqb %xmm0, %xmm1
+            pmovmskb %xmm1, %r9d
+        .Lmcount_mask:
+            testl %r9d, %r9d
+            jz .Lmcount_next
+            incl %r8d
+            leal -1(%r9), %r10d
+            andl %r10d, %r9d
+            jmp .Lmcount_mask
+        .Lmcount_next:
+            addq $$16, %rsi
+            subl $$16, %ecx
+            cmpl $$16, %ecx
+            jge .Lmcount_loop
+        .Lmcount_tail:
+            testl %ecx, %ecx
+            jle .Lmcount_done
+            movzbl (%rsi), %r9d
+            cmpl %edx, %r9d
+            jne .Lmcount_skip
+            incl %r8d
+        .Lmcount_skip:
+            incq %rsi
+            decl %ecx
+            jmp .Lmcount_tail
+        .Lmcount_done:
+            movl %r8d, $0
+        } : "=r"(count) : "r"(buf), "r"(len), "r"((int)target) : "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "xmm0", "xmm1", "memory";
+        return count;
+#else;
+        while (i < len)
+        {
+            d = mem_find_byte(buf + i, len - i, target);
+            if (d < 0) { break; };
+            count++;
+            i = i + d + 1;
+        };
+        return count;
+#endif;
+    };
+
+    // Phase C (doc/23): fused newline counter and sentinel scan. Scans
+    // src[start..end_excl) counting '\n' bytes and stops at the first byte
+    // equal to `sentinel`. Writes the newline count before the stop offset to
+    // sc.nl and the stop offset to sc.hit (-1 when the whole range was
+    // scanned). On AVX2+POPCNT x86-64 both byte compares share one 32-byte
+    // load; other targets use memchr/mem_count_byte.
+    struct SentinelScan
+    {
+        byte* src;
+        int start;
+        int end;
+        int sentinel;
+        int nl;
+        int hit;
+        int want_nl;
+    };
+
+    def mem_scan_sentinel_ctx(SentinelScan* sc) -> void
+    {
+        int nl;
+        int cur;
+        int d;
+        if (sc.start >= sc.end)
+        {
+            sc.nl = 0;
+            sc.hit = -1;
+            return;
+        };
+#ifdef __ARCH_X86_64__
+        if (compiler.target.has_avx2 & compiler.target.has_popcnt)
+        {
+            volatile asm
+            {
+                movq $0, %r10
+                movq 0(%r10), %r9
+                movq %r9, %rdi
+                movslq 8(%r10), %rax
+                addq %rax, %rdi
+                movq %r9, %r8
+                movslq 12(%r10), %rax
+                addq %rax, %r8
+                movl 16(%r10), %r12d
+                xorl %r11d, %r11d
+                movd %r12d, %xmm0
+                vpbroadcastb %xmm0, %ymm0
+                movl $$10, %eax
+                movd %eax, %xmm1
+                vpbroadcastb %xmm1, %ymm1
+                cmpl $$0, 28(%r10)
+                je .Lsso_block
+            .Lssn_block:
+                movq %r8, %rax
+                subq %rdi, %rax
+                cmpq $$32, %rax
+                jl .Lssn_tail
+                vmovdqu (%rdi), %ymm2
+                vpcmpeqb %ymm1, %ymm2, %ymm3
+                vpmovmskb %ymm3, %esi
+                vpcmpeqb %ymm0, %ymm2, %ymm4
+                vpmovmskb %ymm4, %eax
+                testl %eax, %eax
+                jnz .Lssn_hit
+                popcntl %esi, %esi
+                addl %esi, %r11d
+                addq $$32, %rdi
+                jmp .Lssn_block
+            .Lsso_block:
+                movq %r8, %rax
+                subq %rdi, %rax
+                cmpq $$32, %rax
+                jl .Lsso_tail
+                vmovdqu (%rdi), %ymm2
+                vpcmpeqb %ymm0, %ymm2, %ymm4
+                vpmovmskb %ymm4, %eax
+                testl %eax, %eax
+                jnz .Lsso_hit
+                addq $$32, %rdi
+                jmp .Lsso_block
+            .Lsso_tail:
+                cmpq %r8, %rdi
+                jge .Lssn_none
+                movzbl (%rdi), %eax
+                cmpl %r12d, %eax
+                je .Lssn_done_hit
+                incq %rdi
+                jmp .Lsso_tail
+            .Lsso_hit:
+                bsfl %eax, %ecx
+                movslq %ecx, %rax
+                addq %rax, %rdi
+                jmp .Lssn_done_hit
+            .Lssn_hit:
+                bsfl %eax, %ecx
+                movl $$1, %edx
+                shll %cl, %edx
+                subl $$1, %edx
+                andl %esi, %edx
+                popcntl %edx, %edx
+                addl %edx, %r11d
+                movslq %ecx, %rax
+                addq %rax, %rdi
+                jmp .Lssn_done_hit
+            .Lssn_tail:
+                cmpq %r8, %rdi
+                jge .Lssn_none
+                movzbl (%rdi), %eax
+                cmpl %r12d, %eax
+                je .Lssn_done_hit
+                cmpl $$10, %eax
+                jne .Lssn_tailnext
+                incl %r11d
+            .Lssn_tailnext:
+                incq %rdi
+                jmp .Lssn_tail
+            .Lssn_none:
+                vzeroupper
+                movl %r11d, 20(%r10)
+                movl $$-1, 24(%r10)
+                jmp .Lssn_end
+            .Lssn_done_hit:
+                vzeroupper
+                movl %r11d, 20(%r10)
+                movq %rdi, %rax
+                subq %r9, %rax
+                movl %eax, 24(%r10)
+            .Lssn_end:
+            } : : "r"(sc) : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "memory";
+            return;
+        };
+#endif;
+        cur = sc.start;
+        nl = 0;
+        while (cur < sc.end)
+        {
+            d = mem_find_byte(sc.src + cur, sc.end - cur, (byte)sc.sentinel);
+            if (d < 0)
+            {
+                nl = nl + mem_count_byte(sc.src + cur, sc.end - cur, (byte)'\n');
+                sc.nl = nl;
+                sc.hit = -1;
+                return;
+            };
+            nl = nl + mem_count_byte(sc.src + cur, d, (byte)'\n');
+            sc.nl = nl;
+            sc.hit = cur + d;
+            return;
+        };
+        sc.nl = nl;
+        sc.hit = -1;
+    };
+
+    def mem_scan_sentinel_nl(byte* src, int start, int end_excl, byte sentinel, int* nl_out) -> int
+    {
+        SentinelScan sc;
+        sc.src = src;
+        sc.start = start;
+        sc.end = end_excl;
+        sc.sentinel = (int)sentinel;
+        sc.nl = 0;
+        sc.hit = -1;
+        sc.want_nl = 1;
+        mem_scan_sentinel_ctx(@sc);
+        *nl_out = sc.nl;
+        return sc.hit;
+    };
+
+    def mem_scan_sentinel_only(byte* src, int start, int end_excl, byte sentinel) -> int
+    {
+        SentinelScan sc;
+        sc.src = src;
+        sc.start = start;
+        sc.end = end_excl;
+        sc.sentinel = (int)sentinel;
+        sc.nl = 0;
+        sc.hit = -1;
+        sc.want_nl = 0;
+        mem_scan_sentinel_ctx(@sc);
+        return sc.hit;
+    };
+
+    def mem_eq_n(byte* a, byte* b, int n) -> bool
+    {
+        if (n <= 0) { return true; };
+        return memcmp((void*)a, (void*)b, (size_t)n) == 0;
     };
 
     def mem_find_2(byte* buf, int len, byte b1, byte b2) -> int

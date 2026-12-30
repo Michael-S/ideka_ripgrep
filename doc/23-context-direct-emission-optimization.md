@@ -415,25 +415,125 @@ Phases A-C (target `context_big` ratio < 1.0, ideally ~0.7-0.85x).
 
 | Phase | Status | Main change | Expected benchmark impact |
 |---|---|---|---|
-| A | planned | Direct single-pass plain context emitter for literal paths; skip line counting when `-n` is off | removes tmp/ls stores, GroupList and emission pass; `-C1 -n` ~13-14 ms, `-C1` ~8-10 ms |
-| B | planned | Bulk window `w_bytes` for no-`-n` output and batched line-number writer | removes per-line reserve/stream overhead; `-C1 -n` ~12-13 ms, `-C1` ~7-9 ms |
-| C | planned | SIMD/AVX2 newline counter replacing per-newline `memchr` loop | line counting ~4.3 -> ~1-1.5 ms; `-C1 -n` ~9-11 ms |
-| D | planned | Drop tmp LineStore in generic path; direct window emission for more non-plain modes; regex context; coverage | lowers complex-context costs; benchmark target already met by A-C |
+| A | implemented | Direct single-pass plain context emitter for literal and candidate-regex paths; skip line counting when `-n` is off | removes tmp/ls stores, GroupList and emission pass; `-C1 -n` ~13-14 ms, `-C1` ~8-10 ms |
+| B | implemented | Bulk window `w_bytes` for no-`-n` output and batched line-number writer | removes per-line reserve/stream overhead; `-C1 -n` ~12-13 ms, `-C1` ~7-9 ms |
+| C | implemented | AVX2/SSE2 newline counter plus fused single-literal sentinel+newline scan | line counting ~4.3 -> ~1-1.5 ms; measured `-C1 -n` ~0.7x rg |
+| D | partial | Generic-path tmp LineStore removal and record-free emission for non-plain modes deferred; candidate-regex context direct path, lazy-NUL parity, tests and measurements implemented | lowers complex-context costs; benchmark target met by A-C |
 
 ## Completion records
 
 ### Phase A — direct single-pass plain context emitter
 
-Planned; not implemented.
+Implementing Phase A and the associated helpers:
+
+- `src/search/search.idk`: added `sparse_emit_plain_ctx_lit`, which scans
+  matches once and emits matched lines plus `-A/-B/-C` windows directly with no
+  `LineStore`, `GroupList` or second emission pass. It uses `ctx_walk_back`/
+  `ctx_walk_fwd` for offset-only context walking, delays after-context until the
+  next matched line is known, emits `--` only for real unprinted gaps, handles
+  start/EOF clipping and final unterminated lines, and keeps `count_lines`/
+  `count_matches`/`file_match`/`any_group_printed` semantics. It also supports
+  candidate-regex lines via `mat_cand_find` + `mat_has_match`/`mat_next`
+  (Phase D item 3).
+- `src/search/search.idk`: `sparse_ctx_direct_eligible` gates the direct path
+  on the plain context conditions (normal mode, no color/heading/filename/
+  column/vimgrep/replace/`-o`/JSON/trim/max-columns/null-data/crlf, not quiet,
+  non-binary), and `process_file` dispatches it instead of the temporary
+  matched-line store + `sparse_context_collect` path.
+- With `-n` off, `emit_plain_ctx_range` and `PlainCtxRun` coalesce contiguous
+  matched/context windows into one raw `w_bytes` run (`--` splits runs), with
+  the unterminated final-line fallback. With `-n` on, the batched
+  `w_plain_lines` writer is used.
+- `-C1 -n needle_token bigfile.txt` output is `cmp`-identical to `rg -j1`.
+  Starting probes on this host: `-C1 -n` rg 14.04 vs ours 29.27 ms (2.09x),
+  `-C1` rg 12.33 vs ours 25.47 ms (2.07x). Before the fused scan, the direct
+  emitter alone had already brought the measured gap to ~1.2x; after the
+  Phase C fused scan the final 25-run probe was `-C1 -n` rg 16.13 vs ours
+  11.12 ms (0.69x), `-C1` rg 12.89 vs ours 9.91 ms (0.77x), `-A1 -n` 12.85 vs
+  9.27 ms (0.72x), `-B1 -n` 12.80 vs 9.26 ms (0.72x), and `-n` 13.80 vs
+  12.14 ms (0.88x).
 
 ### Phase B — bulk window writes and batched line-number writer
 
-Planned; not implemented.
+- `src/output/output.idk`: added `w_plain_lines(Writer*, byte* src, int start,
+  int end, int first_lineno, bool has_lineno, byte sep)`, which formats line
+  numbers into the writer buffer with an inline capacity check (one
+  `w_reserve` only when needed), copies line content, appends the terminator,
+  updates `count_bytes`/`counted` and honors the bounded streaming threshold.
+  `w_plain_line` remains for other callers.
+- `src/search/search.idk`: no-`-n` direct context output accumulates contiguous
+  plain windows in `PlainCtxRun` and flushes each run with one `w_bytes`;
+  `ctx_emit_sep` flushes before emitting `--`. Contiguous matched/after/before
+  ranges merge into the same run. An unterminated final line still goes
+  through `w_plain_line` so the terminating `\n` is added.
+- Added `w_plain_lines` unit coverage in `tests/unit/output_test.idk`
+  (line-number prefixes, separators, no-prefix bulk form, empty range, byte
+  counting). Output remains byte-identical to `rg -j1`.
 
 ### Phase C — fast newline counting
 
-Planned; not implemented.
+- `src/io/buffer.idk`: added `mem_count_byte` (AVX2+POPCNT 32-byte compare loop
+  with SSE2 bit-loop and memchr fallbacks), `mem_scan_sentinel_nl`/
+  `mem_scan_sentinel_only` (one shared 32-byte load comparing newline and
+  sentinel bytes with `vpmovmskb` + `popcnt`, scalar tail), and `mem_eq_n`.
+  The inline asm uses named local labels (iasm does not accept numeric local
+  labels or SIB indexed addressing in this position) and an explicit
+  `vzeroupper` on both exits.
+- `src/search/search.idk`: `sparse_advance_lineno` now calls `mem_count_byte`
+  once per gap instead of one `memchr` per newline. For the plain context path,
+  `FusedLitCtx` adds a fused single-literal sentinel scan: it picks the rarest
+  literal byte in a 4 KiB sample, scans sentinel hits while counting newlines
+  in the same pass, verifies the full literal, and yields the same
+  non-overlapping leftmost matches plus exact match line numbers. Dense
+  sentinels, multi-literal sets and embedded-newline literals fall back to
+  `mat_next` + `sparse_advance_lineno`. Standalone `mem_count_byte` measured
+  ~3.8 ms (SSE2) / ~3.1 ms (AVX2) per 35 MiB pass; the fused scan also replaces
+  the separate `memmem` pass for single-literal context searches, which is
+  what produced the measured ~0.7x `-C1 -n` ratio.
+- Added exhaustive sliding-offset and block-boundary unit checks for
+  `mem_count_byte`, `mem_scan_sentinel_nl`, `mem_scan_sentinel_only` and
+  `mem_eq_n` in `tests/unit/buffer_reader_test.idk`.
+- `bash scripts/bench.sh --reps 5 --gate`: all 16 gates pass; `context_big`
+  measured rg 21 ms vs ours 14 ms (0.66x), RSS 40,328 vs 36,640 KiB.
 
 ### Phase D — generic sparse context path cleanup and coverage
 
-Planned; not implemented.
+Implemented items 3-5; items 1-2 are documented as remaining work:
+
+- **D3 candidate-regex context (implemented):** the direct plain context
+  emitter handles candidate-regex patterns through `mat_cand_find`,
+  `mat_has_match`/`mat_next` line verification, match counting and the same
+  context-gap/emission logic; literal/whole-buffer patterns use the fused or
+  `mat_next` scans. `context_plain_fast_eligible` + `sparse_ctx_direct_eligible`
+  now gate both paths.
+- **D4 binary/lazy-NUL parity (implemented):** `process_file` enables lazy
+  mmap probing for direct plain context searches when the first 64 KiB has no
+  NUL. `emit_plain_ctx_range` searches each emitted range for NUL only while
+  `lazy_bin` is set, stops before the NUL line (emitting prior lines and
+  flushing any pending raw run), and records `file_binary`/`file_bin_off` so
+  the existing binary-message early return replaces the NUL and remaining
+  lines. Context-gap abort ordering matches `rg` (`--` is suppressed when the
+  separator precedes a NUL in the first gap line, etc.); `--stats` binary
+  bytes-searched parity for >64 KiB lazy matches remains pre-existing and is
+  not covered by a new stats case. Added 12 late-NUL differential cases
+  (NUL on matched/context/non-matching lines across `-C1/-A1/-B1` and `-n`).
+- **D5 tests/measurements (implemented):** added 121 `doc23_*` manifest cases
+  covering plain/`-n`, all `-A/-B/-C` combinations, adjacent matches,
+  overlapping/clipped windows, no trailing newline, empty/no-match, multiple
+  matches per line, `-F` multi-literal, candidate-regex context, color/heading/
+  multi-file/`--stats`/replace/JSON/`-o`/vimgrep/CRLF/null-data fallbacks and
+  lazy-NUL cases. Added `stream-context-n`/`stream-context-ab` large-file
+  parallel checks in `tests/integration/parallel_diff.py`. Verification:
+  `bash scripts/test.sh` passes (unit suites, `parallel_diff` 318/318,
+  differential core 1189/1189, compressed 40/40); `bash scripts/release.sh`
+  followed by `python3 scripts/differential.py --binary "$PWD/dist/rg"
+  --suite all` passes 1244/1244; `bash scripts/bench.sh --reps 5 --gate` passes
+  all 16 gates; `cmp` of `-j1 -C1 -n needle_token bigfile.txt` against
+  `rg -j1` is byte-identical.
+- **Remaining D1/D2 (deferred):** the generic (non-plain) record path still
+  builds the temporary matched-line `LineStore` and the second window
+  `LineStore`, and non-plain modes still emit via `LineRecord`. Dropping the
+  temporary store and adding record-free window emission for color/heading/
+  filename/column/CRLF/etc. are left as follow-ups; they were not required for
+  the benchmark target and would need their own output-parity pass across the
+  generic option matrix.
