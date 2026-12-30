@@ -50,7 +50,7 @@ fi
 
 median() {
     # reads numbers on stdin, prints median
-    sort -n | awk '{ a[NR]=$1 } END { if (NR==0) { print 0 } else if (NR%2==1) { print a[(NR+1)/2] } else { print (a[NR/2]+a[NR/2+1])/2 } }'
+    sort -n | awk '{ a[NR]=$1 } END { if (NR==0) { print 0 } else if (NR%2==1) { printf "%.0f\n", a[(NR+1)/2] } else { printf "%.0f\n", (a[NR/2]+a[NR/2+1])/2 } }'
 }
 
 measure_wall_ns() {
@@ -114,6 +114,8 @@ printf "%-18s %10s %10s %8s %10s %10s %8s\n" \
     "---------" "-----" "------" "-----" "--------" "---------" "----"
 
 FAILED=0
+RATIO_LOG_SUM=0
+RATIO_COUNT=0
 for w in "${WORKLOADS[@]}"; do
     IFS='|' read -r name gate_class argstr <<< "$w"
     # shellcheck disable=SC2206
@@ -144,6 +146,8 @@ for w in "${WORKLOADS[@]}"; do
     if [ "$RUN_RG" = "1" ] && [ "$RUN_BIN" = "1" ]; then
         if [ "$rg_ns" -le 0 ]; then rg_ns=1; fi
         ratio=$(awk -v a="$our_ns" -v b="$rg_ns" 'BEGIN { printf "%.2f", a / b }')
+        RATIO_LOG_SUM=$(awk -v s="$RATIO_LOG_SUM" -v a="$our_ns" -v b="$rg_ns" 'BEGIN { printf "%.12f", s + log(a / b) }')
+        RATIO_COUNT=$((RATIO_COUNT + 1))
     fi
 
     case "$gate_class" in
@@ -167,6 +171,11 @@ for w in "${WORKLOADS[@]}"; do
 done
 
 echo
+if [ "$RATIO_COUNT" -gt 0 ]; then
+    geomean=$(awk -v s="$RATIO_LOG_SUM" -v n="$RATIO_COUNT" 'BEGIN { printf "%.2f", exp(s / n) }')
+    echo "Geometric mean ratio across the $RATIO_COUNT workloads: ${geomean}x."
+    echo
+fi
 if [ "$GATE" = "1" ] && [ "$FAILED" != "0" ]; then
     echo "bench.sh: performance gate failed" >&2
     exit 1
