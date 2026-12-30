@@ -126,10 +126,16 @@ line/count/files emission, flat half-match DFA verifier, ripgrep-style lazy
 mmap binary detection); Phase D not needed for the benchmark target.
 
 A further follow-up plan, `doc/23-context-direct-emission-optimization.md`,
-targets the `context_big` gap (`-C1 -n` and `-C1`). Status: planned
-(Phases A-D pending): direct single-pass plain context emission, bulk
-window/batched writer output, SIMD newline counting, and generic sparse
-context cleanup.
+targets the `context_big` gap (`-C1 -n` and `-C1`). Status: Phases A-C
+implemented (direct single-pass plain context emission, bulk window/batched
+writer output, SIMD newline counting); Phase D generic sparse context cleanup
+partially implemented.
+
+A further follow-up plan, `doc/24-fixed-big-parallel-scan.md`, targets the
+`fixed_big` benchmark (`-F needle_token bigfile.txt`) to beat ripgrep
+substantially without regressing the other workloads: batched page faults
+(`MAP_POPULATE`), `-l`/`-L` early exit, intra-file parallel chunk scanning
+with ordered merge, and AVX2/SSE2 literal scanning. Status: planned.
 
 ## Global definition of done
 
