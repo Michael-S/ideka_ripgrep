@@ -479,6 +479,42 @@ Summary of measured effects across Phases 1-4 (doc/18):
   capacity retention, `w_reset_reuse`, byte counting and sink failure, plus
   large-file parallel streaming cases in `tests/integration/parallel_diff.py`.
 
+## Phase 3 follow-up (doc/19) — bulk-write contiguous non-matching runs
+
+- `src/search/search.idk`: added `sparse_invert_bulk_eligible` (plain
+  normal-mode invert direct output with no per-line prefix: no
+  `show_filename` without `--heading`, no line numbers/vimgrep/column,
+  no `-b`, `--trim`, `--max-columns` or `--crlf`) and
+  `emit_plain_invert_run`, which calls `maybe_heading`/sets
+  `any_group_printed` once and writes the whole contiguous run in one
+  `w_bytes`. `sparse_invert_collect` tracks the current run across
+  non-matching lines, flushes it on matched lines, `-m` stop and end of
+  buffer, and emits a final unterminated line through the Phase 1 per-line
+  emitter because `out_term` adds a terminator. `--null-data` terminated
+  lines are copied verbatim (their NUL terminator matches `out_term`).
+  Other options keep the Phase 1 direct per-line path; `-o` and count/files
+  paths are unchanged.
+- `-j1 -v needle_token bigfile.txt` (`/usr/bin/time -v`, warm cache, this
+  host): wall 0.03 s, user 0.03 s, sys 0.00 s, peak RSS 36,940 KiB, 895
+  minor faults (Phase 2: 0.05 s / 0.05 s / 36,940 KiB / 894 faults).
+  `strace -c` shows 568 `write` calls (~64 KiB each, bounded by the Phase 2
+  writer threshold) instead of per-line formatting calls. `-v -c` stays at
+  0.02 s / 36,940 KiB / 894 faults.
+- JSON (`--json`: 0.09 s / 65,128 KiB / 13,358 faults), replacement
+  (`-r FOO`: 0.11 s / 65,136 KiB / 13,340 faults) and context (`-C1 -n`:
+  0.04 s / 38,904 KiB / 1,689 faults) are unchanged in shape; the generic
+  record stores remain targeted by Phase 4.
+- `scripts/bench.sh --reps 3 --gate` passes all 16 workloads; `invert_big`
+  is rg 39 ms vs ours 33 ms (0.85x, rg RSS 40,396 vs ours 37,196 KiB), from
+  Phase 2's 51 vs 59 ms (1.15x), and `invert_count_big` is 27 vs 22 ms
+  (0.81x).
+- Added differential manifest cases (`phase3_bulk_*`) for plain `-v`, match
+  edges/adjacent matches, all-match, no-match, no trailing newline, empty
+  file, `-m 1`/`-m 3`, `--heading` multi-file and colored heading, plain
+  color, multi-file without heading, `--null`, `--null-data`, `-a` binary,
+  `--crlf`, regex and fixed strings, plus plain-invert large-file streaming
+  cases in `tests/integration/parallel_diff.py`.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
@@ -491,8 +527,9 @@ Summary of measured effects across Phases 1-4 (doc/18):
 - Literal extraction, the multi-literal engine and non-matching-byte
   analysis (Phase 3) are implemented; sparse invert/context and lazy line
   records (Phase 4) are implemented. Plain `-v` output streams without a
-  per-line record store (doc/19 Phase 1), and the sequential and parallel
-  output writers are now bounded (doc/19 Phase 2); JSON/replacement paths still
+  per-line record store (doc/19 Phase 1), the sequential and parallel
+  output writers are bounded (doc/19 Phase 2), and contiguous non-matching
+  runs are written in bulk (doc/19 Phase 3); JSON/replacement paths still
   build whole-file line stores and their growth still copies (doc/19 Phase 4).
 - Non-mmap input sources (stdin, `-z`/`--pre`, explicit encoding transcoding)
   still read fully before searching; the 64 KiB streaming early-exit path is

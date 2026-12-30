@@ -4700,6 +4700,30 @@ namespace rgsearch
         return false;
     };
 
+    // Phase 3 (doc/19): plain invert output with no per-line prefix or content
+    // transformation is byte-identical to the source line (terminator
+    // included), so contiguous non-matching lines can be written in one call.
+    def sparse_invert_bulk_eligible(SearchState* st, Options* o) -> bool
+    {
+        if (!sparse_invert_direct_eligible(st, o)) { return false; };
+        if (o.only_matching) { return false; };
+        if (st.show_filename & !st.heading) { return false; };
+        if (st.line_number | st.vimgrep | st.column_on) { return false; };
+        if (o.byte_offset) { return false; };
+        if (o.trim) { return false; };
+        if (o.max_columns > 0) { return false; };
+        if (o.crlf) { return false; };
+        return true;
+    };
+
+    def emit_plain_invert_run(SearchState* st, byte* path, byte* src, int start, int end) -> void
+    {
+        if (end <= start) { return; };
+        maybe_heading(st, path);
+        st.any_group_printed = true;
+        w_bytes(@st.w, src + start, end - start);
+    };
+
     // Phase 4: invert mode over whole-buffer matched lines. Builds the
     // complement (non-matching) lines only, or just counts them when no line
     // records are needed (count/files modes, quiet output).
@@ -4715,8 +4739,15 @@ namespace rgsearch
         int ridx;
         bool stop = false;
         bool is_matched;
+        bool bulk;
+        bool terminated;
+        int run_start = -1;
+        int run_end = -1;
         int maxl = st.m.max_count;
         bool quiet_break = st.quiet & !o.stats & !o.json;
+        byte delim;
+        if (o.null_data) { delim = (byte)0; } else { delim = (byte)'\n'; };
+        bulk = direct & sparse_invert_bulk_eligible(st, o);
         while (cur_off < len & !stop)
         {
             line_bounds(src, len, cur_off, o, @raw_len, @content_len, @had_cr);
@@ -4731,7 +4762,23 @@ namespace rgsearch
                 out_count++;
                 if (direct)
                 {
-                    emit_plain_invert_line(st, path, ls, src + cur_off, content_len, lineno, raw_len, (i64)cur_off, had_cr);
+                    // A line lacking its terminator gets one added by out_term,
+                    // so only terminated lines can be copied verbatim.
+                    terminated = (cur_off + raw_len < len) | (src[len - 1] == delim);
+                    if (bulk & terminated)
+                    {
+                        if (run_start < 0) { run_start = cur_off; };
+                        run_end = cur_off + raw_len;
+                    }
+                    else
+                    {
+                        if (run_start >= 0)
+                        {
+                            emit_plain_invert_run(st, path, src, run_start, run_end);
+                            run_start = -1;
+                        };
+                        emit_plain_invert_line(st, path, ls, src + cur_off, content_len, lineno, raw_len, (i64)cur_off, had_cr);
+                    };
                 }
                 elif (build_lines)
                 {
@@ -4745,10 +4792,16 @@ namespace rgsearch
                 };
                 if (maxl >= 0 & out_count >= maxl) { stop = true; };
                 if (quiet_break) { stop = true; };
+            }
+            elif (run_start >= 0)
+            {
+                emit_plain_invert_run(st, path, src, run_start, run_end);
+                run_start = -1;
             };
             cur_off = cur_off + raw_len;
             lineno++;
         };
+        if (run_start >= 0) { emit_plain_invert_run(st, path, src, run_start, run_end); };
         *cl = out_count;
         *cm = out_count;
         *fm = out_count > 0;

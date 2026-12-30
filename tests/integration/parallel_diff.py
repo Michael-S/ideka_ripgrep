@@ -137,6 +137,8 @@ with tempfile.TemporaryDirectory() as td:
     small = write_big(td, "small.txt", 200)
     cmp_seq_par("stream-normal", ["-n", "foo", big1, small])
     cmp_seq_par("stream-invert", ["-v", "-n", "foo", big1, small])
+    cmp_seq_par("stream-invert-plain", ["-v", "foo", big1, small])
+    cmp_seq_par("stream-invert-plain-heading", ["--heading", "-v", "foo", big1, small, big2])
     cmp_seq_par("stream-heading", ["--heading", "-n", "foo", big1, small, big2])
     cmp_seq_par("stream-heading-context", ["--heading", "-C1", "foo", big1, small, big2])
     cmp_seq_par("stream-context", ["-C1", "foo", big2, small])

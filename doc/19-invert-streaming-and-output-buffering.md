@@ -586,3 +586,65 @@ Verification run:
 - No known gaps; worker matcher/regex scratch behavior unchanged. Output
   parity for all Phase 1 flags is preserved through the existing differential
   manifest plus the new parallel streaming cases.
+
+### Phase 3 — Bulk-write contiguous non-matching runs (implemented)
+
+Files changed:
+- `src/search/search.idk`: added `sparse_invert_bulk_eligible` (requires the
+  Phase 1 direct path plus no per-line prefix/transformation: no
+  `show_filename` without heading, no line number/vimgrep/column, no `-b`,
+  no `--trim`, no `--max-columns`, no `--crlf`; `--null-data` is allowed
+  because terminated raw lines already carry the NUL terminator) and
+  `emit_plain_invert_run` (calls `maybe_heading`/sets `any_group_printed`
+  once and writes the run with one `w_bytes`). `sparse_invert_collect`
+  tracks `run_start`/`run_end` across contiguous non-matching lines, flushes
+  the run before matched lines, at `-m` stops and at end of buffer, and
+  sends an unterminated final line through the Phase 1 per-line emitter
+  because `out_term` adds a terminator. Non-bulk options keep the Phase 1
+  direct per-line path; count/files/quiet and build-lines paths are
+  unchanged.
+- `tests/differential/manifest.jsonl`: 18 new core cases `phase3_bulk_*`
+  covering plain `-v`, match at file start/end with adjacent matches,
+  all-match, no-match, no trailing newline, empty file, `-m 1`/`-m 3`,
+  heading multi-file, colored heading, plain color, multi-file without
+  heading, `--null`, `--null-data`, `-a` binary with NUL bytes, `--crlf`,
+  regex and fixed strings.
+- `tests/integration/parallel_diff.py`: plain-invert large-file streaming
+  cases (multi-file and heading multi-file) comparing default/`-j2`/`-j3`/
+  `-j4`/`--threads=2`/`-j 0` against `-j1` (306/306 checks pass).
+- `doc/performance.md`: added the doc/19 Phase 3 results section and updated
+  the remaining-gaps note.
+
+Measurements (`/usr/bin/time -v`, warm cache, this host):
+- `-j1 -v needle_token bigfile.txt`: wall 0.03 s, user 0.03 s, sys 0.00 s,
+  peak RSS 36,940 KiB, minor faults 895 (Phase 2: 0.05 s / 0.05 s /
+  36,940 KiB / 894). `strace -c` shows 568 `write` calls (~64 KiB each,
+  bounded by the Phase 2 writer threshold) instead of per-line formatting
+  calls.
+- `-j1 -v -c needle_token bigfile.txt`: wall 0.02 s, peak RSS 36,940 KiB,
+  894 faults (unchanged).
+- `-j1 --json`: 0.09 s / 65,128 KiB / 13,358 faults; `-j1 -r FOO`: 0.11 s /
+  65,136 KiB / 13,340 faults; `-j1 -C1 -n`: 0.04 s / 38,904 KiB / 1,689
+  faults (generic record stores unchanged; Phase 4).
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 gates pass; `invert_big` is
+  rg 39 ms vs ours 33 ms (0.85x, rg RSS 40,396 vs ours 37,196 KiB), from
+  Phase 2's 51 vs 59 ms (1.15x); `invert_count_big` 27 vs 22 ms (0.81x).
+- `cmp` of `-j1 -v needle_token bigfile.txt` output against `rg -j1` is
+  byte-identical.
+
+Verification run:
+- `bash scripts/test.sh` passes (unit, integration, parallel_diff 306/306,
+  differential manifest core 984/984 and compressed 40/40).
+- `python3 scripts/differential.py --suite all` passes 1039/1039; after
+  `bash scripts/release.sh` (reproducible build, checksum `056966f9...`)
+  `python3 scripts/differential.py --binary $PWD/dist/rg --suite all` passes
+  1039/1039 (core=984, compressed=40, perf=7, slow=8).
+- Manual parity matrix against `rg -j1` across edge fixtures (start/end
+  matches, adjacent matches, all/no matches, no trailing newline, empty file,
+  blank lines, NUL/binary, `--null-data`, `--heading`, `--color=always`,
+  `-m`, `-n`/`-b`/`--column`/`--vimgrep`/`--trim` prefix variants) shows no
+  new differences. Pre-existing `--crlf` terminator behavior on LF input is
+  unchanged; `--crlf` is excluded from the bulk path so it uses the Phase 1
+  per-line emitter.
+- No known gaps; Phase 5 (matched-record complement ranges without the
+  per-line walk) and Phase 4 (realloc growth) remain.
