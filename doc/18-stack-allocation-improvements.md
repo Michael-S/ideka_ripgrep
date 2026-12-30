@@ -601,6 +601,31 @@ ancestor-path buffer remains a single heap allocation per root.
      add inline buffers that get copied by value; use pointer-owned scratch or
      stack-local wrappers.
 
+#### Phase 5 completion record (done)
+
+Status: implemented.
+
+What changed:
+- `doc/performance.md`: added an "Allocation counter methodology and doc/18
+  summary" section documenting the `LD_PRELOAD` malloc/free pair counter,
+  `gdb` `fmalloc`/`ffree` breakpoints, and `strace -c` / `/usr/bin/time -v`
+  OS counters; noted that the MALLOC-tuned numbers are an upper-bound proxy
+  rather than an achieved measurement; summarized virtual-allocation (8x
+  `sizeof` fix), sequential vs parallel tree, `<1%` big-file and walker/ignore
+  results; and recorded the explicit stack-allocation non-goals (regex/DFA/AC
+  caches, `LineReader.rbuf`, cross-thread `ParResult`/`Writer` buffers,
+  per-expression huge structs).
+- `doc/00-index.md`: follow-up summary now lists Phase 5 as implemented.
+- `src/search/search.idk`: removed the unused stack `ReMatch rm` local in
+  `mat_find_at` (no behavior change).
+
+Verification:
+- `bash scripts/test.sh` passed.
+- `python3 scripts/differential.py --suite all`: 1009/1009 passed.
+- `bash scripts/bench.sh --reps 3 --gate`: all 16 workloads pass gates.
+- Documentation changes only plus one dead-variable removal; no output or
+  performance behavior changes.
+
 ## Expected impact summary
 
 | Area | Expected gain |

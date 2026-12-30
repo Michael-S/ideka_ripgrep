@@ -1547,7 +1547,6 @@ namespace rgsearch
             out.end = pm.end;
             return true;
         };
-        ReMatch rm;
         if (!re_find_span(@m.re, hay, len, start, @out.start, @out.end)) { return false; };
         return true;
     };

@@ -102,7 +102,8 @@ allocation sizing), Phase 2 (stack/SBO LineStore/SpanList and borrowed
 file buffers with per-worker scratch reuse), Phase 3 (inline/spilled group
 lists plus reusable replacement, JSON/multiline containers and line->chunk
 scratch) and Phase 4 (walker directory-name/result-path and ignore
-rule-pattern arenas) implemented; phase 5 planned.
+rule-pattern arenas) and Phase 5 (documentation, benchmark methodology and
+explicit stack-allocation non-goals) implemented.
 
 ## Global definition of done
 

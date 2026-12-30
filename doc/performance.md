@@ -351,6 +351,70 @@ noise, as expected for these incremental cleanups.
   workloads (`literal_tree` 0.98x, `fixed_multi_tree` 0.72x, `regex_tree`
   0.80x, `ignore_tree` 0.58x, `compressed_tree` 0.83x).
 
+## Allocation counter methodology and doc/18 summary
+
+Phases 7-10 above were measured with three complementary tools:
+
+- **Libc malloc/free counter**: an `LD_PRELOAD` shared object wrapping
+  `malloc`/`calloc`/`realloc`/`free` records allocation/free pairs, total
+  requested bytes and the largest single request. Used for requested virtual
+  size and per-line libc churn (`-r`/`-o -r`/`--json`/context trees and
+  `bigfile.txt`).
+- **Stdlib allocator breakpoints**: `gdb` breakpoints on the stdlib
+  `fmalloc`/`ffree` symbols in a symbol-retaining relink of `main.o` count the
+  spin-locked allocator calls (walker names/paths, ignore rules).
+- **OS-level counters**: `strace -c -f` (`brk`/`mmap`/`munmap` calls) and
+  `/usr/bin/time -v` (minor page faults, peak RSS) on `-j1 needle_token tree`.
+
+The `MALLOC_TRIM_THRESHOLD_=134217728`, `MALLOC_MMAP_THRESHOLD_=134217728` and
+`MALLOC_TOP_PAD_=1048576` runs in the doc/18 measured-starting-point table are
+only an **upper-bound proxy** for what removing glibc trim/mmap churn could
+buy; they are not an achieved code-path measurement. Actual sequential tree
+gains from Phases 1-3 were smaller and within shared-host noise, while the
+allocation-count and page-fault reductions were large and deterministic
+(`brk` 483 -> 7, minor faults 479 -> 225, `-r tree` libc pairs ~1850 -> 57).
+
+Summary of measured effects across Phases 1-4 (doc/18):
+
+- **Virtual allocation**: `-r bigfile` total requested bytes 451.50 -> 57.77
+  MiB and largest request 234,881,024 -> 29,360,128 bytes (524,288-entry
+  `LineStore` at 56 bytes/entry) after the `sizeof` ceiling fix; `-v bigfile`
+  712.99 -> 201.15 MiB (remainder dominated by the 64 MiB `Writer` output
+  buffer). Tree `-j1` 45.67 -> 41.15 MiB.
+- **Sequential vs parallel tree**: per-file LineStore/SpanList/read-buffer
+  heap churn and borrowable small-file reads removed the sequential tree
+  `brk`/fault churn; parallel workers already amortize across per-thread glibc
+  arenas, so parallel tree wall-time deltas stayed within ~1-2% noise. No tree
+  workload regressed in the bench gate.
+- **Big-file deltas**: expected and observed <1% (already ~50-120 allocations
+  per run; mmap input is untouched). Replacement-heavy `-r`/`-o -r` now does
+  ~60 libc pairs on the 35 MiB fixture (was ~7,480) and colored lines avoid
+  the global `fmalloc` lock; wall time stayed within noise.
+- **Walker/ignore**: 495 `fmalloc` pairs removed on the 240-file tree search
+  (one directory-entry name and one collected result path per file) and
+  per-rule ignore pattern copies moved into per-`RuleSet` arenas.
+
+### Explicit stack-allocation non-goals
+
+- `ReProgram` / `ReThreadList` / `ReSpanList` / `DfaProg` / `AcMatcher`
+  caches are not stack-allocated: their bounded caps are megabytes (DFA
+  states/transitions, Aho-Corasick dense transitions, thread lists sized by
+  `ninst`) and are compiled once per worker, not per file. `ReMatch`/`work`/
+  `best` are already stack-based; the unused stack `ReMatch rm` in
+  `mat_find_at` was removed as a cleanup.
+- `LineReader.rbuf` (64 KiB) is not stack-allocated: it belongs to the
+  streaming/test API rather than the CLI search path; pool/reuse it if that
+  API is optimized later.
+- Cross-thread `ParResult`/`Writer` buffers are not stack-allocated because
+  their lifetime crosses workers and the ordered flusher; recycle `Writer`
+  buffers through a free list if per-file `w_reserve` allocations ever become
+  measurable.
+- Per-expression huge structs (`SearchState`, `Matcher`) do not gain inline
+  buffers copied by value; scratch is pointer-owned or stack-local.
+- Remaining heap allocations are the pointer arrays `NameList.items`,
+  `PathList.entries`, `RuleSet.rules` (only string storage is arena-backed)
+  and `ig_begin_root`'s single 384 KiB ancestor-path buffer per root.
+
 ## Remaining performance gaps
 
 - `regex_big` is ~1.2-1.4x rg (gate 8x) after the Phase 2 byte DFA and Phase 3
