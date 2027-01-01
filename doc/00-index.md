@@ -140,6 +140,19 @@ implemented (MAP_POPULATE evaluated and rejected as a regression on this
 kernel; file THP gave no gain); fixed-string scans are ~0.5-0.6x rg with all
 gates and differential suites green.
 
+A further follow-up plan, `doc/25-fixed-multi-tree-optimization.md`, targets
+the `fixed_multi_tree` benchmark (`-F -e needle_ -e alpha_beta tree`) to make
+the multi-literal tree workload reliably faster than ripgrep without
+regressing the other workloads: skip the discarded fixed-string regex compile
+and prefer SIMD/memmem literal-set scanning over scalar Aho-Corasick for small
+sets, add a SIMD literal-set scanner with batched direct emission, and trim
+small-file/mmap and parallel output-chunk overhead in the shared tree path.
+Status: Phases 0-3 implemented (fixed-string regex-compile skip, small-set
+SIMD/memmem instead of scalar AC, rare-byte prep at 4 KiB, direct named-line
+plain output, small-file fd reuse, worker sync/state trims and a sequential
+cutoff for <=512 text files); `fixed_multi_tree` is ~0.75x rg in interleaved
+probes with all benchmarks/tests green.
+
 ## Global definition of done
 
 A step is complete only when:

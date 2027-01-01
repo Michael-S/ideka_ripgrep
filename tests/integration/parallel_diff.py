@@ -220,6 +220,43 @@ with tempfile.TemporaryDirectory() as td:
     cmp_seq_par("doc24-multifile-count", ["-F", "-c", "needle_token", big, small])
     cmp_seq_par("doc24-multifile-n", ["-F", "-n", "needle_token", big, small])
 
+# --- doc/25: multi-literal tree search and direct named-line output ---
+# 200 files stays on the sequential tree path (<512 entries); 520 files
+# exercises the parallel pool with the same direct plain emitter and
+# synchronization changes. Output must match -j1 and rg -j1 byte-for-byte.
+with tempfile.TemporaryDirectory() as td:
+    small = os.path.join(td, "small_tree")
+    for d in range(10):
+        os.makedirs(os.path.join(small, "d%02d" % d))
+        for k in range(20):
+            p = os.path.join(small, "d%02d" % d, "f%02d.txt" % k)
+            with open(p, "w") as f:
+                f.write("zero line\nneedle_ alpha_beta one %d\n" % k)
+                f.write("alpha beta plain %d\n" % d)
+                if k % 3 == 0:
+                    f.write("last needle_ only %d\n" % k)
+    many = os.path.join(td, "many_tree")
+    for d in range(20):
+        os.makedirs(os.path.join(many, "d%02d" % d))
+        for k in range(26):
+            p = os.path.join(many, "d%02d" % d, "f%02d.txt" % k)
+            with open(p, "w") as f:
+                f.write("needle_ line %d %d\n" % (d, k))
+                if k % 4 == 0:
+                    f.write("alpha_beta line %d %d\n" % (d, k))
+                f.write("plain filler line %d\n" % k)
+    TREE_MULTI = ["-F", "-e", "needle_", "-e", "alpha_beta"]
+    cmp_rg("doc25-small-multi", TREE_MULTI + ["--sort", "path", small])
+    cmp_rg("doc25-small-multi-n", TREE_MULTI + ["-n", "--sort", "path", small])
+    cmp_rg("doc25-small-psep", TREE_MULTI + ["--path-separator", "_", "--sort", "path", small])
+    cmp_seq_par("doc25-many-multi", TREE_MULTI + ["--sort", "path", many])
+    cmp_seq_par("doc25-many-multi-n", TREE_MULTI + ["-n", "--sort", "path", many])
+    cmp_seq_par("doc25-many-count", TREE_MULTI + ["-c", "--sort", "path", many])
+    cmp_seq_par("doc25-many-w", ["-F", "-w", "-e", "needle_", "-e", "alpha_beta",
+                                 "--sort", "path", many])
+    cmp_seq_par("doc25-many-regex", ["-e", "needle_[a-z]+", "-e", "alpha_beta",
+                                     "--sort", "path", many])
+
 for label, detail in failures[:20]:
     print("FAIL:", label, detail)
 print("parallel_diff: %d/%d checks passed" % (checks - len(failures), checks))

@@ -1462,6 +1462,9 @@ namespace rgsearch
         i64 est;
         i64 rhs;
         if (!m.ac_ok) { return false; };
+        // doc/25 phase 1: tiny fixed literal sets scan faster with the
+        // per-literal SIMD/memmem cursors than the scalar AC transition loop.
+        if (m.lit_fast & m.n_lits <= 2) { return false; };
         if (m.ac_pref == 1) { return true; };
         if (m.ac_pref == 2) { return false; };
         if (m.lit_fast) { nscan = m.n_lit_scan; } else { nscan = m.cand_n; };
@@ -1629,6 +1632,25 @@ namespace rgsearch
         mat_setup_cand(m, o);
     };
 
+    // doc/25 phase 1: `-F` literal sets that mat_setup_fast would route to
+    // mat_store_lits can skip the combined regex alternation compile entirely.
+    def mat_fixed_lit_ok(Options* o) -> bool
+    {
+        int i;
+        int n = o.n_patterns;
+        if (!o.fixed_strings) { return false; };
+        if (o.case_mode == 2) { return false; }; // explicit -i
+        if (o.word_regexp | o.line_regexp) { return false; };
+        if (n < 1) { return false; };
+        for (i = 0; i < n; i++)
+        {
+            if (!mat_ascii(o.patterns[i])) { return false; };
+            if (o.patterns[i][0] == (byte)0) { return false; };
+            if (o.case_mode == 3 & mat_has_upper(o.patterns[i])) { return false; };
+        };
+        return true;
+    };
+
     // doc/24 phase 3: rarest-byte SIMD literal search. Scans for the chosen
     // rare byte with mem_scan_sentinel_only (AVX2/SSE2/memchr) and verifies
     // the full literal at every candidate position, starting from `start`.
@@ -1746,7 +1768,7 @@ namespace rgsearch
         int apid;
         if (start < 0) { start = 0; };
         if (start > len) { return false; };
-        if (!m.rare_ready & len >= 65536) { mat_prepare_rare(m, hay, len); };
+        if (!m.rare_ready & len >= 4096) { mat_prepare_rare(m, hay, len); };
         if (m.ac_ok & mat_prefer_ac(m, hay, len))
         {
             if (!ac_find_next(@m.ac, hay, len, start, @apos, @alen, @apid)) { return false; };
@@ -1854,6 +1876,14 @@ namespace rgsearch
         {
             mat_pcre_opts(o, @po);
             return pcre_compile_many(@m.pcre, @o.patterns[0], n, @po, err, cap);
+        };
+        // doc/25 phase 1: fixed-string literal fast paths never use the regex
+        // engine, so skip the throwaway alternation compile (paid once per
+        // pool worker) and keep ReProgram fields safe for mat_free.
+        if (mat_fixed_lit_ok(o))
+        {
+            rgpat::prog_init(@m.re);
+            return mat_store_lits(m, o);
         };
         mat_regex_opts(o, @ro);
         if (n == 1)
@@ -2659,8 +2689,47 @@ namespace rgsearch
         else if (auto_explicit | sz >= (i64)1048576) { use = true; };
         if (!use)
         {
+            // doc/25 phase 3: small regular files in auto mode stay on the
+            // already-open fd instead of closing and reopening via
+            // read_file_all_into. Preserve the pre-sized single-read path.
+            if (sz <= (i64)0)
+            {
+                out.len = 0;
+                close(fd);
+                return 1;
+            };
+            if (!rgbuf::bb_reserve_exact(out, (int)sz))
+            {
+                close(fd);
+                return -1;
+            };
+            if (lseek(fd, (i64)0, 0) !== (i64)0)
+            {
+                close(fd);
+                return -1;
+            };
+            while (true)
+            {
+                if (out.len == out.cap)
+                {
+                    if (!rgbuf::bb_reserve(out, out.len + 65536))
+                    {
+                        close(fd);
+                        return -1;
+                    };
+                };
+                long rn;
+                rn = read(fd, (void*)(out.buf + out.len), (size_t)(out.cap - out.len));
+                if (rn < (long)0)
+                {
+                    close(fd);
+                    return -1;
+                };
+                if (rn == (long)0) { break; };
+                out.len = out.len + (int)rn;
+            };
             close(fd);
-            return 0;
+            return 1;
         };
         addr = (u64)18446744073709551615;
         if (sz >= (i64)1048576)
@@ -3826,6 +3895,28 @@ namespace rgsearch
     // context_plain_fast_eligible but for the normal matched-line emitter:
     // no colors, prefixes, transforms or alternate terminators so a line is
     // just optional "lineno:" + content + '\n' (one w_plain_line call).
+    // doc/25 phase 2: like match_plain_fast_eligible, but allows a plain
+    // `path:` prefix for multi-file output (no heading/color/custom separators).
+    def match_plain_path_fast_eligible(SearchState* st, Options* o) -> bool
+    {
+        if (st.mode !== MODE_NORMAL) { return false; };
+        if (st.color_on) { return false; };
+        if (!st.show_filename | st.heading) { return false; };
+        if (!sep_is_char(o.field_match_separator, (byte)':')) { return false; };
+        if (st.line_number & !sep_is_char(o.field_match_separator, (byte)':')) { return false; };
+        if (st.column_on) { return false; };
+        if (o.column | o.byte_offset) { return false; };
+        if (o.vimgrep | st.vimgrep) { return false; };
+        if (o.replace !== (byte*)0) { return false; };
+        if (o.only_matching) { return false; };
+        if (o.invert_match | st.m.invert) { return false; };
+        if (o.json) { return false; };
+        if (o.trim) { return false; };
+        if (o.max_columns > 0) { return false; };
+        if (o.null_data | o.crlf | o.null) { return false; };
+        return true;
+    };
+
     def match_plain_fast_eligible(SearchState* st, Options* o) -> bool
     {
         if (st.mode !== MODE_NORMAL) { return false; };
@@ -5547,7 +5638,7 @@ namespace rgsearch
     // Phase C (doc/21): direct plain whole-line emission for literal scans.
     // Avoids building LineStore records/spans and the second emission loop
     // when the output is just optional "lineno:" + matched line + '\n'.
-    def sparse_emit_plain_lit(SearchState* st, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    def sparse_emit_plain_lit(SearchState* st, byte* path, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
     {
         int pos = 0;
         int last_end = -1;
@@ -5565,7 +5656,37 @@ namespace rgsearch
         int delim_idx;
         int content_len;
         bool need_ln;
+        bool show_path;
+        byte* pfx = (byte*)0;
+        int plen = 0;
+        byte psep = (byte)'/';
+        int pi;
+        byte pb;
         need_ln = st.line_number;
+        show_path = st.show_filename & !st.heading;
+        if (show_path)
+        {
+            if (o.path_separator !== (byte*)0 & o.path_separator[0] !== (byte)0)
+            {
+                psep = o.path_separator[0];
+            };
+            plen = s_len(path);
+            if (bb_prepare_reuse(@st.ex_buf, plen + 1))
+            {
+                for (pi = 0; pi < plen; pi++)
+                {
+                    pb = path[pi];
+                    if (psep !== (byte)'/' & pb == (byte)'/') { pb = psep; };
+                    st.ex_buf.buf[pi] = pb;
+                };
+                st.ex_buf.len = plen;
+                pfx = st.ex_buf.buf;
+            }
+            else
+            {
+                show_path = false;
+            };
+        };
         while (mat_next(@st.m, src, len, @pos, @last_end, @done, @sp))
         {
             if (cur_lstart >= 0 & sp.start >= cur_lstart & sp.start < cur_lend)
@@ -5592,7 +5713,14 @@ namespace rgsearch
                     matched_lines++;
                     break;
                 };
-                w_plain_line(@st.w, line_no, need_ln, (byte)':', src + lstart, content_len);
+                if (show_path)
+                {
+                    w_plain_prefixed_line(@st.w, pfx, plen, line_no, need_ln, (byte)':', src + lstart, content_len);
+                }
+                else
+                {
+                    w_plain_line(@st.w, line_no, need_ln, (byte)':', src + lstart, content_len);
+                };
                 cur_lstart = lstart;
                 matched_lines++;
             };
@@ -5653,7 +5781,7 @@ namespace rgsearch
     // Mirrors sparse_emit_plain_lit but locates candidate lines through the
     // required-literal prefilter and verifies each line with one matcher call;
     // no LineStore records, spans or second emission loop are built.
-    def sparse_emit_plain_req(SearchState* st, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
+    def sparse_emit_plain_req(SearchState* st, byte* path, byte* src, int len, Options* o, bool* fm, int* cl, int* cm) -> void
     {
         int search_pos = 0;
         int counted = 0;
@@ -5670,7 +5798,37 @@ namespace rgsearch
         int start_pos;
         Span sp;
         bool need_ln;
+        bool show_path;
+        byte* pfx = (byte*)0;
+        int plen = 0;
+        byte psep = (byte)'/';
+        int pi;
+        byte pb;
         need_ln = st.line_number;
+        show_path = st.show_filename & !st.heading;
+        if (show_path)
+        {
+            if (o.path_separator !== (byte*)0 & o.path_separator[0] !== (byte)0)
+            {
+                psep = o.path_separator[0];
+            };
+            plen = s_len(path);
+            if (bb_prepare_reuse(@st.ex_buf, plen + 1))
+            {
+                for (pi = 0; pi < plen; pi++)
+                {
+                    pb = path[pi];
+                    if (psep !== (byte)'/' & pb == (byte)'/') { pb = psep; };
+                    st.ex_buf.buf[pi] = pb;
+                };
+                st.ex_buf.len = plen;
+                pfx = st.ex_buf.buf;
+            }
+            else
+            {
+                show_path = false;
+            };
+        };
         while (search_pos < len)
         {
             if (!mat_cand_find(@st.m, src, len, search_pos, @p, @plen_hit)) { break; };
@@ -5699,7 +5857,14 @@ namespace rgsearch
                 {
                     sparse_advance_lineno(src, (byte)'\n', lstart, @counted, @line_no);
                 };
-                w_plain_line(@st.w, line_no, need_ln, (byte)':', src + lstart, content_len);
+                if (show_path)
+                {
+                    w_plain_prefixed_line(@st.w, pfx, plen, line_no, need_ln, (byte)':', src + lstart, content_len);
+                }
+                else
+                {
+                    w_plain_line(@st.w, line_no, need_ln, (byte)':', src + lstart, content_len);
+                };
                 matched_lines++;
             };
             search_pos = next_search;
@@ -6490,6 +6655,7 @@ namespace rgsearch
         if (!st.m.lit_fast) { return false; };
         if (o.null_data | o.crlf) { return false; };
         if (!(direct_plain | direct_count)) { return false; };
+        if (direct_plain & st.show_filename & !st.heading) { return false; };
         if (intra_thread_count(o) < 2) { return false; };
         if (!intra_lits_ok(@st.m)) { return false; };
         return true;
@@ -7444,7 +7610,7 @@ namespace rgsearch
         {
         if (will_sparse_normal)
         {
-            bool direct_plain = match_plain_fast_eligible(st, o) & !st.quiet &
+            bool direct_plain = (match_plain_fast_eligible(st, o) | match_plain_path_fast_eligible(st, o)) & !st.quiet &
                                 !o.stats & st.m.max_count < 0 & !(binary & !text_mode);
             bool direct_count = (st.mode == MODE_COUNT | st.mode == MODE_COUNT_MATCHES) &
                                 !st.quiet & !o.stats & st.m.max_count < 0 &
@@ -7467,7 +7633,7 @@ namespace rgsearch
             {
                 if (direct_plain)
                 {
-                    sparse_emit_plain_lit(st, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                    sparse_emit_plain_lit(st, path, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
                 }
                 else if (direct_count)
                 {
@@ -7489,7 +7655,7 @@ namespace rgsearch
                             (st.quiet | st.mode == MODE_FILES_WITH | st.mode == MODE_FILES_WITHOUT);
                 if (st.m.cand_valid & direct_plain)
                 {
-                    sparse_emit_plain_req(st, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
+                    sparse_emit_plain_req(st, path, buf.buf, buf.len, o, @file_match, @count_lines, @count_matches);
                 }
                 else if (st.m.cand_valid & direct_count)
                 {
@@ -7947,6 +8113,7 @@ namespace rgsearch
         int found_any;
         int n_workers;
         int chunk_limit;
+        int wait_work;
         ParResult* results;
     };
 
@@ -7955,6 +8122,7 @@ namespace rgsearch
         ParShared* sh;
         ParResult* r;
         SearchState* lst;
+        int idx;
     };
 
     def par_worker_count(Options* o, int n_entries) -> int
@@ -7973,24 +8141,45 @@ namespace rgsearch
 
     def par_init_worker_state(SearchState* st, ParShared* sh, Matcher* m, bool first) -> void
     {
-        Matcher saved;
-        Writer savedw;
-        if (!first)
+        if (first)
         {
-            // Reuse the worker's Matcher (and its regex VM thread-list
-            // generation state) across files. Copying a fresh Matcher from
-            // `m` would reset generation counters while the shared `seen`
-            // arrays retain newer generations, silently dropping threads.
-            saved = st.m;
-            // Keep the streaming output buffer's capacity across files too
-            // (doc/19 phase 2); per-file output state is reset below.
-            savedw = st.w;
-        };
-        init_state(st, sh.o, m);
-        if (!first)
+            init_state(st, sh.o, m);
+        }
+        else
         {
-            st.m = saved;
-            st.w = savedw;
+            // doc/25 phase 3: reset the per-file SearchState without copying
+            // the large Matcher struct into st.m (it already owns the worker's
+            // compiled matcher and cursor state) and without reinitializing the
+            // Writer's buffer. Mirrors init_state's resettable fields.
+            st.o = sh.o;
+            st.errors = false;
+            st.found = false;
+            st.quiet = sh.o.quiet;
+            st.mode = sh.mode;
+            st.any_group_printed = false;
+            st.heading_any = false;
+            st.file_heading_printed = false;
+            st.broken_pipe = false;
+            st.par_file_pool = false;
+            st.stat_matches = (i64)0;
+            st.stat_lines = (i64)0;
+            st.stat_files_with = (i64)0;
+            st.stat_files_searched = (i64)0;
+            st.stat_bytes_searched = (i64)0;
+            st.j_matches = (i64)0;
+            st.j_lines = (i64)0;
+            st.j_searches = (i64)0;
+            st.j_files_with = (i64)0;
+            st.j_bytes_searched = (i64)0;
+            st.t_search_start_ns = (i64)0;
+            st.t_total_start_ns = (i64)0;
+            if (sh.o.before_context_set) { st.before = sh.o.before_context; }
+            else { st.before = sh.o.context; };
+            if (sh.o.after_context_set) { st.after = sh.o.after_context; }
+            else { st.after = sh.o.context; };
+            if (st.before < 0) { st.before = 0; };
+            if (st.after < 0) { st.after = 0; };
+            st.separators_active = (st.before > 0 | st.after > 0) & !sh.o.passthru;
         };
         w_reset_reuse(@st.w);
         st.w.counted = (i64)0;
@@ -8068,10 +8257,12 @@ namespace rgsearch
             if (c == (OutChunk*)0) { return false; };
             memcpy((void*)c.buf, (void*)(src + off), (size_t)take);
             mutex_lock(sh.mu);
+            sh.wait_work = sh.wait_work + 1;
             while (sh.stop == 0 & r.c_queued + take > sh.chunk_limit)
             {
                 condvar_wait(sh.work_cv, sh.mu);
             };
+            sh.wait_work = sh.wait_work - 1;
             if (sh.stop !== 0)
             {
                 mutex_unlock(sh.mu);
@@ -8094,7 +8285,7 @@ namespace rgsearch
             };
             r.c_tail = c;
             r.c_queued = r.c_queued + take;
-            condvar_broadcast(sh.done_cv);
+            if (ps.idx == sh.next_flush) { condvar_broadcast(sh.done_cv); };
             mutex_unlock(sh.mu);
             off = off + take;
         };
@@ -8129,11 +8320,13 @@ namespace rgsearch
         while (true)
         {
             mutex_lock(sh.mu);
+            sh.wait_work = sh.wait_work + 1;
             while (sh.stop == 0 & sh.next_task < sh.n_entries &
                    sh.next_task >= sh.next_flush + sh.window)
             {
                 condvar_wait(sh.work_cv, sh.mu);
             };
+            sh.wait_work = sh.wait_work - 1;
             if (sh.stop !== 0 | sh.next_task >= sh.n_entries)
             {
                 mutex_unlock(sh.mu);
@@ -8148,6 +8341,7 @@ namespace rgsearch
             sink.sh = sh;
             sink.r = @sh.results[idx];
             sink.lst = @lst;
+            sink.idx = idx;
             lst.w.stream_flush = true;
             lst.w.flush_threshold = PAR_CHUNK_SIZE;
             lst.w.sink_ctx = (void*)@sink;
@@ -8181,15 +8375,17 @@ namespace rgsearch
             r.out_counted = lst.w.counted;
             r.out_failed = lst.w.failed;
             r.done = true;
+            bool wake_done = idx == sh.next_flush;
             if (lst.found & sh.o.quiet & !sh.o.stats & !sh.o.json)
             {
                 // Quiet mode needs only the first match: stop handing out
                 // work and let the flusher exit as soon as it sees `stop`.
                 sh.found_any = 1;
                 sh.stop = 1;
+                wake_done = true;
                 condvar_broadcast(sh.work_cv);
             };
-            condvar_broadcast(sh.done_cv);
+            if (wake_done) { condvar_broadcast(sh.done_cv); };
             mutex_unlock(sh.mu);
         };
         mat_free(@m);
@@ -8286,6 +8482,7 @@ namespace rgsearch
         sh.found_any = 0;
         sh.n_workers = nw;
         sh.chunk_limit = PAR_QUEUE_LIMIT;
+        sh.wait_work = 0;
         sh.results = results;
         sh.mu = mu;
         sh.work_cv = work_cv;
@@ -8444,7 +8641,7 @@ namespace rgsearch
                 emitted_prefix = false;
                 mutex_lock(sh.mu);
                 sh.next_flush = next;
-                condvar_broadcast(sh.work_cv);
+                if (sh.wait_work > 0) { condvar_broadcast(sh.work_cv); };
                 mutex_unlock(sh.mu);
                 if (broke)
                 {
@@ -8610,6 +8807,12 @@ namespace rgsearch
 
         int nw = par_worker_count(o, n_entries);
         bool use_par = nw > 1;
+        // doc/25 phase 3: below a few hundred small text files the ordered-pool
+        // synchronization and per-file chunk handoff cost more than the scan
+        // itself (measured on the 240-file tree fixture); use the sequential
+        // path, which is byte-identical. Compressed/preprocessed files stay on
+        // the pool because per-file decompression dominates their cost.
+        if (n_entries <= 512 & o.search_zip == false & o.pre == (byte*)0) { use_par = false; };
         if (use_par)
         {
             for (i = 0; i < n_entries; i++)

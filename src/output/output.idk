@@ -300,6 +300,72 @@ namespace rgout
         if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
     };
 
+    // doc/25 phase 2: plain line writer with an optional prebuilt filename
+    // prefix (already transformed for --path-separator). Writes
+    // prefix + sep + [lineno + sep] + content + '\n' in one reserve/copy.
+    def w_plain_prefixed_line(Writer* w, byte* prefix, int plen, int lineno, bool has_lineno, byte sep, byte* text, int len) -> void
+    {
+        byte[32] tmp;
+        int nd = 0;
+        int i;
+        int total;
+        int p;
+        int x;
+        if (w.failed) { return; };
+        if (has_lineno)
+        {
+            x = lineno;
+            if (x <= 0)
+            {
+                tmp[0] = (byte)'0';
+                nd = 1;
+            }
+            else
+            {
+                while (x > 0 & nd < 31)
+                {
+                    tmp[nd] = (byte)((x % 10) + 48);
+                    x = x / 10;
+                    nd++;
+                };
+            };
+            total = plen + 1 + nd + 1 + len + 1;
+        }
+        else
+        {
+            total = plen + 1 + len + 1;
+        };
+        if (!w_reserve(w, total)) { return; };
+        p = w.len;
+        if (plen > 0)
+        {
+            memcpy((void*)(w.buf + p), (void*)prefix, (size_t)plen);
+            p = p + plen;
+        };
+        w.buf[p] = sep;
+        p++;
+        if (has_lineno)
+        {
+            for (i = nd - 1; i >= 0; i--)
+            {
+                w.buf[p] = tmp[i];
+                p++;
+            };
+            w.buf[p] = sep;
+            p++;
+        };
+        if (len > 0)
+        {
+            memcpy((void*)(w.buf + p), (void*)text, (size_t)len);
+            p = p + len;
+        };
+        w.buf[p] = (byte)'\n';
+        p++;
+        w.len = p;
+        if (w.count_bytes) { w.counted = w.counted + (i64)total; };
+        if (w.stream_flush & w.len >= w.flush_threshold) { w_stream_pending(w); };
+    };
+
     // Phase B (doc/23): batched plain-line writer. Writes each line of the
     // contiguous source range [start, end) (lines separated by '\n', last
     // line possibly unterminated) with optional "lineno + sep" prefixes,
