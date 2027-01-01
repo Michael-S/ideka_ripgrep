@@ -2,31 +2,40 @@
 
 ## Current comparison
 
-Latest `bash scripts/bench.sh --reps 7 --gate` run on commit `2dbe68b`
+Latest `bash scripts/bench.sh --reps 7 --gate` run on commit `c6ca7b0`
 (Linux x86-64, 4 logical CPUs, warm page cache; median wall time and peak
 RSS, all 16 workloads, all gates pass; shared-host load drifts individual
-ms cells, see the doc/24 completion record for interleaved probes):
+ms cells, see the doc/24 and doc/25 completion records for interleaved
+probes):
 
 | Workload | rg ms | our ms | ratio | rg RSS KiB | our RSS KiB |
 |---|---:|---:|---:|---:|---:|
-| literal_big | 11 | 10 | 0.92x | 40192 | 37340 |
-| literal_tree | 11 | 13 | 1.13x | 6896 | 3376 |
-| fixed_big | 13 | 8 | 0.61x | 40188 | 37168 |
-| fixed_multi_tree | 12 | 15 | 1.22x | 6888 | 3504 |
-| fixed_sel_big | 29 | 12 | 0.42x | 40360 | 37424 |
-| regex_alt_big | 33 | 23 | 0.71x | 40444 | 36656 |
-| regex_mid_big | 18 | 13 | 0.71x | 40400 | 36656 |
-| regex_big | 19 | 14 | 0.76x | 40484 | 36656 |
-| regex_tree | 14 | 12 | 0.84x | 7060 | 3504 |
-| invert_big | 49 | 33 | 0.68x | 40484 | 37168 |
-| invert_count_big | 38 | 25 | 0.65x | 40404 | 37168 |
-| context_big | 26 | 15 | 0.57x | 40472 | 36656 |
-| nomatch_big | 15 | 9 | 0.59x | 40484 | 36780 |
-| ignore_tree | 10 | 8 | 0.81x | 6928 | 3368 |
-| binary_big | 10 | 8 | 0.79x | 23208 | 19760 |
-| compressed_tree | 20 | 20 | 0.99x | 7104 | 4016 |
+| literal_big | 12 | 9 | 0.80x | 40396 | 37172 |
+| literal_tree | 13 | 8 | 0.63x | 7028 | 2740 |
+| fixed_big | 11 | 9 | 0.79x | 40312 | 37044 |
+| fixed_multi_tree | 13 | 9 | 0.72x | 6904 | 2740 |
+| fixed_sel_big | 29 | 10 | 0.35x | 40256 | 37428 |
+| regex_alt_big | 31 | 21 | 0.69x | 40472 | 36660 |
+| regex_mid_big | 14 | 12 | 0.89x | 40260 | 36660 |
+| regex_big | 12 | 15 | 1.27x | 40456 | 36660 |
+| regex_tree | 14 | 8 | 0.56x | 7092 | 2740 |
+| invert_big | 46 | 41 | 0.89x | 40408 | 37172 |
+| invert_count_big | 37 | 17 | 0.46x | 40420 | 37172 |
+| context_big | 26 | 12 | 0.48x | 40360 | 36660 |
+| nomatch_big | 14 | 8 | 0.58x | 40468 | 36660 |
+| ignore_tree | 9 | 6 | 0.74x | 6720 | 2740 |
+| binary_big | 8 | 5 | 0.67x | 23288 | 19764 |
+| compressed_tree | 20 | 20 | 0.98x | 7176 | 4020 |
 
-Geometric mean ratio across the 16 workloads: 0.75x.
+Geometric mean ratio across the 16 workloads: 0.69x.
+
+The doc/25 multi-literal tree changes moved `fixed_multi_tree` from 1.22x to
+0.72x (targeted 20-rep interleaved median 0.75x) and lowered the other tree
+workloads as well (`literal_tree` 1.13x -> 0.63x, `regex_tree` 0.84x -> 0.56x,
+`ignore_tree` 0.81x -> 0.74x); `fixed_sel_big` keeps its AC path and stayed at
+0.35x. `regex_big`'s individual cell drifts 0.76-1.5x with host load while its
+scan path is unchanged by doc/25 (interleaved probes around 1.1-1.3x in this
+session).
 
 ## Benchmark harness
 
@@ -908,8 +917,53 @@ warm cache):
   reproducible with 1300/1300 against `dist/rg`, `bench.sh --reps 7 --gate`
   passes all 16 gates with geometric mean 0.75x.
 
+## doc/25 Phases 0-3 — multi-literal tree search and direct named output
+
+- `src/search/search.idk`: fixed-string `-F` literal sets skip the throwaway
+  combined-regex alternation compile (`mat_fixed_lit_ok`, `prog_init` keeps
+  `mat_free` safe); fixed sets with <=2 total patterns use the existing
+  per-literal SIMD/memmem cursors instead of the scalar AC transition loop
+  (larger sets such as `fixed_sel_big`'s 6 patterns keep AC); rare-byte
+  preparation starts at 4 KiB instead of 64 KiB so 24 KiB tree files use the
+  AVX2/SSE2 rare-byte scan.
+- Direct plain multi-file output (`match_plain_path_fast_eligible`,
+  `sparse_emit_plain_lit`/`sparse_emit_plain_req`,
+  `src/output/output.idk` `w_plain_prefixed_line`): prebuilds the
+  path-separator-transformed filename prefix once per file and writes
+  `path:[lineno:]content` with one reserve/copy per matched line instead of
+  building a LineStore and looping `emit_record`/`out_path` char-by-char.
+  The intra-file chunk path is disabled when filename prefixes are needed.
+- Small-file I/O and pool overhead: `try_mmap_file` reads small auto-mode
+  regular files from the already-open fd instead of closing and reopening in
+  `read_file_all_into`; worker per-file reset no longer copies the large
+  `Matcher` struct; output chunk/done condvar wakes are limited to the result
+  the flusher is waiting for and work wakes only when workers wait; text
+  searches with <=512 entries take the byte-identical sequential path
+  (`-z`/`--pre` stay pooled because decompression dominates).
+- Targeted `scripts/fixed_multi_microbench.sh --reps 20` on `tree/` (240
+  files, 5,110 matched lines; medians ms): benchmark `multi_tree` rg 9.78 /
+  ours 7.30 = 0.75x (min 8.58/6.22; was ~0.95-1.22x), `multi_j1` 0.55x,
+  single-literal controls 0.65-0.68x, `multi_count` 0.65x,
+  `multi_count_matches` 0.68x, `multi_files` 0.62x, `multi_quiet` 0.56x,
+  `multi_nomatch` 0.65x; all 19 byte-parity cases pass.
+- Tests: 20 `doc25_tree_*` manifest cases and 45 new `parallel_diff` checks
+  over generated 200-file (sequential tree) and 520-file (parallel pool)
+  trees with multi-literal plain/`-n`/`-c`/`-w`/regex/path-separator modes.
+  `bash scripts/test.sh` passes (`parallel_diff` 516/516, core 1265/1265,
+  compressed 40/40); `differential.py --suite all` and the release binary
+  both pass 1320/1320; `bench.sh --reps 7 --gate` passes all gates with
+  geometric mean 0.69x.
+- Not targeted by doc/25: multi-literal invert/context stay on the generic
+  path (`multi_invert` ~2.5x, `multi_context` ~1.1x) and `--passthru` ~3.5x;
+  the <=512 sequential cutoff uses entry count only.
+
 ## Remaining performance gaps
 
+- `fixed_multi_tree` is now ~0.72-0.75x rg after doc/25 (targeted 20-rep
+  median 7.30 vs 9.78 ms), with all multi-literal tree modes in the
+  microbenchmark gated at or below rg. The remaining tree floor is process
+  startup, walking, and opening/reading 240 small files; multi-literal
+  invert/context and `--passthru` were not targeted.
 - `fixed_big` is now ~0.55-0.62x rg (bench cools to ~0.55-0.74x with host
   load; targeted interleaved medians 5.5-6.5 ms vs rg 9.5-10.5 ms) after
   doc/24 Phases 0-3. The single-pass scan is memory-bandwidth bound
