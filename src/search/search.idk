@@ -6603,6 +6603,7 @@ namespace rgsearch
         int want_recs;
         int want_bytes;
         bool lazy_bin;
+        bool verify_re;
         IntraChunkOut* out;
     };
 
@@ -6613,6 +6614,7 @@ namespace rgsearch
         int* failed_flag;
         Matcher* base_m;
         int n_chunks;
+        int verify_re;
         IntraTask* tasks;
         IntraChunkOut* outs;
     };
@@ -6647,17 +6649,42 @@ namespace rgsearch
         return true;
     };
 
+    def intra_cand_lits_ok(Matcher* m) -> bool
+    {
+        int i;
+        int j;
+        if (m.cand_n < 1) { return false; };
+        if (m.cand_ptrs == (byte**)0 | m.cand_lens == (int*)0) { return false; };
+        for (i = 0; i < m.cand_n; i++)
+        {
+            if (m.cand_lens[i] <= 0) { return false; };
+            for (j = 0; j < m.cand_lens[i]; j++)
+            {
+                if (m.cand_ptrs[i][j] == (byte)'\n') { return false; };
+            };
+        };
+        return true;
+    };
+
     def intra_scan_eligible(SearchState* st, Options* o, ByteBuf* buf, bool direct_plain, bool direct_count) -> bool
     {
         if (st.par_file_pool) { return false; };
         if (buf.map_ptr == (void*)0) { return false; };
         if (buf.len < INTRA_PAR_MIN_SIZE) { return false; };
-        if (!st.m.lit_fast) { return false; };
         if (o.null_data | o.crlf) { return false; };
         if (!(direct_plain | direct_count)) { return false; };
         if (direct_plain & st.show_filename & !st.heading) { return false; };
         if (intra_thread_count(o) < 2) { return false; };
-        if (!intra_lits_ok(@st.m)) { return false; };
+        if (st.m.lit_fast) { return intra_lits_ok(@st.m); };
+        // doc/26: candidate-regex verification is also chunk-parallel when a
+        // lazy DFA is available (workers build private DFA caches and verify
+        // each candidate line with dfa_half_match). Exclude --count-matches
+        // (needs every match enumerated) and the VM/PCRE engines.
+        if (!st.m.cand_valid) { return false; };
+        if (st.m.is_pcre | st.m.multiline) { return false; };
+        if (!(direct_plain | (direct_count & st.mode == MODE_COUNT))) { return false; };
+        if (st.m.re.dfa == (DfaProg*)0 | st.m.re.dfa.failed) { return false; };
+        if (!intra_cand_lits_ok(@st.m)) { return false; };
         return true;
     };
 
@@ -6962,6 +6989,12 @@ namespace rgsearch
         int clen;
         int need;
         LineProbe lp;
+        int vpos;
+        int vp;
+        int vplen;
+        int vstart;
+        int vres;
+        int vnext;
         out.recs = (IntraRec*)0;
         out.n = 0;
         out.cap = 0;
@@ -6978,7 +7011,7 @@ namespace rgsearch
         // Single literal with a rare-byte choice: scan all rare-byte hits in
         // one AVX2 batch pass per range and verify candidates with inline
         // word compares instead of per-match sentinel/memmem calls.
-        if (lm.n_lits == 1 & lm.rare_ready & lm.lit_rare_off !== (int*)0 &
+        if (!t.verify_re & lm.n_lits == 1 & lm.rare_ready & lm.lit_rare_off !== (int*)0 &
             lm.lit_lens[0] >= 3 & lm.lit_lens[0] <= 16 & lm.lit_rare_off[0] >= 0)
         {
             batch = true;
@@ -7014,7 +7047,46 @@ namespace rgsearch
                 };
             };
         };
-        if (batch)
+        if (t.verify_re)
+        {
+            // doc/26: candidate-literal regex verification inside this chunk.
+            // Locate the next candidate literal (no newline in the literal, so
+            // an occurrence never spans line-aligned chunk boundaries), derive
+            // the candidate line, and verify it with the worker's private lazy
+            // DFA. A DFA failure (-1) discards all chunk results via fallback.
+            vpos = t.start;
+            while (vpos < t.end & !aborted & !out.failed)
+            {
+                if (!mat_cand_find(lm, t.src + t.start, t.end - t.start, vpos - t.start, @vp, @vplen)) { break; };
+                vpos = t.start + vp;
+                r = rgbuf::mem_rfind_byte(t.src + t.start, vpos - t.start, (byte)'\n');
+                if (r >= 0) { lstart = t.start + r + 1; } else { lstart = t.start; };
+                d = rgbuf::mem_find_byte(t.src + vpos, t.end - vpos, (byte)'\n');
+                if (d >= 0) { delim_idx = vpos + d; } else { delim_idx = t.end; };
+                if (delim_idx < t.end) { vnext = delim_idx + 1; } else { vnext = t.end; };
+                if (lm.cand_prefix & vpos >= lstart)
+                {
+                    vstart = vpos - lstart;
+                }
+                else
+                {
+                    vstart = 0;
+                };
+                vres = rgpat::dfa_half_match(lm.re.dfa, t.src + lstart, delim_idx - lstart, vstart);
+                if (vres < 0)
+                {
+                    out.failed = true;
+                    aborted = true;
+                    break;
+                };
+                if (vres == 1)
+                {
+                    intra_take_match(t, out, vpos, @cur_lstart, @counted_off, @local_nl, @aborted);
+                };
+                vpos = vnext;
+            };
+        }
+        else if (batch)
         {
             maxs = t.end - splen;
             limit = maxs + sproff + 1;
@@ -7139,15 +7211,42 @@ namespace rgsearch
         Matcher lm;
         int ns;
         int idx;
+        int cn;
         lm = *r.base_m;
-        ns = lm.n_lit_scan;
-        if (ns <= 0) { ns = lm.n_lits; };
-        if (ns < 1) { ns = 1; };
-        lm.lit_next = (int*)malloc((size_t)ns * (size_t)4);
-        if (lm.lit_next == (int*)0)
+        if (r.verify_re)
         {
-            *(r.failed_flag) = 1;
-            return (void*)0;
+            // doc/26: private lazy DFA cache built from the shared immutable
+            // compiled program, plus a private candidate cursor array. The
+            // VM fallback is never entered here: dfa_half_match returning -1
+            // aborts the chunk and falls back to the sequential scanner.
+            lm.re.dfa = (DfaProg*)0;
+            rgpat::dfa_build(@lm.re);
+            if (lm.re.dfa == (DfaProg*)0 | lm.re.dfa.failed)
+            {
+                *(r.failed_flag) = 1;
+                return (void*)0;
+            };
+            cn = lm.cand_n;
+            if (cn < 1) { cn = 1; };
+            lm.cand_next = (int*)malloc((size_t)cn * (size_t)4);
+            if (lm.cand_next == (int*)0)
+            {
+                rgpat::dfa_free(lm.re.dfa);
+                *(r.failed_flag) = 1;
+                return (void*)0;
+            };
+        }
+        else
+        {
+            ns = lm.n_lit_scan;
+            if (ns <= 0) { ns = lm.n_lits; };
+            if (ns < 1) { ns = 1; };
+            lm.lit_next = (int*)malloc((size_t)ns * (size_t)4);
+            if (lm.lit_next == (int*)0)
+            {
+                *(r.failed_flag) = 1;
+                return (void*)0;
+            };
         };
         while (true)
         {
@@ -7159,9 +7258,22 @@ namespace rgsearch
             lm.lit_hay = (byte*)0;
             lm.lit_hay_len = -1;
             lm.lit_last_start = -1;
+            lm.cand_hay = (byte*)0;
+            lm.cand_hay_len = -1;
+            lm.cand_last_start = -1;
             intra_scan_one(@lm, @r.tasks[idx]);
         };
-        free((void*)lm.lit_next);
+        if (r.verify_re)
+        {
+            free((void*)lm.cand_next);
+            lm.cand_next = (int*)0;
+            rgpat::dfa_free(lm.re.dfa);
+            lm.re.dfa = (DfaProg*)0;
+        }
+        else
+        {
+            free((void*)lm.lit_next);
+        };
         return (void*)0;
     };
 
@@ -7263,6 +7375,7 @@ namespace rgsearch
         int total = 0;
         int matches = 0;
         int base_ln = 0;
+        int verify_re = 0;
         byte* dummy;
         n = intra_thread_count(o);
         if (n > 16) { n = 16; };
@@ -7287,7 +7400,9 @@ namespace rgsearch
         };
         bounds[nb] = len;
         if (nb < 2) { return 0; };
-        mat_prepare_rare(@st.m, src, len);
+        if (st.m.lit_fast) { mat_prepare_rare(@st.m, src, len); };
+        verify_re = 0;
+        if (!st.m.lit_fast & st.m.cand_valid) { verify_re = 1; };
         for (i = 0; i < nb; i++)
         {
             tasks[i].src = src;
@@ -7297,6 +7412,7 @@ namespace rgsearch
             tasks[i].want_recs = want_recs;
             tasks[i].want_bytes = want_recs & !st.line_number;
             tasks[i].lazy_bin = st.lazy_bin;
+            tasks[i].verify_re = verify_re !== 0;
             tasks[i].out = @outs[i];
             outs[i].recs = (IntraRec*)0;
             outs[i].n = 0;
@@ -7315,6 +7431,7 @@ namespace rgsearch
         run.failed_flag = @failed;
         run.base_m = @st.m;
         run.n_chunks = nb;
+        run.verify_re = verify_re;
         run.tasks = @tasks[0];
         run.outs = @outs[0];
         nworkers = n;

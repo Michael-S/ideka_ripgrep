@@ -153,6 +153,14 @@ plain output, small-file fd reuse, worker sync/state trims and a sequential
 cutoff for <=512 text files); `fixed_multi_tree` is ~0.75x rg in interleaved
 probes with all benchmarks/tests green.
 
+A further follow-up plan, `doc/26-candidate-regex-parallel-scan.md`, targets
+the `regex_big` benchmark by extending the doc/24 intra-file chunk scanner to
+candidate-regex line verification (per-worker private lazy DFA cache and
+candidate cursor, DFA-failure/NUL fallback to the sequential scanner). Status:
+Phase A implemented; `regex_big` full is ~0.66x rg (`-c` ~0.62x),
+`regex_mid_big` ~0.52x and `regex_alt_big` ~0.35x in interleaved probes with
+all benchmarks/tests green.
+
 ## Global definition of done
 
 A step is complete only when:

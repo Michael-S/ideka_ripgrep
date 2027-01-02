@@ -957,6 +957,44 @@ warm cache):
   path (`multi_invert` ~2.5x, `multi_context` ~1.1x) and `--passthru` ~3.5x;
   the <=512 sequential cutoff uses entry count only.
 
+## doc/26 Phase A — parallel candidate-regex line verification
+
+- `src/search/search.idk`: the doc/24 intra-file chunk scanner now also covers
+  candidate-regex patterns. `intra_scan_eligible` admits
+  `!lit_fast & cand_valid` when a non-failed lazy DFA exists, the candidate
+  literals contain no `\n`, counts are `MODE_COUNT` only, and PCRE/multiline
+  are excluded (`intra_cand_lits_ok`). Each chunk worker shallow-copies the
+  `Matcher`, builds a private lazy `DfaProg` from the shared immutable
+  `ReProgram` (`rgpat::dfa_build`) and a private `cand_next` cursor, scans
+  candidate literals with chunk-local `mat_cand_find`, verifies each candidate
+  line directly with `rgpat::dfa_half_match` from the candidate offset when
+  `cand_prefix` is set, and routes confirmed lines through
+  `intra_take_match` (line records/`-n`, output buffers, lazy-NUL check).
+  A `-1` DFA result or worker NUL failure aborts and discards all chunk results
+  so the sequential `sparse_emit_plain_req`/`sparse_count_plain_req` path
+  reruns unchanged.
+- Interleaved 31-rep medians: `regex_big` full rg 11.28 / ours 7.41 ms = 0.66x
+  (was 12.55 ms / 1.15x), `-n` 15.32/8.06 = 0.53x, `-c` 10.76/6.63 = 0.62x;
+  `regex_mid_big` full 12.13/6.32 = 0.52x, `-c` 11.54/5.81 = 0.50x;
+  `regex_alt_big` full 29.19/10.17 = 0.35x. Literal/fixed/nomatch cells are
+  unchanged (`literal_big` 0.59x, `fixed_big` 0.55x, `nomatch_big` 0.57x).
+  A 15-rep interleaved probe against the parent commit gives `regex_big`
+  0.68x base (`-c` 0.61x), `regex_mid_big` 0.69x, `regex_alt_big` 0.55x and
+  0.96-1.07x (noise) on the other workloads; a 31-rep tree rerun gives
+  0.99-1.01x.
+- Tests: 18 `doc26_cand_*` manifest cases and 28 `doc26-big-*`
+  `parallel_diff` checks (large generated fixtures, plain/`-n`/`-c`/
+  `--count-matches`/`-l`/`-L`/`-q`/no-match/`-v`/`-C1 -n`/`-m`/`-o`/
+  `--passthru`/non-prefix/multi-candidate/NUL/`-a`/CRLF/`--null-data`/
+  `--no-mmap`/`--mmap`). `bash scripts/test.sh` passes (`parallel_diff`
+  646/646, core 1282/1282, compressed 40/40),
+  `differential.py --suite all` passes 1337/1337 (also against `dist/rg` after
+  `release.sh`), and `bench.sh --reps 5 --gate` passes all gates with
+  `regex_big` 12/9 ms = 0.75x.
+- Not covered by doc/26: `--count-matches` on candidate regexes still
+  enumerates matches sequentially; regex VM/PCRE patterns and unmapped inputs
+  keep the sequential scanner.
+
 ## Remaining performance gaps
 
 - `fixed_multi_tree` is now ~0.72-0.75x rg after doc/25 (targeted 20-rep
@@ -972,12 +1010,15 @@ warm cache):
   kernel. `-l`/`-L`/`-q` early exit and intra-file parallel literal scanning
   with a batched AVX2 rare-byte scanner are implemented; `-j1`, `-n` record
   emission, invert/context and `--passthru` remain on sequential paths.
-- `regex_mid_big` is now ~0.63-0.90x rg (gate 8x) after doc/22 Phases A-C;
-  `regex_alt_big` ~0.5-1.1x and `regex_big` ~0.6-1.7x across noisy runs
-  (interleaved median 1.10x) with the same candidate-regex verifier.
-  `--count-matches` on candidate regexes stays ~1.3x because it enumerates
-  every match per line; optional Phase D micro-cleanups (line-bound reuse,
-  span-free count-matches) remain if that mode becomes a target.
+- `regex_mid_big` is now ~0.50-0.63x rg after doc/22 Phases A-C and doc/26
+  Phase A (interleaved full 6.32 vs 12.13 ms, `-c` 5.81 vs 11.54 ms),
+  `regex_big` ~0.53-0.75x (`-n` 8.06 vs 15.32 ms, full 7.41 vs 11.28 ms,
+  `-c` 6.63 vs 10.76 ms) and `regex_alt_big` ~0.35-0.39x: candidate-regex
+  verification now runs chunk-parallel across the configured threads on large
+  mapped files. `--count-matches` on candidate regexes stays on the sequential
+  enumerating path (~1.3x) because it enumerates every match per line;
+  optional Phase D micro-cleanups (line-bound reuse, span-free count-matches)
+  remain if that mode becomes a target.
   `fixed_sel_big` improved from ~2.2-2.6x to ~0.9-1.4x with doc/21
   Phases A-B (gate 5x); sparse/disjoint multi-literal sets use the one-pass
   AC, while dense-root small sets stay on the SIMD memmem scan set. Broad

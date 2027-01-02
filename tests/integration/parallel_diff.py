@@ -257,6 +257,70 @@ with tempfile.TemporaryDirectory() as td:
     cmp_seq_par("doc25-many-regex", ["-e", "needle_[a-z]+", "-e", "alpha_beta",
                                      "--sort", "path", many])
 
+# --- doc/26: parallel candidate-regex line verification on large files ---
+# >2 MiB mapped files with a required-literal regex are split into line-aligned
+# chunks; workers scan the candidate literal and verify each candidate line with
+# a private lazy DFA. Output must match -j1 and rg -j1 byte-for-byte across
+# modes, including non-prefix candidate sets, multiple candidates, late NUL
+# fallback, unterminated final lines and CRLF/null-data fallbacks.
+with tempfile.TemporaryDirectory() as td:
+    pat = ("filler alpha bravo charlie delta echo\n"
+           "filler foxtrot golf hotel india juliet\n"
+           "needle_token12 alpha_beta tail\n"
+           "filler kilo lima mike november oscar\n"
+           "filler papa quebec romeo sierra tango\n")
+    rbig = os.path.join(td, "rbig.txt")
+    with open(rbig, "w") as f:
+        f.write(pat * 15000)
+        f.write("last needle_zeta99 line\nno match alpha beta here\n")
+        f.write("unterminated needle_omega7 tail")
+    rbig_nul = os.path.join(td, "rbig_nul.txt")
+    with open(rbig_nul, "w") as f:
+        f.write(pat * 15000)
+        f.write("needle_alpha1 before nul\nneedle_beta2 \u0000 nul here\nafter needle_gamma3 line\n")
+    rbig_nonul = os.path.join(td, "rbig_nonul.txt")
+    with open(rbig_nonul, "w") as f:
+        f.write(pat * 15000)
+        f.write("plain \u0000 nul line\nneedle_delta4 after nonmatch nul\n")
+    rbig_crlf = os.path.join(td, "rbig_crlf.txt")
+    with open(rbig_crlf, "wb") as f:
+        cpat = pat.replace("\n", "\r\n").encode("utf-8")
+        f.write(cpat * 15000)
+        f.write(b"needle_eps5 crlf tail\r\nlast needle_zeta6 crlf")
+    rbig_nd = os.path.join(td, "rbig_nd.txt")
+    with open(rbig_nd, "wb") as f:
+        npat = pat.replace("\n", "\0").encode("utf-8")
+        f.write(npat * 15000)
+        f.write(b"needle_eta7 nd tail\0last needle_theta8 nd")
+
+    RE = "needle_[a-z]+[0-9]+"
+    cmp_rg("doc26-big-plain", [RE, rbig])
+    cmp_rg("doc26-big-n", ["-n", RE, rbig])
+    cmp_rg("doc26-big-count", ["-c", RE, rbig])
+    cmp_rg("doc26-big-count-matches", ["--count-matches", RE, rbig])
+    cmp_rg("doc26-big-files", ["-l", RE, rbig])
+    cmp_rg("doc26-big-without", ["--files-without-match", RE, rbig])
+    cmp_rg("doc26-big-without-nomatch", ["--files-without-match", "zzz_[a-z]+", rbig])
+    cmp_rg("doc26-big-quiet", ["-q", RE, rbig])
+    cmp_rg("doc26-big-quiet-nomatch", ["-q", "zzz_[a-z]+", rbig])
+    cmp_rg("doc26-big-nomatch", ["zzz_[a-z]+", rbig])
+    cmp_rg("doc26-big-invert", ["-v", RE, rbig])
+    cmp_rg("doc26-big-context-n", ["-C1", "-n", RE, rbig])
+    cmp_rg("doc26-big-max-count", ["-m", "3", RE, rbig])
+    cmp_rg("doc26-big-only-matching", ["-o", RE, rbig])
+    cmp_rg("doc26-big-passthru", ["--passthru", RE, rbig])
+    cmp_rg("doc26-big-nonprefix", ["[0-9]+_[a-z]+", rbig])
+    cmp_rg("doc26-big-nonprefix-n", ["-n", "-c", "[0-9]+_token", rbig])
+    cmp_rg("doc26-big-multi-cand", ["[a-z]+_token[0-9]+|needle_[a-z]+[0-9]+", rbig])
+    cmp_rg("doc26-big-nul-fallback", [RE, rbig_nul])
+    cmp_rg("doc26-big-nul-fallback-n", ["-n", RE, rbig_nul])
+    cmp_rg("doc26-big-nonmatch-nul", [RE, rbig_nonul])
+    cmp_rg("doc26-big-text-binary", ["-a", RE, rbig_nul])
+    cmp_rg("doc26-big-crlf", [RE, rbig_crlf])
+    cmp_rg("doc26-big-null-data", ["--null-data", RE, rbig_nd])
+    cmp_rg("doc26-big-no-mmap", ["--no-mmap", RE, rbig])
+    cmp_rg("doc26-big-mmap", ["--mmap", RE, rbig])
+
 for label, detail in failures[:20]:
     print("FAIL:", label, detail)
 print("parallel_diff: %d/%d checks passed" % (checks - len(failures), checks))
