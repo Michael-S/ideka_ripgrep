@@ -2,40 +2,39 @@
 
 ## Current comparison
 
-Latest `bash scripts/bench.sh --reps 7 --gate` run on commit `c6ca7b0`
-(Linux x86-64, 4 logical CPUs, warm page cache; median wall time and peak
-RSS, all 16 workloads, all gates pass; shared-host load drifts individual
-ms cells, see the doc/24 and doc/25 completion records for interleaved
-probes):
+Three `bash scripts/bench.sh --reps 7 --gate` runs on commit `572a896`
+(Linux x86-64, 4 logical CPUs, warm page cache; all 16 workloads and gates
+pass; per-workload median of the three runs' medians for wall time and peak
+RSS, shared-host load drifts individual single-run ms cells by ~10%):
 
 | Workload | rg ms | our ms | ratio | rg RSS KiB | our RSS KiB |
 |---|---:|---:|---:|---:|---:|
-| literal_big | 12 | 9 | 0.80x | 40396 | 37172 |
-| literal_tree | 13 | 8 | 0.63x | 7028 | 2740 |
-| fixed_big | 11 | 9 | 0.79x | 40312 | 37044 |
-| fixed_multi_tree | 13 | 9 | 0.72x | 6904 | 2740 |
-| fixed_sel_big | 29 | 10 | 0.35x | 40256 | 37428 |
-| regex_alt_big | 31 | 21 | 0.69x | 40472 | 36660 |
-| regex_mid_big | 14 | 12 | 0.89x | 40260 | 36660 |
-| regex_big | 12 | 15 | 1.27x | 40456 | 36660 |
-| regex_tree | 14 | 8 | 0.56x | 7092 | 2740 |
-| invert_big | 46 | 41 | 0.89x | 40408 | 37172 |
-| invert_count_big | 37 | 17 | 0.46x | 40420 | 37172 |
-| context_big | 26 | 12 | 0.48x | 40360 | 36660 |
-| nomatch_big | 14 | 8 | 0.58x | 40468 | 36660 |
-| ignore_tree | 9 | 6 | 0.74x | 6720 | 2740 |
-| binary_big | 8 | 5 | 0.67x | 23288 | 19764 |
-| compressed_tree | 20 | 20 | 0.98x | 7176 | 4020 |
+| literal_big | 12 | 8 | 0.67x | 40312 | 37216 |
+| literal_tree | 12 | 9 | 0.75x | 6784 | 2740 |
+| fixed_big | 14 | 8 | 0.57x | 40496 | 37172 |
+| fixed_multi_tree | 11 | 11 | 1.00x | 6996 | 2740 |
+| fixed_sel_big | 24 | 10 | 0.42x | 40472 | 37556 |
+| regex_alt_big | 34 | 12 | 0.35x | 40388 | 37556 |
+| regex_mid_big | 13 | 10 | 0.77x | 40312 | 37300 |
+| regex_big | 12 | 9 | 0.75x | 40316 | 37172 |
+| regex_tree | 12 | 13 | 1.08x | 7176 | 2740 |
+| invert_big | 53 | 29 | 0.55x | 40472 | 37172 |
+| invert_count_big | 35 | 19 | 0.54x | 40256 | 37172 |
+| context_big | 23 | 13 | 0.57x | 40408 | 36660 |
+| nomatch_big | 12 | 9 | 0.75x | 40312 | 36660 |
+| ignore_tree | 10 | 6 | 0.60x | 6920 | 2740 |
+| binary_big | 13 | 7 | 0.54x | 23324 | 19892 |
+| compressed_tree | 21 | 21 | 1.00x | 7120 | 4020 |
 
-Geometric mean ratio across the 16 workloads: 0.69x.
+Geometric mean ratio across the 16 workloads: 0.65x.
 
-The doc/25 multi-literal tree changes moved `fixed_multi_tree` from 1.22x to
-0.72x (targeted 20-rep interleaved median 0.75x) and lowered the other tree
-workloads as well (`literal_tree` 1.13x -> 0.63x, `regex_tree` 0.84x -> 0.56x,
-`ignore_tree` 0.81x -> 0.74x); `fixed_sel_big` keeps its AC path and stayed at
-0.35x. `regex_big`'s individual cell drifts 0.76-1.5x with host load while its
-scan path is unchanged by doc/25 (interleaved probes around 1.1-1.3x in this
-session).
+The doc/26 candidate-regex changes moved `regex_big` from 1.27x to 0.75x
+(interleaved 31-rep median 0.66x: 7.41 vs 11.28 ms) and improved the other
+candidate-regex workloads as well (`regex_mid_big` 0.89x -> 0.77x, interleaved
+0.52x; `regex_alt_big` 0.69x -> 0.35x). `regex_tree`'s 1.08x cell is one noisy
+14 ms run; a 31-rep interleaved probe against the parent commit measured 0.99x
+for tree workloads. `fixed_multi_tree`'s 1.00x cell likewise drifts around its
+doc/25 0.72-0.75x interleaved median (single-run cells ranged 0.73-1.13x).
 
 ## Benchmark harness
 
